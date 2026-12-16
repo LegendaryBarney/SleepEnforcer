@@ -1,0 +1,51 @@
+$ErrorActionPreference = "Stop"
+
+$projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$cscPath = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+
+if (-not (Test-Path $cscPath)) {
+    throw "Cannot find .NET Framework C# compiler at: $cscPath"
+}
+
+$testExe = Join-Path $projectRoot "tests\SleepEnforcerTests.exe"
+$sources = @(
+    (Join-Path $projectRoot "src\AppSettings.cs")
+    (Join-Path $projectRoot "src\SchedulePolicy.cs")
+    (Join-Path $projectRoot "src\KeyboardFilterPolicy.cs")
+    (Join-Path $projectRoot "src\DisplayLayoutHelper.cs")
+    (Join-Path $projectRoot "src\NativeMethods.cs")
+    (Join-Path $projectRoot "src\TrayIconFactory.cs")
+    (Join-Path $projectRoot "tests\SleepEnforcerTests.cs")
+)
+
+$argsList = @(
+    "/nologo"
+    "/utf8output"
+    "/target:exe"
+    "/warn:4"
+    "/warnaserror+"
+    "/reference:System.dll"
+    "/reference:System.Drawing.dll"
+    "/reference:System.Windows.Forms.dll"
+    "/reference:System.Runtime.Serialization.dll"
+    "/out:$testExe"
+) + $sources
+
+Write-Host "Compiling unit tests..."
+& $cscPath @argsList
+if ($LASTEXITCODE -ne 0) {
+    throw "Test compilation failed with exit code $LASTEXITCODE"
+}
+
+try {
+    Write-Host "Running unit tests..."
+    & $testExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unit tests failed with exit code $LASTEXITCODE"
+    }
+}
+finally {
+    if (Test-Path $testExe) {
+        Remove-Item $testExe -Force -ErrorAction SilentlyContinue
+    }
+}
