@@ -6,3 +6,12 @@ obj/
 tests/*.exe
 .vs/
 .vscode/
+# Android Gradle 建置與本機設定
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/.kotlin/
+# AntiGravity Harness 執行期狀態（本機）
+.harness/state/

@@ -1,0 +1,46 @@
+# 本專案專屬規範（AntiGravity Harness 團隊開工必讀）
+
+> 通用守則在 `.harness/core/MANAGER.md` 與 `.harness/core/SALES.md`（不要改）。這裡只寫**這個專案特有**的規則：
+> 技術棧、架構鐵則、測試怎麼跑、領域規則、部署注意事項、額外的紅線。
+
+## 技術棧
+
+- **Windows 電腦版（既有核心，本階段嚴禁破壞）**：
+  - C# / .NET Framework 4.x（原生 `csc.exe` 編譯 `/target:winexe`，零第三方依賴），程式碼在 `src/`，測試在 `tests/`，產出 `dist/SleepEnforcer.exe`。
+- **Android 手機版（`android/` 獨立子目錄，R-20261217-android-mvp）**：
+  - Kotlin 2.x + Gradle Kotlin DSL + Jetpack Compose Material 3。
+  - **支援版本**：`minSdk = 36`（僅支援 Android 16 / API 36 與 Android 17 / API 37，不背負舊版相容包袱）。
+  - **完全離線**：嚴禁申請 `INTERNET` 權限，不收集或上傳任何資料。
+  - **介面語言**：繁體中文（與 Windows 版一致）。
+
+## 怎麼跑測試（驗收閘門）
+
+- **Windows 電腦版回歸驗證（每次變更都必須 100% 通過）**：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\test.ps1
+  powershell -ExecutionPolicy Bypass -File .\build.ps1
+  ```
+- **Android 版單元測試、Lint 與 APK 建置**（在 `android/` 目錄，設定本機 `JAVA_HOME` 與 `ANDROID_HOME`）：
+  ```powershell
+  .\gradlew.bat testDebugUnitTest lintDebug assembleDebug
+  ```
+
+## 架構與寫法鐵則
+
+- **平台嚴格隔離**：Android 專案所有檔案只放在 `android/` 目錄內，**絕不修改** `src/`、`tests/`、`build.ps1`、`test.ps1`。
+- **純領域層解耦**：排程計算（`SchedulePolicy`）、設定正規化（`SleepSettings`）、預警追蹤與鎖定狀態機、安全白名單判斷必須為純 Kotlin（無 Android Framework 依賴），確保高覆蓋率 JVM 單元測試與 Windows 版規則完全對齊。
+- **Android 16/17 強制合規**：
+  - 所有 Activity 呼叫 `enableEdgeToEdge()` 並正確處理 `WindowInsets`；鎖屏介面使用沉浸式系統列隱藏。
+  - 鎖屏介面必須使用 `OnBackInvokedDispatcher` + `OnBackPressedDispatcher` 雙重攔截返回手勢（不可依賴已廢棄的 `onBackPressed()`）。
+  - 不鎖死 `android:screenOrientation="portrait"`，支援大螢幕與摺疊機自適應。
+  - `specialUse` 前景服務必須宣告 `FOREGROUND_SERVICE_SPECIAL_USE` 與 `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`，並妥善處理 API 36+ 背景／`BOOT_COMPLETED` 啟動限制（絕不讓 `ForegroundServiceStartNotAllowedException` 導致閃退）。
+- **核心領域規則對齊**：
+  - 預設開始時間 `01:30`、持續 `60` 分鐘（範圍 `5..480`）、預警 `0 / 5（預設）/ 10 / 15` 分鐘＋最後 1 分鐘提醒、標語上限 `40` 字（空白自動轉「該去睡覺了」）、星期依鎖定開始時間所屬星期判定、跨午夜、安全測試 `10 / 15 / 30` 秒（上限 `60` 秒）。
+  - **安全底線白名單**：鎖定期間必須放行來電、緊急撥號與系統鬧鐘；結束後若仍在鎖定時段內自動恢復鎖屏。
+  - **無解鎖後門**：鎖屏介面不提供退出／跳過／提前解鎖按鈕；時間結束於 1 秒內完整歸還手機控制權。
+
+## 額外紅線
+
+- 嚴禁改動或破壞既有 Windows 電腦版程式碼（`src/`、`tests/`、`build.ps1`、`test.ps1`）。
+- 嚴禁申請 `INTERNET` 權限或導入任何追蹤／廣告／遠端傳輸 SDK。
+- 嚴禁將本機絕對路徑（如 `android/local.properties`）或金鑰提交進 Git。
