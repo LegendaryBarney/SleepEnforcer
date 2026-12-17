@@ -160,6 +160,79 @@ class ManifestComplianceTest {
         assertTrue("accessibilityFlags must include flagRequestFilterKeyEvents", flags.contains("flagRequestFilterKeyEvents"))
     }
 
+    @Test
+    fun manifestDeclaresSpecialUseFgsAccessibilityServiceAndLockOverlayActivity() {
+        val appDir = resolveAppModuleDir()
+        val doc = parseXml(File(appDir, "src/main/AndroidManifest.xml"))
+
+        // 驗證 LockOverlayActivity
+        val activities = doc.getElementsByTagName("activity")
+        var lockActivity: Element? = null
+        for (i in 0 until activities.length) {
+            val elem = activities.item(i) as Element
+            if (elem.getAttributeNS(ANDROID_NS, "name") == ".guard.LockOverlayActivity") {
+                lockActivity = elem
+            }
+        }
+        assertNotNull("LockOverlayActivity must be declared", lockActivity)
+        assertEquals("false", lockActivity!!.getAttributeNS(ANDROID_NS, "exported"))
+        assertEquals("singleTask", lockActivity.getAttributeNS(ANDROID_NS, "launchMode"))
+        assertEquals("true", lockActivity.getAttributeNS(ANDROID_NS, "excludeFromRecents"))
+        assertFalse(
+            "LockOverlayActivity must not hardcode screenOrientation",
+            lockActivity.hasAttributeNS(ANDROID_NS, "screenOrientation")
+        )
+
+        // 驗證 SleepGuardAccessibilityService 與 LockEnforcerService
+        val services = doc.getElementsByTagName("service")
+        var a11yService: Element? = null
+        var fgsService: Element? = null
+        for (i in 0 until services.length) {
+            val elem = services.item(i) as Element
+            when (elem.getAttributeNS(ANDROID_NS, "name")) {
+                ".guard.SleepGuardAccessibilityService" -> a11yService = elem
+                ".guard.LockEnforcerService" -> fgsService = elem
+            }
+        }
+
+        assertNotNull("SleepGuardAccessibilityService must be declared", a11yService)
+        assertEquals("false", a11yService!!.getAttributeNS(ANDROID_NS, "exported"))
+        assertEquals(
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            a11yService.getAttributeNS(ANDROID_NS, "permission")
+        )
+        val metaNodes = a11yService.getElementsByTagName("meta-data")
+        var hasA11yMeta = false
+        for (i in 0 until metaNodes.length) {
+            val meta = metaNodes.item(i) as Element
+            if (meta.getAttributeNS(ANDROID_NS, "name") == "android.accessibilityservice" &&
+                meta.getAttributeNS(ANDROID_NS, "resource") == "@xml/accessibility_service_config"
+            ) {
+                hasA11yMeta = true
+            }
+        }
+        assertTrue("SleepGuardAccessibilityService must bind @xml/accessibility_service_config", hasA11yMeta)
+
+        assertNotNull("LockEnforcerService must be declared", fgsService)
+        assertEquals("false", fgsService!!.getAttributeNS(ANDROID_NS, "exported"))
+        assertEquals("specialUse", fgsService.getAttributeNS(ANDROID_NS, "foregroundServiceType"))
+
+        val propNodes = fgsService.getElementsByTagName("property")
+        var hasSubtypeProperty = false
+        for (i in 0 until propNodes.length) {
+            val prop = propNodes.item(i) as Element
+            if (prop.getAttributeNS(ANDROID_NS, "name") == "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" &&
+                prop.getAttributeNS(ANDROID_NS, "value").isNotBlank()
+            ) {
+                hasSubtypeProperty = true
+            }
+        }
+        assertTrue(
+            "LockEnforcerService must declare non-empty PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
+            hasSubtypeProperty
+        )
+    }
+
     companion object {
         private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
     }

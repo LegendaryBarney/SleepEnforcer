@@ -24,6 +24,38 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SleepEnforcer">
 
+        <!-- 沉浸式全螢幕純黑鎖屏介面（不限制螢幕方向以合規 Android 17 大螢幕／摺疊機） -->
+        <activity
+            android:name=".guard.LockOverlayActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.SleepEnforcer.LockOverlay" />
+
+        <!-- 主力防線：系統自啟無障礙守護服務（重開機自動恢復、1 秒內拉回、TYPE_ACCESSIBILITY_OVERLAY） -->
+        <service
+            android:name=".guard.SleepGuardAccessibilityService"
+            android:exported="false"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- Android 16/17 合規之 specialUse 前景守護服務（倒數常駐通知 ＋ 備援覆蓋層） -->
+        <service
+            android:name=".guard.LockEnforcerService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Enforces user-configured bedtime screen lock countdown and displays lock status notification during active sleep windows." />
+        </service>
+
         <!-- 精準排程觸發接收器（僅供本 App AlarmManager 使用） -->
         <receiver
             android:name=".schedule.ScheduleAlarmReceiver"
@@ -42,13 +74,6 @@
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
-
-        <!--
-            守護引擎（T4）與 UI Activity（T5）將依階段掛載於此：
-            - 所有 Activity 嚴禁寫死 android:screenOrientation 或 android:resizeableActivity="false"
-            - LockEnforcerService 須宣告 foregroundServiceType="specialUse" 與 PROPERTY_SPECIAL_USE_FGS_SUBTYPE
-            - SleepGuardAccessibilityService 須宣告 BIND_ACCESSIBILITY_SERVICE 與 @xml/accessibility_service_config
-        -->
     </application>
 
 </manifest>
