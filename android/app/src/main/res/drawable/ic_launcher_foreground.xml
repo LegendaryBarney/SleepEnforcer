@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 守護盾牌外輪廓（Adaptive Icon 安全區 66dp 內） -->
+    <path
+        android:fillColor="#223052"
+        android:strokeColor="#6382FF"
+        android:strokeWidth="2.4"
+        android:pathData="M54,25L74,33V52.5C74,66.2 65.4,77.6 54,82C42.6,77.6 34,66.2 34,52.5V33L54,25Z" />
+    <!-- 暖象牙白彎月 -->
+    <path
+        android:fillColor="#FFF2D6"
+        android:pathData="M55.8,37.8C48.1,38.4 42.2,44.9 42.2,52.8C42.2,61.1 48.9,67.8 57.2,67.8C62.4,67.8 66.9,65.2 69.6,61.1C67.8,61.6 65.9,61.8 63.9,61.6C56.8,60.8 51.4,54.7 51.6,47.5C51.7,43.8 53.3,40.4 55.8,37.8Z" />
+    <!-- 護眼青綠星芒點綴 -->
+    <path
+        android:fillColor="#4CC38A"
+        android:pathData="M64,41.5L65.2,44.8L68.5,46L65.2,47.2L64,50.5L62.8,47.2L59.5,46L62.8,44.8Z" />
+</vector>

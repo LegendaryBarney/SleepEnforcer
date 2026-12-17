@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Adaptive Icon monochrome 單色層（位於 66dp 安全區內） -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M55.8,34.8C46.5,35.5 39.2,43.3 39.2,52.8C39.2,62.8 47.3,70.8 57.3,70.8C63.6,70.8 69.0,67.6 72.2,62.7C70.1,63.3 67.8,63.5 65.4,63.3C56.8,62.3 50.3,55.0 50.6,46.4C50.7,42.0 52.7,37.9 55.8,34.8Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M65.5,39.0L67.0,43.0L71.0,44.5L67.0,46.0L65.5,50.0L64.0,46.0L60.0,44.5L64.0,43.0Z" />
+</vector>

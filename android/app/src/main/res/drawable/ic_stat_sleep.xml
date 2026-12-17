@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 通知列純白簡潔彎月與星芒圖示 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12.3,2.2C7.05,2.54 3,6.92 3,12.25C3,17.8 7.5,22.3 13.05,22.3C17.16,22.3 20.69,19.83 22.25,16.29C21.14,16.65 19.95,16.8 18.72,16.68C13.99,16.21 10.33,12.16 10.45,7.41C10.5,5.47 11.18,3.69 12.3,2.2Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.5,4.2L19.12,5.88L20.8,6.5L19.12,7.12L18.5,8.8L17.88,7.12L16.2,6.5L17.88,5.88Z" />
+</vector>
