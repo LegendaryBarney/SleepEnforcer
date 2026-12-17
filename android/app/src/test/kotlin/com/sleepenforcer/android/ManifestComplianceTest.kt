@@ -38,16 +38,39 @@ class ManifestComplianceTest {
         val doc = parseXml(manifestFile)
         val permissionNodes = doc.getElementsByTagName("uses-permission")
         val declaredPermissions = mutableSetOf<String>()
+        val removedPermissions = mutableSetOf<String>()
         for (i in 0 until permissionNodes.length) {
             val elem = permissionNodes.item(i) as Element
-            declaredPermissions += elem.getAttributeNS(ANDROID_NS, "name")
+            val permName = elem.getAttributeNS(ANDROID_NS, "name")
+            val toolsNode = elem.getAttributeNS(TOOLS_NS, "node")
+            if (toolsNode == "remove") {
+                removedPermissions += permName
+            } else {
+                declaredPermissions += permName
+            }
         }
 
-        // 100% 離線紅線
+        // 100% 離線紅線：INTERNET 與 ACCESS_NETWORK_STATE 絕不可有效請求，且須明確以 tools:node="remove" 阻擋 AAR 合併
         assertFalse("INTERNET permission is strictly forbidden", "android.permission.INTERNET" in declaredPermissions)
         assertFalse(
             "ACCESS_NETWORK_STATE permission is strictly forbidden",
             "android.permission.ACCESS_NETWORK_STATE" in declaredPermissions
+        )
+        assertTrue(
+            "INTERNET must be explicitly stripped with tools:node=\"remove\"",
+            "android.permission.INTERNET" in removedPermissions
+        )
+        assertTrue(
+            "ACCESS_NETWORK_STATE must be explicitly stripped with tools:node=\"remove\"",
+            "android.permission.ACCESS_NETWORK_STATE" in removedPermissions
+        )
+        assertFalse(
+            "READ_PHONE_STATE must not be requested",
+            "android.permission.READ_PHONE_STATE" in declaredPermissions
+        )
+        assertFalse(
+            "QUERY_ALL_PACKAGES must not be requested",
+            "android.permission.QUERY_ALL_PACKAGES" in declaredPermissions
         )
 
         val expectedPermissions = setOf(
@@ -66,6 +89,45 @@ class ManifestComplianceTest {
     }
 
     @Test
+    fun manifestDeclaresMinimalSafeWhitelistQueriesWithoutQueryAllPackages() {
+        val appDir = resolveAppModuleDir()
+        val doc = parseXml(File(appDir, "src/main/AndroidManifest.xml"))
+
+        val permissionNodes = doc.getElementsByTagName("uses-permission")
+        for (i in 0 until permissionNodes.length) {
+            val elem = permissionNodes.item(i) as Element
+            val permName = elem.getAttributeNS(ANDROID_NS, "name")
+            val toolsNode = elem.getAttributeNS(TOOLS_NS, "node")
+            assertFalse(
+                "QUERY_ALL_PACKAGES is strictly forbidden",
+                permName == "android.permission.QUERY_ALL_PACKAGES" && toolsNode != "remove"
+            )
+        }
+
+        val queriesNodes = doc.getElementsByTagName("queries")
+        assertTrue("Manifest must declare <queries> for Android 16/17 package visibility", queriesNodes.length == 1)
+
+        val queriesElem = queriesNodes.item(0) as Element
+        val actionNodes = queriesElem.getElementsByTagName("action")
+        val queryActions = (0 until actionNodes.length)
+            .map { (actionNodes.item(it) as Element).getAttributeNS(ANDROID_NS, "name") }
+            .toSet()
+
+        val expectedSafeWhitelistActions = setOf(
+            "android.intent.action.DIAL",
+            "android.intent.action.CALL_EMERGENCY",
+            "android.intent.action.DISMISS_ALARM",
+            "android.intent.action.SET_ALARM",
+            "android.intent.action.SHOW_ALARMS"
+        )
+        assertEquals(
+            "Manifest <queries> must contain the exact 5 safe whitelist intent actions",
+            expectedSafeWhitelistActions,
+            queryActions
+        )
+    }
+
+    @Test
     fun manifestCompliesWithAndroid16And17AdaptiveAndPredictiveBackRules() {
         val appDir = resolveAppModuleDir()
         val manifestFile = File(appDir, "src/main/AndroidManifest.xml")
@@ -73,7 +135,27 @@ class ManifestComplianceTest {
         val doc = parseXml(manifestFile)
         val appElem = doc.getElementsByTagName("application").item(0) as Element
         assertEquals("true", appElem.getAttributeNS(ANDROID_NS, "enableOnBackInvokedCallback"))
-        assertEquals("false", appElem.getAttributeNS(ANDROID_NS, "allowBackup"))
+        assertEquals(
+            "@xml/data_extraction_rules",
+            appElem.getAttributeNS(ANDROID_NS, "dataExtractionRules")
+        )
+        assertFalse(
+            "deprecated android:allowBackup should be replaced by android:dataExtractionRules on API 36+",
+            appElem.hasAttributeNS(ANDROID_NS, "allowBackup")
+        )
+        val extractionRulesFile = File(appDir, "src/main/res/xml/data_extraction_rules.xml")
+        assertTrue("data_extraction_rules.xml must exist", extractionRulesFile.exists())
+        val rulesDoc = parseXml(extractionRulesFile)
+        for (section in listOf("cloud-backup", "device-transfer")) {
+            val sectionNodes = rulesDoc.getElementsByTagName(section)
+            assertEquals("data_extraction_rules.xml must declare <$section>", 1, sectionNodes.length)
+            val excludes = (sectionNodes.item(0) as Element).getElementsByTagName("exclude")
+            val excludesRoot = (0 until excludes.length).any { idx ->
+                val ex = excludes.item(idx) as Element
+                ex.getAttribute("domain") == "root" && ex.getAttribute("path") == "."
+            }
+            assertTrue("<$section> must exclude root path '.' for offline privacy", excludesRoot)
+        }
         assertFalse(
             "application must not disable resizeableActivity",
             appElem.getAttributeNS(ANDROID_NS, "resizeableActivity") == "false"
@@ -277,5 +359,6 @@ class ManifestComplianceTest {
 
     companion object {
         private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
+        private const val TOOLS_NS = "http://schemas.android.com/tools"
     }
 }

@@ -8,7 +8,4 @@
     <string name="notification_channel_pre_warning_desc">於進入強制睡眠鎖定前發送收尾預警與最後 1 分鐘提醒。</string>
     <string name="notification_channel_lock_guard_name">強制睡眠守護狀態</string>
     <string name="notification_channel_lock_guard_desc">鎖定時段內於通知列顯示目前剩餘倒數（靜音不擾眠）。</string>
-
-    <string name="default_reminder_message">該去睡覺了</string>
-    <string name="lock_safety_hint">來電、緊急撥號與系統鬧鐘可正常使用</string>
 </resources>

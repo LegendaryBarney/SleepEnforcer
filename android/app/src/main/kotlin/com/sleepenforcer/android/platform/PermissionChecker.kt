@@ -2,6 +2,7 @@ package com.sleepenforcer.android.platform
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlarmManager
 import android.content.ActivityNotFoundException
@@ -9,11 +10,11 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 
 enum class PermissionId {
     ACCESSIBILITY,
@@ -163,7 +164,7 @@ class PermissionChecker(
     fun buildOverlaySettingsIntent(): Intent =
         Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:${appContext.packageName}")
+            "package:${appContext.packageName}".toUri()
         )
 
     fun buildNotificationSettingsIntent(): Intent =
@@ -174,19 +175,21 @@ class PermissionChecker(
     fun buildExactAlarmSettingsIntent(): Intent =
         Intent(
             Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-            Uri.parse("package:${appContext.packageName}")
+            "package:${appContext.packageName}".toUri()
         )
 
+    // 側載 MVP 必要權限（不上架 Play Store），避免深夜省電模式中斷背景守護排程
+    @SuppressLint("BatteryLife")
     fun buildBatteryOptimizationIntent(): Intent =
         Intent(
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-            Uri.parse("package:${appContext.packageName}")
+            "package:${appContext.packageName}".toUri()
         )
 
     fun buildAppDetailsIntent(): Intent =
         Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.parse("package:${appContext.packageName}")
+            "package:${appContext.packageName}".toUri()
         )
 
     /**

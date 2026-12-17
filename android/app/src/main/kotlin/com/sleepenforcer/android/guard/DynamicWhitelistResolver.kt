@@ -1,5 +1,7 @@
 package com.sleepenforcer.android.guard
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -7,6 +9,7 @@ import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.provider.AlarmClock
 import android.telecom.TelecomManager
+import androidx.core.content.ContextCompat
 
 /**
  * 動態解析系統預設撥號器、緊急撥號與系統鬧鐘套件，並提供零敏感權限之即時環境訊號查詢。
@@ -71,9 +74,23 @@ object DynamicWhitelistResolver {
         }.getOrDefault(false)
     }
 
+    /**
+     * 安全查詢 TelecomManager 通話狀態。
+     * 本 App 刻意不在 Manifest 宣告 READ_PHONE_STATE（遵循最小權限原則，主力通話偵測由免權限的
+     * AudioManager.mode 與動態撥號器白名單負責）；呼叫前已明確檢查 runtime 權限並攔截 SecurityException。
+     */
+    @SuppressLint("MissingPermission")
     fun isTelecomInCallSafely(context: Context): Boolean {
+        val appContext = context.applicationContext
+        if (ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_PHONE_STATE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
         return try {
-            val telecomManager = context.applicationContext.getSystemService(TelecomManager::class.java)
+            val telecomManager = appContext.getSystemService(TelecomManager::class.java)
             telecomManager?.isInCall == true
         } catch (_: SecurityException) {
             false

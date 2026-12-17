@@ -17,6 +17,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.graphics.toColorInt
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.sleepenforcer.android.engine.LockRuntimeSnapshot
@@ -203,13 +204,13 @@ class OverlayShieldController(
         }
 
         val badgeBackground = GradientDrawable().apply {
-            setColor(Color.parseColor("#2BFFC450"))
-            setStroke(dp(1), Color.parseColor("#FFC450"))
+            setColor("#2BFFC450".toColorInt())
+            setStroke(dp(1), "#FFC450".toColorInt())
             cornerRadius = dp(999).toFloat()
         }
         val badge = TextView(windowContext).apply {
             text = "【測試霸屏中】倒數結束將自動歸還控制權"
-            setTextColor(Color.parseColor("#FFC450"))
+            setTextColor("#FFC450".toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             background = badgeBackground
@@ -225,7 +226,7 @@ class OverlayShieldController(
         }
 
         val headline = TextView(windowContext).apply {
-            setTextColor(Color.parseColor("#F2F4F8"))
+            setTextColor("#F2F4F8".toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -238,7 +239,7 @@ class OverlayShieldController(
         }
 
         val countdown = TextView(windowContext).apply {
-            setTextColor(Color.parseColor("#FFF2D6"))
+            setTextColor("#FFF2D6".toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 54f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             fontFeatureSettings = "tnum"
@@ -252,7 +253,7 @@ class OverlayShieldController(
         }
 
         val subtitle = TextView(windowContext).apply {
-            setTextColor(Color.parseColor("#9BA4B5"))
+            setTextColor("#9BA4B5".toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
@@ -265,7 +266,7 @@ class OverlayShieldController(
 
         val safetyHint = TextView(windowContext).apply {
             text = "來電、緊急撥號與系統鬧鐘可正常使用"
-            setTextColor(Color.parseColor("#6B7280"))
+            setTextColor("#6B7280".toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
