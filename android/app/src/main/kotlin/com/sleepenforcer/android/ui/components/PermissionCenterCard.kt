@@ -45,7 +45,7 @@ import com.sleepenforcer.android.ui.theme.SleepColors
 /**
  * 系統權限檢核中心卡：
  * - 顯示必要權限就緒進度（2/2 已就緒 或 尚缺 X 項必要權限）。
- * - 逐項列出 5 項權限狀態與一鍵「前往啟用」跳轉。
+ * - 首項提供側載解鎖前置步驟「允許受限設定」引導，並於正後方緊接「無障礙守護服務（協助工具）」等 5 項系統權限狀態與一鍵跳轉。
  * - 提供可展開的「各品牌省電與開機自啟提示」區塊。
  */
 @Composable
@@ -85,8 +85,10 @@ fun PermissionCenterCard(
                 Text(
                     text = "權限檢核中心",
                     style = MaterialTheme.typography.titleLarge,
-                    color = SleepColors.TextPrimary
+                    color = SleepColors.TextPrimary,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = progressBadgeBg,
@@ -96,6 +98,8 @@ fun PermissionCenterCard(
                         text = progressBadgeText,
                         style = MaterialTheme.typography.labelMedium,
                         color = progressBadgeColor,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
@@ -204,6 +208,7 @@ private fun PermissionStatusRow(
     item: PermissionItemStatus,
     onActionClick: () -> Unit
 ) {
+    val isPreStep = item.id == PermissionId.RESTRICTED_SETTINGS
     val statusColor = when {
         item.isGranted -> SleepColors.Emerald
         item.isRequired -> SleepColors.CoralRed
@@ -214,6 +219,28 @@ private fun PermissionStatusRow(
         item.isRequired -> SleepColors.CoralRedContainer
         else -> SleepColors.AmberContainer
     }
+    val categoryLabel = when {
+        isPreStep -> "前置步驟"
+        item.isRequired -> "必要"
+        else -> "建議"
+    }
+    val categoryBg = when {
+        item.isRequired -> SleepColors.IndigoContainer
+        isPreStep && !item.isGranted -> SleepColors.AmberContainer
+        else -> SleepColors.CardSurface
+    }
+    val categoryColor = when {
+        item.isRequired -> SleepColors.Indigo
+        isPreStep && !item.isGranted -> SleepColors.Amber
+        else -> SleepColors.TextSecondary
+    }
+    val statusLabel = when {
+        isPreStep && item.isGranted -> "已就緒"
+        isPreStep -> "待處理引導"
+        item.isGranted -> "已啟用"
+        else -> "未啟用"
+    }
+    val actionLabel = if (isPreStep) "前往應用程式資訊" else "前往啟用"
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -245,25 +272,20 @@ private fun PermissionStatusRow(
                     Text(
                         text = item.title,
                         style = MaterialTheme.typography.titleMedium,
-                        color = SleepColors.TextPrimary
+                        color = SleepColors.TextPrimary,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = if (item.isRequired) {
-                            SleepColors.IndigoContainer
-                        } else {
-                            SleepColors.CardSurface
-                        }
+                        color = categoryBg
                     ) {
                         Text(
-                            text = if (item.isRequired) "必要" else "建議",
+                            text = categoryLabel,
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (item.isRequired) {
-                                SleepColors.Indigo
-                            } else {
-                                SleepColors.TextSecondary
-                            },
+                            color = categoryColor,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
@@ -289,9 +311,11 @@ private fun PermissionStatusRow(
                             Spacer(modifier = Modifier.width(4.dp))
                         }
                         Text(
-                            text = if (item.isGranted) "已啟用" else "未啟用",
+                            text = statusLabel,
                             style = MaterialTheme.typography.labelMedium,
-                            color = statusColor
+                            color = statusColor,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -316,24 +340,24 @@ private fun PermissionStatusRow(
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (item.isRequired) SleepColors.Indigo else SleepColors.CardBorder
+                            when {
+                                item.isRequired -> SleepColors.Indigo
+                                isPreStep -> SleepColors.Amber.copy(alpha = 0.55f)
+                                else -> SleepColors.CardBorder
+                            }
                         ),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (item.isRequired) {
-                                SleepColors.IndigoContainer
-                            } else {
-                                SleepColors.CardSurface
+                            containerColor = when {
+                                item.isRequired -> SleepColors.IndigoContainer
+                                isPreStep -> SleepColors.AmberContainer
+                                else -> SleepColors.CardSurface
                             },
-                            contentColor = if (item.isRequired) {
-                                SleepColors.TextPrimary
-                            } else {
-                                SleepColors.TextPrimary
-                            }
+                            contentColor = SleepColors.TextPrimary
                         ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
-                            text = "前往啟用",
+                            text = actionLabel,
                             style = MaterialTheme.typography.labelLarge
                         )
                     }

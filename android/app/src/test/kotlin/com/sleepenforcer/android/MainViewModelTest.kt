@@ -4,6 +4,7 @@ import com.sleepenforcer.android.engine.LockRuntimeSnapshot
 import com.sleepenforcer.android.engine.TriggerSource
 import com.sleepenforcer.android.platform.PermissionId
 import com.sleepenforcer.android.platform.PermissionSnapshot
+import com.sleepenforcer.android.ui.MainUiState
 import com.sleepenforcer.android.ui.MainViewModel
 import com.sleepenforcer.android.ui.SleepEngineGateway
 import com.sleepenforcer.domain.SleepGuardState
@@ -176,6 +177,8 @@ class MainViewModelTest {
         assertTrue(state.showMissingPermissionDialog)
         assertFalse(state.showTestConfirmDialog)
         assertEquals(listOf(PermissionId.ACCESSIBILITY), state.missingPermissions.map { it.id })
+        assertEquals(PermissionId.RESTRICTED_SETTINGS, state.permissionSnapshot.items.first().id)
+        assertFalse(state.permissionSnapshot.items.first().isGranted)
         assertTrue(gateway.startedTestDurations.isEmpty())
 
         // 使用者從系統設定頁授權後返回觸發 ON_RESUME 刷新 -> 自動更新權限並關閉缺漏對話框
@@ -190,8 +193,46 @@ class MainViewModelTest {
         advanceUntilIdle()
 
         assertTrue(viewModel.uiState.value.permissionSnapshot.hasAllRequiredPermissions)
+        assertTrue(viewModel.uiState.value.permissionSnapshot.items.first().isGranted)
         assertFalse(viewModel.uiState.value.showMissingPermissionDialog)
         assertEquals(1, gateway.evaluateNowCount)
+    }
+
+    @Test
+    fun requestingTestWithOnlyRequiredPermissionsReadyEntersConfirmDialogWithoutBlocking() = runTest {
+        val gateway = FakeSleepEngineGateway(
+            permissions = PermissionSnapshot(
+                accessibilityGranted = true,
+                overlayGranted = true,
+                notificationGranted = false,
+                exactAlarmGranted = false,
+                batteryOptimizationIgnored = false
+            ),
+            startTestReturnValue = true
+        )
+        val viewModel = MainViewModel(
+            gateway = gateway,
+            nowProvider = { FIXED_NOW },
+            startClockTicker = false
+        )
+        advanceUntilIdle()
+
+        val permissions = viewModel.uiState.value.permissionSnapshot
+        assertTrue(permissions.hasAllRequiredPermissions)
+        assertEquals(2, permissions.requiredReadyCount)
+        assertEquals(2, permissions.requiredTotalCount)
+        assertTrue(permissions.missingRequiredItems().isEmpty())
+        assertTrue(permissions.items.first().isGranted)
+
+        viewModel.onRequestRunTest()
+
+        assertFalse(viewModel.uiState.value.showMissingPermissionDialog)
+        assertTrue(viewModel.uiState.value.showTestConfirmDialog)
+
+        viewModel.onConfirmStartTest()
+        advanceUntilIdle()
+
+        assertEquals(listOf(MainUiState.DEFAULT_TEST_SECONDS), gateway.startedTestDurations)
     }
 
     @Test

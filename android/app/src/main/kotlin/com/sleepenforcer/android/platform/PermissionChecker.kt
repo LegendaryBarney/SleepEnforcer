@@ -17,12 +17,19 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 
 enum class PermissionId {
+    RESTRICTED_SETTINGS,
     ACCESSIBILITY,
     OVERLAY,
     NOTIFICATION,
     EXACT_ALARM,
     BATTERY_OPTIMIZATION
 }
+
+data class PermissionIntentSpec(
+    val action: String,
+    val dataUri: String? = null,
+    val extras: Map<String, String> = emptyMap()
+)
 
 data class PermissionItemStatus(
     val id: PermissionId,
@@ -51,8 +58,15 @@ data class PermissionSnapshot(
     val items: List<PermissionItemStatus>
         get() = listOf(
             PermissionItemStatus(
+                id = PermissionId.RESTRICTED_SETTINGS,
+                title = "允許受限設定",
+                description = "側載解鎖前置步驟：若在協助工具看到本 App 呈灰色或提示「應用程式存取權已遭拒絕」，請先點一次協助工具觸發提示，再點此處前往「應用程式資訊」→ 右上角「⋮」→「允許受限設定」，完成後再回下一項開啟協助工具。",
+                isRequired = false,
+                isGranted = accessibilityGranted
+            ),
+            PermissionItemStatus(
                 id = PermissionId.ACCESSIBILITY,
-                title = "無障礙守護服務",
+                title = "無障礙守護服務（協助工具）",
                 description = "必要：重開機自動恢復、1 秒內攔截切出與主黑屏覆蓋（100% 離線不讀螢幕內容）",
                 isRequired = true,
                 isGranted = accessibilityGranted
@@ -92,7 +106,7 @@ data class PermissionSnapshot(
 }
 
 /**
- * 5 項 Android 16+ 系統權限即時檢核與安全設定頁跳轉工具。
+ * 系統權限即時檢核、側載前置引導與安全設定頁跳轉工具（Android 16+）。
  */
 class PermissionChecker(
     context: Context,
@@ -148,49 +162,38 @@ class PermissionChecker(
         return powerManager.isIgnoringBatteryOptimizations(appContext.packageName)
     }
 
-    fun buildIntentFor(id: PermissionId): Intent {
-        return when (id) {
-            PermissionId.ACCESSIBILITY -> buildAccessibilitySettingsIntent()
-            PermissionId.OVERLAY -> buildOverlaySettingsIntent()
-            PermissionId.NOTIFICATION -> buildNotificationSettingsIntent()
-            PermissionId.EXACT_ALARM -> buildExactAlarmSettingsIntent()
-            PermissionId.BATTERY_OPTIMIZATION -> buildBatteryOptimizationIntent()
-        }
-    }
+    fun buildIntentFor(id: PermissionId): Intent =
+        toIntent(intentSpecFor(id, appContext.packageName))
 
     fun buildAccessibilitySettingsIntent(): Intent =
-        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        buildIntentFor(PermissionId.ACCESSIBILITY)
 
     fun buildOverlaySettingsIntent(): Intent =
-        Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            "package:${appContext.packageName}".toUri()
-        )
+        buildIntentFor(PermissionId.OVERLAY)
 
     fun buildNotificationSettingsIntent(): Intent =
-        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-            putExtra(Settings.EXTRA_APP_PACKAGE, appContext.packageName)
-        }
+        buildIntentFor(PermissionId.NOTIFICATION)
 
     fun buildExactAlarmSettingsIntent(): Intent =
-        Intent(
-            Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-            "package:${appContext.packageName}".toUri()
-        )
+        buildIntentFor(PermissionId.EXACT_ALARM)
 
-    // 側載 MVP 必要權限（不上架 Play Store），避免深夜省電模式中斷背景守護排程
-    @SuppressLint("BatteryLife")
     fun buildBatteryOptimizationIntent(): Intent =
-        Intent(
-            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-            "package:${appContext.packageName}".toUri()
-        )
+        buildIntentFor(PermissionId.BATTERY_OPTIMIZATION)
 
     fun buildAppDetailsIntent(): Intent =
-        Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            "package:${appContext.packageName}".toUri()
-        )
+        buildIntentFor(PermissionId.RESTRICTED_SETTINGS)
+
+    private fun toIntent(spec: PermissionIntentSpec): Intent {
+        val intent = if (spec.dataUri != null) {
+            Intent(spec.action, spec.dataUri.toUri())
+        } else {
+            Intent(spec.action)
+        }
+        spec.extras.forEach { (key, value) ->
+            intent.putExtra(key, value)
+        }
+        return intent
+    }
 
     /**
      * 安全開啟對應系統設定頁；若該機型缺少特定設定頁或拋出例外，自動降級開啟 App 詳細資訊頁。
@@ -199,6 +202,9 @@ class PermissionChecker(
         val primary = buildIntentFor(id)
         if (launchSafely(hostContext, primary)) {
             return true
+        }
+        if (id == PermissionId.RESTRICTED_SETTINGS) {
+            return false
         }
         return launchSafely(hostContext, buildAppDetailsIntent())
     }
@@ -220,5 +226,41 @@ class PermissionChecker(
     companion object {
         const val ACCESSIBILITY_SERVICE_CLASS_NAME =
             "com.sleepenforcer.android.guard.SleepGuardAccessibilityService"
+
+        // 側載 MVP 必要權限（不上架 Play Store），避免深夜省電模式中斷背景守護排程
+        @SuppressLint("BatteryLife")
+        fun intentSpecFor(id: PermissionId, packageName: String): PermissionIntentSpec {
+            val packageUri = "package:$packageName"
+            return when (id) {
+                PermissionId.RESTRICTED_SETTINGS -> PermissionIntentSpec(
+                    action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    dataUri = packageUri
+                )
+
+                PermissionId.ACCESSIBILITY -> PermissionIntentSpec(
+                    action = Settings.ACTION_ACCESSIBILITY_SETTINGS
+                )
+
+                PermissionId.OVERLAY -> PermissionIntentSpec(
+                    action = Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    dataUri = packageUri
+                )
+
+                PermissionId.NOTIFICATION -> PermissionIntentSpec(
+                    action = Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+                    extras = mapOf(Settings.EXTRA_APP_PACKAGE to packageName)
+                )
+
+                PermissionId.EXACT_ALARM -> PermissionIntentSpec(
+                    action = Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                    dataUri = packageUri
+                )
+
+                PermissionId.BATTERY_OPTIMIZATION -> PermissionIntentSpec(
+                    action = Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    dataUri = packageUri
+                )
+            }
+        }
     }
 }
