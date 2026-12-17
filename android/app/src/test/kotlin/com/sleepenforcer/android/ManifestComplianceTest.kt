@@ -196,7 +196,7 @@ class ManifestComplianceTest {
         }
 
         assertNotNull("SleepGuardAccessibilityService must be declared", a11yService)
-        assertEquals("false", a11yService!!.getAttributeNS(ANDROID_NS, "exported"))
+        assertEquals("true", a11yService!!.getAttributeNS(ANDROID_NS, "exported"))
         assertEquals(
             "android.permission.BIND_ACCESSIBILITY_SERVICE",
             a11yService.getAttributeNS(ANDROID_NS, "permission")
@@ -230,6 +230,48 @@ class ManifestComplianceTest {
         assertTrue(
             "LockEnforcerService must declare non-empty PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
             hasSubtypeProperty
+        )
+    }
+
+    @Test
+    fun manifestDeclaresMainActivityAsAdaptiveLauncherWithoutOrientationLock() {
+        val appDir = resolveAppModuleDir()
+        val doc = parseXml(File(appDir, "src/main/AndroidManifest.xml"))
+
+        val activities = doc.getElementsByTagName("activity")
+        var mainActivity: Element? = null
+        for (i in 0 until activities.length) {
+            val elem = activities.item(i) as Element
+            if (elem.getAttributeNS(ANDROID_NS, "name") == ".ui.MainActivity") {
+                mainActivity = elem
+            }
+        }
+
+        assertNotNull("MainActivity must be declared", mainActivity)
+        assertEquals("true", mainActivity!!.getAttributeNS(ANDROID_NS, "exported"))
+        assertEquals("adjustResize", mainActivity.getAttributeNS(ANDROID_NS, "windowSoftInputMode"))
+        assertFalse(
+            "MainActivity must not hardcode screenOrientation",
+            mainActivity.hasAttributeNS(ANDROID_NS, "screenOrientation")
+        )
+        assertFalse(
+            "MainActivity must not disable resizeableActivity",
+            mainActivity.getAttributeNS(ANDROID_NS, "resizeableActivity") == "false"
+        )
+
+        val actionNodes = mainActivity.getElementsByTagName("action")
+        val actions = (0 until actionNodes.length)
+            .map { (actionNodes.item(it) as Element).getAttributeNS(ANDROID_NS, "name") }
+            .toSet()
+        val categoryNodes = mainActivity.getElementsByTagName("category")
+        val categories = (0 until categoryNodes.length)
+            .map { (categoryNodes.item(it) as Element).getAttributeNS(ANDROID_NS, "name") }
+            .toSet()
+
+        assertTrue("MainActivity must declare ACTION_MAIN", "android.intent.action.MAIN" in actions)
+        assertTrue(
+            "MainActivity must declare CATEGORY_LAUNCHER",
+            "android.intent.category.LAUNCHER" in categories
         )
     }
 

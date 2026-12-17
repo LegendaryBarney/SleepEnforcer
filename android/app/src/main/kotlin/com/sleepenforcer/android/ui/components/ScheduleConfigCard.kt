@@ -1,0 +1,612 @@
+package com.sleepenforcer.android.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerDefaults
+import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.sleepenforcer.android.ui.theme.SleepColors
+import com.sleepenforcer.domain.SleepSettings
+import java.time.DayOfWeek
+import java.util.Locale
+
+/**
+ * 睡眠排程設定卡：
+ * - 排程總開關
+ * - 開始鎖定時間（Material 3 24 小時制 TimePicker 對話框）
+ * - 持續時間（30/60/90/120 分快捷晶片 ＋ 5～480 分鐘自訂輸入框與即時夾限提示）
+ * - 啟用星期（一～日圓形選取鈕 ＋ 每天/平日快捷按鈕 ＋ 未勾選星期琥珀色提示）
+ * - 睡前預警（關閉 / 5 / 10 / 15 分鐘）
+ * - 霸屏提醒標語（含 x / 40 即時字數計數）
+ * - 儲存排程設定按鈕
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ScheduleConfigCard(
+    draftSettings: SleepSettings,
+    durationInputText: String,
+    isDurationOutOfRange: Boolean,
+    hasUnsavedChanges: Boolean,
+    isSaving: Boolean,
+    onScheduleEnabledChanged: (Boolean) -> Unit,
+    onStartTimeChanged: (hour: Int, minute: Int) -> Unit,
+    onDurationPresetSelected: (Int) -> Unit,
+    onDurationInputChanged: (String) -> Unit,
+    onDayToggled: (DayOfWeek) -> Unit,
+    onSelectEveryDay: () -> Unit,
+    onSelectWeekdays: () -> Unit,
+    onPreWarningSelected: (Int) -> Unit,
+    onReminderMessageChanged: (String) -> Unit,
+    onSaveClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var showTimePickerDialog by rememberSaveable { mutableStateOf(false) }
+
+    val formattedStartTime = String.format(
+        Locale.US,
+        "%02d:%02d",
+        draftSettings.startHour.coerceIn(0, 23),
+        draftSettings.startMinute.coerceIn(0, 59)
+    )
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
+        border = BorderStroke(1.dp, SleepColors.CardBorder)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp)
+        ) {
+            Text(
+                text = "睡眠排程設定",
+                style = MaterialTheme.typography.titleLarge,
+                color = SleepColors.TextPrimary
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 1. 排程總開關
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = SleepColors.InputSurface,
+                border = BorderStroke(1.dp, SleepColors.CardBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "排程總開關",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SleepColors.TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (draftSettings.scheduleEnabled) {
+                                "已啟用每日自動排程與睡前預警"
+                            } else {
+                                "已暫停，不會自動觸發睡眠鎖定"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (draftSettings.scheduleEnabled) {
+                                SleepColors.Emerald
+                            } else {
+                                SleepColors.CoralRed
+                            }
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Switch(
+                        checked = draftSettings.scheduleEnabled,
+                        onCheckedChange = onScheduleEnabledChanged,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = SleepColors.Background,
+                            checkedTrackColor = SleepColors.Emerald,
+                            uncheckedThumbColor = SleepColors.TextSecondary,
+                            uncheckedTrackColor = SleepColors.CardSurface,
+                            uncheckedBorderColor = SleepColors.CardBorder
+                        )
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 2. 開始鎖定時間（點擊開啟 24 小時制 TimePicker）
+            Text(
+                text = "開始鎖定時間（24 小時制）",
+                style = MaterialTheme.typography.titleMedium,
+                color = SleepColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { showTimePickerDialog = true },
+                shape = RoundedCornerShape(14.dp),
+                color = SleepColors.InputSurface,
+                border = BorderStroke(1.dp, SleepColors.CardBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = formattedStartTime,
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontSize = 26.sp,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = SleepColors.TextPrimary
+                        )
+                        Text(
+                            text = "支援跨午夜排程（例：23:30 開始持續 90 分鐘）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SleepColors.TextSecondary
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "調整開始時間",
+                            tint = SleepColors.Indigo,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "調整",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = SleepColors.Indigo
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // 3. 持續時間（快速晶片 + 自訂數字欄）
+            Text(
+                text = "持續時間",
+                style = MaterialTheme.typography.titleMedium,
+                color = SleepColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SleepSettings.DURATION_PRESETS.forEach { preset ->
+                    val selected = durationInputText.toIntOrNull() == preset
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onDurationPresetSelected(preset) },
+                        label = { Text("$preset 分") },
+                        colors = sleepFilterChipColors()
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = durationInputText,
+                onValueChange = onDurationInputChanged,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("自訂持續分鐘數（5～480 分鐘）") },
+                suffix = { Text("分鐘", color = SleepColors.TextSecondary) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                isError = isDurationOutOfRange,
+                supportingText = {
+                    if (isDurationOutOfRange) {
+                        Text(
+                            text = "輸入超出範圍或空白，儲存時將自動夾限至 5～480 分鐘",
+                            color = SleepColors.Amber
+                        )
+                    } else {
+                        Text(
+                            text = "預計鎖定區間：${draftSettings.sanitized().formatWindowRange()}",
+                            color = SleepColors.TextSecondary
+                        )
+                    }
+                },
+                colors = sleepTextFieldColors(),
+                shape = RoundedCornerShape(12.dp)
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = SleepColors.CardBorder)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 4. 啟用星期
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "啟用星期",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SleepColors.TextPrimary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QuickDayPresetButton(
+                        label = "每天",
+                        selected = draftSettings.enabledDays == SleepSettings.EVERY_DAY,
+                        onClick = onSelectEveryDay
+                    )
+                    QuickDayPresetButton(
+                        label = "平日",
+                        selected = draftSettings.enabledDays == SleepSettings.WEEKDAYS,
+                        onClick = onSelectWeekdays
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "依鎖定開始時間所屬星期判定",
+                style = MaterialTheme.typography.bodySmall,
+                color = SleepColors.TextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DayOfWeek.entries.forEach { day ->
+                    val selected = day in draftSettings.enabledDays
+                    DayCircleButton(
+                        label = shortChineseDay(day),
+                        selected = selected,
+                        onClick = { onDayToggled(day) }
+                    )
+                }
+            }
+
+            if (draftSettings.enabledDays.isEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = SleepColors.AmberContainer,
+                    border = BorderStroke(1.dp, SleepColors.Amber.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = null,
+                            tint = SleepColors.Amber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "尚未勾選任何星期，排程不會自動觸發",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = SleepColors.Amber
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+            HorizontalDivider(color = SleepColors.CardBorder)
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 5. 睡前預警
+            Text(
+                text = "睡前預警通知",
+                style = MaterialTheme.typography.titleMedium,
+                color = SleepColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SleepSettings.PRE_WARNING_OPTIONS.forEach { option ->
+                    val label = if (option == 0) "關閉" else "$option 分鐘"
+                    FilterChip(
+                        selected = draftSettings.preWarningMinutes == option,
+                        onClick = { onPreWarningSelected(option) },
+                        label = { Text(label) },
+                        colors = sleepFilterChipColors()
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "啟用後將於鎖定前最後 1 分鐘再次提醒",
+                style = MaterialTheme.typography.bodySmall,
+                color = SleepColors.TextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // 6. 霸屏提醒標語
+            val messageLength = draftSettings.reminderMessage.length
+            val isTooLong = messageLength > SleepSettings.MAX_REMINDER_LENGTH
+            OutlinedTextField(
+                value = draftSettings.reminderMessage,
+                onValueChange = onReminderMessageChanged,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("霸屏提醒標語") },
+                placeholder = {
+                    Text(
+                        text = SleepSettings.DEFAULT_REMINDER_MESSAGE,
+                        color = SleepColors.TextMuted
+                    )
+                },
+                singleLine = true,
+                isError = isTooLong,
+                supportingText = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = when {
+                                isTooLong -> "超過 40 字，儲存時將自動截斷"
+                                draftSettings.reminderMessage.isBlank() ->
+                                    "留空儲存自動恢復為「${SleepSettings.DEFAULT_REMINDER_MESSAGE}」"
+                                else -> "留空儲存自動恢復為「${SleepSettings.DEFAULT_REMINDER_MESSAGE}」"
+                            },
+                            color = if (isTooLong) SleepColors.Amber else SleepColors.TextSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "$messageLength / ${SleepSettings.MAX_REMINDER_LENGTH}",
+                            color = if (isTooLong) SleepColors.Amber else SleepColors.TextSecondary
+                        )
+                    }
+                },
+                colors = sleepTextFieldColors(),
+                shape = RoundedCornerShape(12.dp)
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            if (hasUnsavedChanges) {
+                Text(
+                    text = "有尚未儲存的排程變更",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = SleepColors.Amber,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+            }
+
+            // 7. 儲存按鈕
+            Button(
+                onClick = onSaveClick,
+                enabled = !isSaving,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SleepColors.Indigo,
+                    contentColor = SleepColors.TextPrimary
+                )
+            ) {
+                Text(
+                    text = if (isSaving) "儲存中…" else "儲存排程設定",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+            }
+        }
+    }
+
+    if (showTimePickerDialog) {
+        val timePickerState = rememberTimePickerState(
+            initialHour = draftSettings.startHour.coerceIn(0, 23),
+            initialMinute = draftSettings.startMinute.coerceIn(0, 59),
+            is24Hour = true
+        )
+
+        AlertDialog(
+            onDismissRequest = { showTimePickerDialog = false },
+            containerColor = SleepColors.CardSurface,
+            titleContentColor = SleepColors.TextPrimary,
+            textContentColor = SleepColors.TextPrimary,
+            title = {
+                Text(
+                    text = "選擇開始鎖定時間",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TimePicker(
+                        state = timePickerState,
+                        colors = TimePickerDefaults.colors(
+                            clockDialColor = SleepColors.InputSurface,
+                            clockDialSelectedContentColor = SleepColors.TextPrimary,
+                            clockDialUnselectedContentColor = SleepColors.TextSecondary,
+                            selectorColor = SleepColors.Indigo,
+                            containerColor = SleepColors.CardSurface,
+                            timeSelectorSelectedContainerColor = SleepColors.IndigoContainer,
+                            timeSelectorUnselectedContainerColor = SleepColors.InputSurface,
+                            timeSelectorSelectedContentColor = SleepColors.TextPrimary,
+                            timeSelectorUnselectedContentColor = SleepColors.TextSecondary
+                        )
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTimePickerDialog = false }) {
+                    Text("取消", color = SleepColors.TextSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onStartTimeChanged(timePickerState.hour, timePickerState.minute)
+                        showTimePickerDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SleepColors.Indigo,
+                        contentColor = SleepColors.TextPrimary
+                    )
+                ) {
+                    Text("確定")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun QuickDayPresetButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    OutlinedButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) SleepColors.Indigo else SleepColors.CardBorder
+        ),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (selected) SleepColors.IndigoContainer else SleepColors.InputSurface,
+            contentColor = if (selected) SleepColors.TextPrimary else SleepColors.TextSecondary
+        ),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium
+        )
+    }
+}
+
+@Composable
+private fun DayCircleButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val bgColor = if (selected) SleepColors.Indigo else SleepColors.InputSurface
+    val borderColor = if (selected) SleepColors.Indigo else SleepColors.CardBorder
+    val textColor = if (selected) SleepColors.TextPrimary else SleepColors.TextSecondary
+
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .border(1.dp, borderColor, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = textColor
+        )
+    }
+}
+
+@Composable
+internal fun sleepFilterChipColors() = FilterChipDefaults.filterChipColors(
+    containerColor = SleepColors.InputSurface,
+    labelColor = SleepColors.TextSecondary,
+    selectedContainerColor = SleepColors.IndigoContainer,
+    selectedLabelColor = SleepColors.TextPrimary
+)
+
+@Composable
+private fun sleepTextFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = SleepColors.TextPrimary,
+    unfocusedTextColor = SleepColors.TextPrimary,
+    focusedContainerColor = SleepColors.InputSurface,
+    unfocusedContainerColor = SleepColors.InputSurface,
+    focusedBorderColor = SleepColors.Indigo,
+    unfocusedBorderColor = SleepColors.CardBorder,
+    errorBorderColor = SleepColors.Amber,
+    focusedLabelColor = SleepColors.Indigo,
+    unfocusedLabelColor = SleepColors.TextSecondary,
+    errorLabelColor = SleepColors.Amber,
+    cursorColor = SleepColors.Indigo
+)

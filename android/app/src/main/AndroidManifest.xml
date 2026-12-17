@@ -24,6 +24,17 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SleepEnforcer">
 
+        <!-- 主設定與權限檢核畫面（不限制螢幕方向以合規 Android 17 大螢幕／摺疊機） -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <!-- 沉浸式全螢幕純黑鎖屏介面（不限制螢幕方向以合規 Android 17 大螢幕／摺疊機） -->
         <activity
             android:name=".guard.LockOverlayActivity"
@@ -35,7 +46,7 @@
         <!-- 主力防線：系統自啟無障礙守護服務（重開機自動恢復、1 秒內拉回、TYPE_ACCESSIBILITY_OVERLAY） -->
         <service
             android:name=".guard.SleepGuardAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
