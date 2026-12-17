@@ -24,8 +24,27 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SleepEnforcer">
 
+        <!-- 精準排程觸發接收器（僅供本 App AlarmManager 使用） -->
+        <receiver
+            android:name=".schedule.ScheduleAlarmReceiver"
+            android:exported="false" />
+
+        <!-- 跨重開機、App 更新與時間/時區異動恢復接收器（不直接啟動 FGS，改派 Expedited WorkManager） -->
+        <receiver
+            android:name=".schedule.BootCompletedReceiver"
+            android:directBootAware="false"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <!--
-            Activity / Service / Receiver 元件將依階段掛載於此（T3 / T4 / T5）：
+            守護引擎（T4）與 UI Activity（T5）將依階段掛載於此：
             - 所有 Activity 嚴禁寫死 android:screenOrientation 或 android:resizeableActivity="false"
             - LockEnforcerService 須宣告 foregroundServiceType="specialUse" 與 PROPERTY_SPECIAL_USE_FGS_SUBTYPE
             - SleepGuardAccessibilityService 須宣告 BIND_ACCESSIBILITY_SERVICE 與 @xml/accessibility_service_config

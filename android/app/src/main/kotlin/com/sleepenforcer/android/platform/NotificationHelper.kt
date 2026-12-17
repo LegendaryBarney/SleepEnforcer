@@ -1,0 +1,174 @@
+package com.sleepenforcer.android.platform
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.sleepenforcer.android.R
+import com.sleepenforcer.domain.WarningEvent
+import com.sleepenforcer.domain.WarningKind
+
+/**
+ * 集中管理睡前預警與鎖定前景常駐通知通道與發送。
+ * 全程檢查 POST_NOTIFICATIONS 權限並防禦 SecurityException，確保不因使用者拒權而閃退。
+ */
+class NotificationHelper(context: Context) {
+
+    private val appContext: Context = context.applicationContext
+    private val notificationManager: NotificationManager =
+        appContext.getSystemService(NotificationManager::class.java)
+
+    fun ensureChannelsCreated() {
+        val preWarningChannel = NotificationChannel(
+            CHANNEL_PRE_WARNING,
+            appContext.getString(R.string.notification_channel_pre_warning_name),
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = appContext.getString(R.string.notification_channel_pre_warning_desc)
+            enableVibration(true)
+        }
+
+        val lockGuardChannel = NotificationChannel(
+            CHANNEL_LOCK_GUARD,
+            appContext.getString(R.string.notification_channel_lock_guard_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = appContext.getString(R.string.notification_channel_lock_guard_desc)
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+
+        notificationManager.createNotificationChannel(preWarningChannel)
+        notificationManager.createNotificationChannel(lockGuardChannel)
+    }
+
+    fun showPreWarningNotification(event: WarningEvent): Boolean {
+        ensureChannelsCreated()
+        if (!hasPostNotificationPermission()) {
+            return false
+        }
+
+        val (notifId, title, content) = when (event.kind) {
+            WarningKind.PRIMARY -> Triple(
+                NOTIF_ID_PRIMARY_WARNING,
+                "SleepEnforcer 睡前提醒",
+                "距離強制睡眠鎖定還有約 ${event.remainingMinutes} 分鐘，請收尾手邊事項準備放下手機。"
+            )
+            WarningKind.FINAL_ONE_MINUTE -> Triple(
+                NOTIF_ID_FINAL_WARNING,
+                "SleepEnforcer 最後 1 分鐘提醒",
+                "即將在 1 分鐘內進入全螢幕睡眠鎖定，請立即完成收尾！"
+            )
+        }
+
+        val builder = NotificationCompat.Builder(appContext, CHANNEL_PRE_WARNING)
+            .setSmallIcon(R.drawable.ic_stat_sleep)
+            .setContentTitle(title)
+            .setContentText(content)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+
+        createLaunchPendingIntent()?.let { builder.setContentIntent(it) }
+
+        return try {
+            NotificationManagerCompat.from(appContext).notify(notifId, builder.build())
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun buildLockGuardNotification(
+        countdownHms: String,
+        isTestMode: Boolean,
+        windowRange: String
+    ): Notification {
+        ensureChannelsCreated()
+
+        val title = if (isTestMode) {
+            "SleepEnforcer 測試霸屏中（剩餘 $countdownHms）"
+        } else {
+            "SleepEnforcer 守護中（剩餘 $countdownHms）"
+        }
+        val content = if (isTestMode) {
+            "安全測試倒數中，倒數歸零後自動歸還手機控制權"
+        } else {
+            "鎖定時段 $windowRange・來電、緊急撥號與系統鬧鐘可正常使用"
+        }
+
+        return NotificationCompat.Builder(appContext, CHANNEL_LOCK_GUARD)
+            .setSmallIcon(R.drawable.ic_stat_sleep)
+            .setContentTitle(title)
+            .setContentText(content)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    fun updateLockGuardNotification(
+        countdownHms: String,
+        isTestMode: Boolean,
+        windowRange: String
+    ) {
+        if (!hasPostNotificationPermission()) {
+            return
+        }
+        val notification = buildLockGuardNotification(countdownHms, isTestMode, windowRange)
+        try {
+            NotificationManagerCompat.from(appContext).notify(NOTIF_ID_LOCK_ACTIVE, notification)
+        } catch (_: SecurityException) {
+            // 忽略無權限例外，絕不中斷鎖定守護
+        }
+    }
+
+    fun cancelPreWarningNotifications() {
+        notificationManager.cancel(NOTIF_ID_PRIMARY_WARNING)
+        notificationManager.cancel(NOTIF_ID_FINAL_WARNING)
+    }
+
+    private fun hasPostNotificationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun createLaunchPendingIntent(): PendingIntent? {
+        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
+            ?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            } ?: return null
+
+        return PendingIntent.getActivity(
+            appContext,
+            REQ_LAUNCH_APP,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    companion object {
+        const val CHANNEL_PRE_WARNING = "sleep_pre_warning"
+        const val CHANNEL_LOCK_GUARD = "sleep_lock_guard"
+
+        const val NOTIF_ID_PRIMARY_WARNING = 2001
+        const val NOTIF_ID_FINAL_WARNING = 2002
+        const val NOTIF_ID_LOCK_ACTIVE = 2003
+
+        private const val REQ_LAUNCH_APP = 2100
+    }
+}
