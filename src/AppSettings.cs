@@ -130,6 +130,21 @@ namespace SleepEnforcer
         [DataMember]
         public int SedentaryBreakMinutes { get; set; }
 
+        [DataMember]
+        public bool AutoCheckUpdates { get; set; }
+
+        [DataMember]
+        public string LastUpdateCheckUtc { get; set; }
+
+        [DataMember]
+        public string SkippedUpdateVersion { get; set; }
+
+        [DataMember]
+        public string SnoozedUpdateVersion { get; set; }
+
+        [DataMember]
+        public string SnoozedUntilUtc { get; set; }
+
         public AppSettings()
         {
             ApplyDefaults();
@@ -166,6 +181,12 @@ namespace SleepEnforcer
             EyeCareDurationSeconds = DefaultEyeCareDurationSeconds;
             SedentaryMultiplier = DefaultSedentaryMultiplier;
             SedentaryBreakMinutes = DefaultSedentaryBreakMinutes;
+
+            AutoCheckUpdates = true;
+            LastUpdateCheckUtc = "";
+            SkippedUpdateVersion = "";
+            SnoozedUpdateVersion = "";
+            SnoozedUntilUtc = "";
         }
 
         private static bool[] CreateDefaultWorkDays()
@@ -299,6 +320,12 @@ namespace SleepEnforcer
             copy.SedentaryMultiplier = SedentaryMultiplier;
             copy.SedentaryBreakMinutes = SedentaryBreakMinutes;
 
+            copy.AutoCheckUpdates = AutoCheckUpdates;
+            copy.LastUpdateCheckUtc = LastUpdateCheckUtc;
+            copy.SkippedUpdateVersion = SkippedUpdateVersion;
+            copy.SnoozedUpdateVersion = SnoozedUpdateVersion;
+            copy.SnoozedUntilUtc = SnoozedUntilUtc;
+
             return copy.Sanitize();
         }
 
@@ -353,6 +380,27 @@ namespace SleepEnforcer
             EyeCareDurationSeconds = ClampInt(EyeCareDurationSeconds, MinEyeCareDurationSeconds, MaxEyeCareDurationSeconds);
             SedentaryMultiplier = ClampInt(SedentaryMultiplier, MinSedentaryMultiplier, MaxSedentaryMultiplier);
             SedentaryBreakMinutes = ClampInt(SedentaryBreakMinutes, MinSedentaryBreakMinutes, MaxSedentaryBreakMinutes);
+
+            LastUpdateCheckUtc = UpdatePolicy.NormalizeIsoUtcOrEmpty(LastUpdateCheckUtc);
+
+            SemanticVersion skippedVer;
+            SkippedUpdateVersion = SemanticVersion.TryParse(SkippedUpdateVersion, out skippedVer)
+                ? skippedVer.ToString()
+                : "";
+
+            SemanticVersion snoozedVer;
+            bool validSnoozedVer = SemanticVersion.TryParse(SnoozedUpdateVersion, out snoozedVer);
+            string normalizedSnoozedUntil = UpdatePolicy.NormalizeIsoUtcOrEmpty(SnoozedUntilUtc);
+            if (validSnoozedVer && !string.IsNullOrEmpty(normalizedSnoozedUntil))
+            {
+                SnoozedUpdateVersion = snoozedVer.ToString();
+                SnoozedUntilUtc = normalizedSnoozedUntil;
+            }
+            else
+            {
+                SnoozedUpdateVersion = "";
+                SnoozedUntilUtc = "";
+            }
 
             return this;
         }
