@@ -1,3 +1,7 @@
+param(
+    [string]$OutPath = ""
+)
+
 $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -7,12 +11,20 @@ if (-not (Test-Path $cscPath)) {
     throw "Cannot find .NET Framework C# compiler at: $cscPath"
 }
 
-$distDir = Join-Path $projectRoot "dist"
-if (-not (Test-Path $distDir)) {
-    New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+if ([string]::IsNullOrWhiteSpace($OutPath)) {
+    $distDir = Join-Path $projectRoot "dist"
+    if (-not (Test-Path $distDir)) {
+        New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+    }
+    $outputExe = Join-Path $distDir "SleepEnforcer.exe"
 }
-
-$outputExe = Join-Path $distDir "SleepEnforcer.exe"
+else {
+    $outputExe = $OutPath
+    $outDir = Split-Path -Parent $outputExe
+    if (-not [string]::IsNullOrWhiteSpace($outDir) -and -not (Test-Path $outDir)) {
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    }
+}
 $srcDir = Join-Path $projectRoot "src"
 $sourceFiles = Get-ChildItem -Path $srcDir -Filter "*.cs" | Sort-Object Name | ForEach-Object { $_.FullName }
 

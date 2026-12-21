@@ -21,6 +21,7 @@ namespace SleepEnforcer
 
         private readonly Action<AppSettings> _onSaveSettings;
         private readonly Action<int, AppSettings> _onRequestTestLock;
+        private readonly ISleepMelodyPlayer _melodyPlayer;
 
         private Label _nextLockBanner;
         private CheckBox _chkScheduleEnabled;
@@ -29,7 +30,12 @@ namespace SleepEnforcer
         private Label _lblWindowPreview;
         private readonly CheckBox[] _dayCheckBoxes = new CheckBox[7];
         private ComboBox _cmbPreWarning;
+        private ComboBox _cmbReminderMode;
+        private TrackBar _trkMusicVolume;
+        private Label _lblMusicVolumeValue;
+        private Button _btnPreviewMelody;
         private TextBox _txtReminderMessage;
+        private CheckBox _chkAutoMuteOnLock;
         private CheckBox _chkAutoStart;
         private CheckBox _chkBlockControllers;
         private ComboBox _cmbTestSeconds;
@@ -39,21 +45,30 @@ namespace SleepEnforcer
         private Timer _statusRefreshTimer;
 
         private bool _forceRealClose;
+        private bool _isLoadingSettings;
 
         // Display order: Mon(1), Tue(2), Wed(3), Thu(4), Fri(5), Sat(6), Sun(0)
         private static readonly int[] DayDisplayOrder = new int[] { 1, 2, 3, 4, 5, 6, 0 };
         private static readonly string[] DayLabels = new string[] { "日", "一", "二", "三", "四", "五", "六" };
         private static readonly int[] PreWarningValues = new int[] { 0, 5, 10, 15 };
+        private static readonly ReminderMode[] ReminderModeValues = new ReminderMode[]
+        {
+            ReminderMode.AudioOnly,
+            ReminderMode.AudioAndNotification,
+            ReminderMode.NotificationOnly
+        };
         private static readonly int[] TestSecondValues = new int[] { 10, 15, 30 };
 
         public SettingsForm(
             AppSettings initialSettings,
             Icon windowIcon,
             Action<AppSettings> onSaveSettings,
-            Action<int, AppSettings> onRequestTestLock)
+            Action<int, AppSettings> onRequestTestLock,
+            ISleepMelodyPlayer melodyPlayer)
         {
             _onSaveSettings = onSaveSettings;
             _onRequestTestLock = onRequestTestLock;
+            _melodyPlayer = melodyPlayer;
 
             SuspendLayout();
 
@@ -68,13 +83,23 @@ namespace SleepEnforcer
             Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(560, 670);
+            ClientSize = new Size(560, 768);
 
             BuildLayout();
             ResumeLayout(true);
 
             LoadFromSettings(initialSettings);
             UpdateWindowPreview();
+
+            if (_melodyPlayer != null)
+            {
+                _melodyPlayer.PlaybackStateChanged += OnMelodyPlaybackStateChanged;
+                UpdatePreviewButtonState(_melodyPlayer.IsPlaying);
+            }
+            else
+            {
+                _btnPreviewMelody.Enabled = false;
+            }
 
             _statusRefreshTimer = new Timer();
             _statusRefreshTimer.Interval = 1000;
@@ -84,6 +109,7 @@ namespace SleepEnforcer
 
         public void ForceClose()
         {
+            StopMelodyPreview();
             _forceRealClose = true;
             Close();
         }
@@ -92,16 +118,33 @@ namespace SleepEnforcer
         {
             LoadFromSettings(settings);
             UpdateWindowPreview();
+            if (_melodyPlayer != null)
+            {
+                UpdatePreviewButtonState(_melodyPlayer.IsPlaying);
+            }
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            EnsureFitsWithinWorkingArea();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            StopMelodyPreview();
+
             if (!_forceRealClose && e.CloseReason == CloseReason.UserClosing)
             {
                 // Keep daemon alive in the System Tray when the user clicks the X button.
                 e.Cancel = true;
                 Hide();
                 return;
+            }
+
+            if (_melodyPlayer != null)
+            {
+                _melodyPlayer.PlaybackStateChanged -= OnMelodyPlaybackStateChanged;
             }
 
             if (_statusRefreshTimer != null)
@@ -112,6 +155,35 @@ namespace SleepEnforcer
             }
 
             base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _melodyPlayer != null)
+            {
+                _melodyPlayer.PlaybackStateChanged -= OnMelodyPlaybackStateChanged;
+            }
+            base.Dispose(disposing);
+        }
+
+        private void EnsureFitsWithinWorkingArea()
+        {
+            Rectangle workingArea = Screen.FromControl(this).WorkingArea;
+            int maxAllowedHeight = (int)(workingArea.Height * 0.92);
+            if (Height > maxAllowedHeight)
+            {
+                AutoScroll = true;
+                AutoScrollMargin = new Size(0, 14);
+
+                int targetHeight = Math.Max(420, (int)(workingArea.Height * 0.90));
+                int scrollBarWidth = SystemInformation.VerticalScrollBarWidth + 4;
+                int targetWidth = Math.Min(workingArea.Width - 24, Width + scrollBarWidth);
+
+                Size = new Size(targetWidth, targetHeight);
+                int left = workingArea.Left + Math.Max(0, (workingArea.Width - Width) / 2);
+                int top = workingArea.Top + Math.Max(0, (workingArea.Height - Height) / 2);
+                Location = new Point(left, top);
+            }
         }
 
         private void BuildLayout()
@@ -267,55 +339,131 @@ namespace SleepEnforcer
             lblDayHint.Location = new Point(14, 182);
             cardSchedule.Controls.Add(lblDayHint);
 
-            // Card 2: Reminders & Protections
-            Panel cardOptions = CreateCard(margin, 298, cardWidth, 174);
+            // Card 2: Reminders, Bedtime Melody & Protections
+            Panel cardOptions = CreateCard(margin, 298, cardWidth, 282);
             Controls.Add(cardOptions);
 
-            Label lblOptHeader = CreateSectionTitle("2. 提醒與防繞過保護", 14, 12);
+            Label lblOptHeader = CreateSectionTitle("2. 提醒、舒眠音樂與防繞過保護", 14, 12);
             cardOptions.Controls.Add(lblOptHeader);
 
             Label lblWarn = new Label();
-            lblWarn.Text = "睡前存檔預警：";
+            lblWarn.Text = "睡前預警時機：";
             lblWarn.AutoSize = true;
             lblWarn.ForeColor = TextSecondary;
-            lblWarn.Location = new Point(14, 46);
+            lblWarn.Location = new Point(14, 44);
             cardOptions.Controls.Add(lblWarn);
 
             _cmbPreWarning = new ComboBox();
             _cmbPreWarning.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbPreWarning.BackColor = InputBgColor;
             _cmbPreWarning.ForeColor = TextPrimary;
-            _cmbPreWarning.Width = 220;
-            _cmbPreWarning.Location = new Point(122, 42);
-            _cmbPreWarning.Items.Add("關閉預警通知");
-            _cmbPreWarning.Items.Add("鎖定前 5 分鐘與 1 分鐘通知（推薦）");
-            _cmbPreWarning.Items.Add("鎖定前 10 分鐘與 1 分鐘通知");
-            _cmbPreWarning.Items.Add("鎖定前 15 分鐘與 1 分鐘通知");
+            _cmbPreWarning.Width = 384;
+            _cmbPreWarning.Location = new Point(122, 40);
+            _cmbPreWarning.Items.Add("關閉睡前提醒");
+            _cmbPreWarning.Items.Add("鎖定前 5 分鐘與 1 分鐘（推薦）");
+            _cmbPreWarning.Items.Add("鎖定前 10 分鐘與 1 分鐘");
+            _cmbPreWarning.Items.Add("鎖定前 15 分鐘與 1 分鐘");
             _cmbPreWarning.SelectedIndexChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_cmbPreWarning);
+
+            Label lblReminderMode = new Label();
+            lblReminderMode.Text = "睡前提醒方式：";
+            lblReminderMode.AutoSize = true;
+            lblReminderMode.ForeColor = TextSecondary;
+            lblReminderMode.Location = new Point(14, 78);
+            cardOptions.Controls.Add(lblReminderMode);
+
+            _cmbReminderMode = new ComboBox();
+            _cmbReminderMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbReminderMode.BackColor = InputBgColor;
+            _cmbReminderMode.ForeColor = TextPrimary;
+            _cmbReminderMode.Width = 384;
+            _cmbReminderMode.Location = new Point(122, 74);
+            _cmbReminderMode.Items.Add("僅播放舒眠音樂（不彈畫面通知，預設）");
+            _cmbReminderMode.Items.Add("舒眠音樂 ＋ 畫面通知");
+            _cmbReminderMode.Items.Add("僅畫面通知");
+            _cmbReminderMode.SelectedIndexChanged += delegate { ClearSaveFeedback(); };
+            cardOptions.Controls.Add(_cmbReminderMode);
+
+            Label lblMusicVolume = new Label();
+            lblMusicVolume.Text = "舒眠音樂音量：";
+            lblMusicVolume.AutoSize = true;
+            lblMusicVolume.ForeColor = TextSecondary;
+            lblMusicVolume.Location = new Point(14, 114);
+            cardOptions.Controls.Add(lblMusicVolume);
+
+            _trkMusicVolume = new TrackBar();
+            _trkMusicVolume.AutoSize = false;
+            _trkMusicVolume.Minimum = AppSettings.MinMusicVolumePercent;
+            _trkMusicVolume.Maximum = AppSettings.MaxMusicVolumePercent;
+            _trkMusicVolume.TickFrequency = 10;
+            _trkMusicVolume.SmallChange = 5;
+            _trkMusicVolume.LargeChange = 10;
+            _trkMusicVolume.TickStyle = TickStyle.BottomRight;
+            _trkMusicVolume.BackColor = CardColor;
+            _trkMusicVolume.Size = new Size(194, 34);
+            _trkMusicVolume.Location = new Point(118, 108);
+            _trkMusicVolume.ValueChanged += delegate
+            {
+                _lblMusicVolumeValue.Text = _trkMusicVolume.Value + "%";
+                ClearSaveFeedback();
+            };
+            cardOptions.Controls.Add(_trkMusicVolume);
+
+            _lblMusicVolumeValue = new Label();
+            _lblMusicVolumeValue.Text = AppSettings.DefaultMusicVolumePercent + "%";
+            _lblMusicVolumeValue.Font = new Font("Consolas", 10f, FontStyle.Bold);
+            _lblMusicVolumeValue.ForeColor = Color.FromArgb(147, 197, 253);
+            _lblMusicVolumeValue.AutoSize = false;
+            _lblMusicVolumeValue.TextAlign = ContentAlignment.MiddleRight;
+            _lblMusicVolumeValue.Size = new Size(44, 22);
+            _lblMusicVolumeValue.Location = new Point(316, 113);
+            cardOptions.Controls.Add(_lblMusicVolumeValue);
+
+            _btnPreviewMelody = new Button();
+            _btnPreviewMelody.Text = "♪ 試聽舒眠音樂";
+            _btnPreviewMelody.BackColor = InputBgColor;
+            _btnPreviewMelody.ForeColor = TextPrimary;
+            _btnPreviewMelody.FlatStyle = FlatStyle.Flat;
+            _btnPreviewMelody.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
+            _btnPreviewMelody.FlatAppearance.BorderSize = 1;
+            _btnPreviewMelody.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold);
+            _btnPreviewMelody.Size = new Size(138, 30);
+            _btnPreviewMelody.Location = new Point(368, 108);
+            _btnPreviewMelody.Cursor = Cursors.Hand;
+            _btnPreviewMelody.Click += OnPreviewMelodyClick;
+            cardOptions.Controls.Add(_btnPreviewMelody);
 
             Label lblMsg = new Label();
             lblMsg.Text = "霸屏顯示標語：";
             lblMsg.AutoSize = true;
             lblMsg.ForeColor = TextSecondary;
-            lblMsg.Location = new Point(14, 82);
+            lblMsg.Location = new Point(14, 154);
             cardOptions.Controls.Add(lblMsg);
 
             _txtReminderMessage = new TextBox();
             _txtReminderMessage.MaxLength = 40;
             _txtReminderMessage.Width = 384;
-            _txtReminderMessage.Location = new Point(122, 78);
+            _txtReminderMessage.Location = new Point(122, 150);
             _txtReminderMessage.BackColor = InputBgColor;
             _txtReminderMessage.ForeColor = TextPrimary;
             _txtReminderMessage.BorderStyle = BorderStyle.FixedSingle;
             _txtReminderMessage.TextChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_txtReminderMessage);
 
+            _chkAutoMuteOnLock = new CheckBox();
+            _chkAutoMuteOnLock.Text = "鎖定時自動靜音系統主音量，結束後自動恢復原狀態";
+            _chkAutoMuteOnLock.AutoSize = true;
+            _chkAutoMuteOnLock.ForeColor = TextPrimary;
+            _chkAutoMuteOnLock.Location = new Point(14, 188);
+            _chkAutoMuteOnLock.CheckedChanged += delegate { ClearSaveFeedback(); };
+            cardOptions.Controls.Add(_chkAutoMuteOnLock);
+
             _chkAutoStart = new CheckBox();
             _chkAutoStart.Text = "開機自動啟動（重開機若仍在鎖定時段內會立即接續鎖定）";
             _chkAutoStart.AutoSize = true;
             _chkAutoStart.ForeColor = TextPrimary;
-            _chkAutoStart.Location = new Point(14, 114);
+            _chkAutoStart.Location = new Point(14, 217);
             _chkAutoStart.CheckedChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_chkAutoStart);
 
@@ -323,31 +471,31 @@ namespace SleepEnforcer
             _chkBlockControllers.Text = "鎖定時自動關閉無線手把桌面對應程式（如 Steam、DS4Windows）";
             _chkBlockControllers.AutoSize = true;
             _chkBlockControllers.ForeColor = TextPrimary;
-            _chkBlockControllers.Location = new Point(14, 142);
+            _chkBlockControllers.Location = new Point(14, 246);
             _chkBlockControllers.CheckedChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_chkBlockControllers);
 
             // Card 3: Instant Safe Test Mode
-            Panel cardTest = CreateCard(margin, 484, cardWidth, 108);
+            Panel cardTest = CreateCard(margin, 592, cardWidth, 112);
             Controls.Add(cardTest);
 
             Label lblTestHeader = CreateSectionTitle("3. 立即測試霸屏（無需等待半夜）", 14, 12);
             cardTest.Controls.Add(lblTestHeader);
 
             Label lblTestDesc = new Label();
-            lblTestDesc.Text = "驗證多螢幕黑屏覆蓋、游標釘選、鍵盤攔截，以及倒數結束後的完整控制權復原（測試不會關閉 Steam）。";
+            lblTestDesc.Text = "驗證多螢幕黑屏覆蓋、游標釘選與鍵盤攔截；若已開啟自動靜音，將一併驗證靜音與倒數結束恢復原音量（不會關閉 Steam）。";
             lblTestDesc.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
             lblTestDesc.ForeColor = TextSecondary;
             lblTestDesc.AutoSize = false;
-            lblTestDesc.Size = new Size(cardWidth - 28, 34);
-            lblTestDesc.Location = new Point(14, 36);
+            lblTestDesc.Size = new Size(cardWidth - 28, 36);
+            lblTestDesc.Location = new Point(14, 35);
             cardTest.Controls.Add(lblTestDesc);
 
             Label lblTestLen = new Label();
             lblTestLen.Text = "測試秒數：";
             lblTestLen.AutoSize = true;
             lblTestLen.ForeColor = TextSecondary;
-            lblTestLen.Location = new Point(14, 76);
+            lblTestLen.Location = new Point(14, 78);
             cardTest.Controls.Add(lblTestLen);
 
             _cmbTestSeconds = new ComboBox();
@@ -355,7 +503,7 @@ namespace SleepEnforcer
             _cmbTestSeconds.BackColor = InputBgColor;
             _cmbTestSeconds.ForeColor = TextPrimary;
             _cmbTestSeconds.Width = 140;
-            _cmbTestSeconds.Location = new Point(92, 72);
+            _cmbTestSeconds.Location = new Point(92, 74);
             _cmbTestSeconds.Items.Add("10 秒");
             _cmbTestSeconds.Items.Add("15 秒（推薦）");
             _cmbTestSeconds.Items.Add("30 秒");
@@ -370,7 +518,7 @@ namespace SleepEnforcer
             _btnRunTest.FlatAppearance.BorderSize = 0;
             _btnRunTest.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
             _btnRunTest.Size = new Size(168, 30);
-            _btnRunTest.Location = new Point(340, 69);
+            _btnRunTest.Location = new Point(340, 71);
             _btnRunTest.Cursor = Cursors.Hand;
             _btnRunTest.Click += OnRunTestClick;
             cardTest.Controls.Add(_btnRunTest);
@@ -382,7 +530,7 @@ namespace SleepEnforcer
             _lblSaveFeedback.ForeColor = TextSecondary;
             _lblSaveFeedback.AutoSize = false;
             _lblSaveFeedback.Size = new Size(275, 34);
-            _lblSaveFeedback.Location = new Point(margin, 610);
+            _lblSaveFeedback.Location = new Point(margin, 718);
             Controls.Add(_lblSaveFeedback);
 
             _btnSave = new Button();
@@ -393,7 +541,7 @@ namespace SleepEnforcer
             _btnSave.FlatAppearance.BorderSize = 0;
             _btnSave.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
             _btnSave.Size = new Size(112, 34);
-            _btnSave.Location = new Point(304, 608);
+            _btnSave.Location = new Point(304, 716);
             _btnSave.Cursor = Cursors.Hand;
             _btnSave.Click += OnSaveClick;
             Controls.Add(_btnSave);
@@ -405,9 +553,13 @@ namespace SleepEnforcer
             btnMinimize.FlatStyle = FlatStyle.Flat;
             btnMinimize.FlatAppearance.BorderSize = 0;
             btnMinimize.Size = new Size(118, 34);
-            btnMinimize.Location = new Point(424, 608);
+            btnMinimize.Location = new Point(424, 716);
             btnMinimize.Cursor = Cursors.Hand;
-            btnMinimize.Click += delegate { Hide(); };
+            btnMinimize.Click += delegate
+            {
+                StopMelodyPreview();
+                Hide();
+            };
             Controls.Add(btnMinimize);
         }
 
@@ -449,30 +601,55 @@ namespace SleepEnforcer
 
         private void LoadFromSettings(AppSettings settings)
         {
-            AppSettings s = settings.Clone();
-            _chkScheduleEnabled.Checked = s.ScheduleEnabled;
-            _dtpStartTime.Value = DateTime.Today.AddHours(s.StartHour).AddMinutes(s.StartMinute);
-            _nudDuration.Value = s.DurationMinutes;
-
-            for (int i = 0; i < 7; i++)
+            _isLoadingSettings = true;
+            try
             {
-                _dayCheckBoxes[i].Checked = s.EnabledDays[i];
-            }
+                AppSettings s = settings.Clone();
+                _chkScheduleEnabled.Checked = s.ScheduleEnabled;
+                _dtpStartTime.Value = DateTime.Today.AddHours(s.StartHour).AddMinutes(s.StartMinute);
+                _nudDuration.Value = s.DurationMinutes;
 
-            int warnIndex = 1;
-            for (int i = 0; i < PreWarningValues.Length; i++)
-            {
-                if (PreWarningValues[i] == s.PreWarningMinutes)
+                for (int i = 0; i < 7; i++)
                 {
-                    warnIndex = i;
-                    break;
+                    _dayCheckBoxes[i].Checked = s.EnabledDays[i];
                 }
-            }
-            _cmbPreWarning.SelectedIndex = warnIndex;
 
-            _txtReminderMessage.Text = s.ReminderMessage;
-            _chkAutoStart.Checked = s.AutoStartEnabled;
-            _chkBlockControllers.Checked = s.BlockControllerApps;
+                int warnIndex = 1;
+                for (int i = 0; i < PreWarningValues.Length; i++)
+                {
+                    if (PreWarningValues[i] == s.PreWarningMinutes)
+                    {
+                        warnIndex = i;
+                        break;
+                    }
+                }
+                _cmbPreWarning.SelectedIndex = warnIndex;
+
+                ReminderMode mode = s.GetReminderMode();
+                int modeIndex = 0;
+                for (int i = 0; i < ReminderModeValues.Length; i++)
+                {
+                    if (ReminderModeValues[i] == mode)
+                    {
+                        modeIndex = i;
+                        break;
+                    }
+                }
+                _cmbReminderMode.SelectedIndex = modeIndex;
+
+                int normalizedVolume = SleepMelodySynthesizer.NormalizeVolumePercent(s.MusicVolumePercent);
+                _trkMusicVolume.Value = normalizedVolume;
+                _lblMusicVolumeValue.Text = normalizedVolume + "%";
+
+                _txtReminderMessage.Text = s.ReminderMessage;
+                _chkAutoMuteOnLock.Checked = s.AutoMuteOnLock;
+                _chkAutoStart.Checked = s.AutoStartEnabled;
+                _chkBlockControllers.Checked = s.BlockControllerApps;
+            }
+            finally
+            {
+                _isLoadingSettings = false;
+            }
         }
 
         private AppSettings BuildSettingsFromUi()
@@ -493,7 +670,15 @@ namespace SleepEnforcer
                 ? PreWarningValues[warnIdx]
                 : 5;
 
+            int modeIdx = _cmbReminderMode.SelectedIndex;
+            ReminderMode selectedMode = (modeIdx >= 0 && modeIdx < ReminderModeValues.Length)
+                ? ReminderModeValues[modeIdx]
+                : ReminderMode.AudioOnly;
+            s.SetReminderMode(selectedMode);
+
+            s.MusicVolumePercent = _trkMusicVolume.Value;
             s.ReminderMessage = _txtReminderMessage.Text;
+            s.AutoMuteOnLock = _chkAutoMuteOnLock.Checked;
             s.AutoStartEnabled = _chkAutoStart.Checked;
             s.BlockControllerApps = _chkBlockControllers.Checked;
             return s.Sanitize();
@@ -540,10 +725,84 @@ namespace SleepEnforcer
 
         private void ClearSaveFeedback()
         {
-            if (_lblSaveFeedback != null)
+            if (!_isLoadingSettings && _lblSaveFeedback != null)
             {
                 _lblSaveFeedback.ForeColor = TextSecondary;
                 _lblSaveFeedback.Text = "設定已修改，請點擊「儲存設定」套用";
+            }
+        }
+
+        private void OnPreviewMelodyClick(object sender, EventArgs e)
+        {
+            if (_melodyPlayer == null)
+            {
+                return;
+            }
+
+            if (_melodyPlayer.IsPlaying)
+            {
+                _melodyPlayer.Stop();
+            }
+            else
+            {
+                _melodyPlayer.Play(MelodyKind.Primary, _trkMusicVolume.Value);
+            }
+        }
+
+        private void StopMelodyPreview()
+        {
+            if (_melodyPlayer != null)
+            {
+                _melodyPlayer.Stop();
+            }
+        }
+
+        private void OnMelodyPlaybackStateChanged(bool isPlaying)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action<bool>(UpdatePreviewButtonState), isPlaying);
+                    }
+                    catch
+                    {
+                    }
+                }
+                return;
+            }
+
+            UpdatePreviewButtonState(isPlaying);
+        }
+
+        private void UpdatePreviewButtonState(bool isPlaying)
+        {
+            if (IsDisposed || _btnPreviewMelody == null)
+            {
+                return;
+            }
+
+            if (isPlaying)
+            {
+                _btnPreviewMelody.Text = "■ 停止試聽";
+                _btnPreviewMelody.BackColor = AccentAmber;
+                _btnPreviewMelody.ForeColor = Color.White;
+                _btnPreviewMelody.FlatAppearance.BorderSize = 0;
+            }
+            else
+            {
+                _btnPreviewMelody.Text = "♪ 試聽舒眠音樂";
+                _btnPreviewMelody.BackColor = InputBgColor;
+                _btnPreviewMelody.ForeColor = TextPrimary;
+                _btnPreviewMelody.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
+                _btnPreviewMelody.FlatAppearance.BorderSize = 1;
             }
         }
 
@@ -572,6 +831,7 @@ namespace SleepEnforcer
                     "• 所有螢幕將被全黑視窗覆蓋並置頂\n" +
                     "• 滑鼠游標將隱藏並鎖定於主螢幕中央\n" +
                     "• 鍵盤輸入將被攔截（仍保留系統 Ctrl+Alt+Del）\n" +
+                    "• 若已開啟鎖屏自動靜音，將一併驗證靜音與倒數結束恢復原音量\n" +
                     "• 測試模式不會關閉 Steam 等程式\n\n" +
                     "倒數 {0} 秒結束後將自動完整歸還控制權。確定現在測試？",
                     seconds),
@@ -584,6 +844,7 @@ namespace SleepEnforcer
                 return;
             }
 
+            StopMelodyPreview();
             AppSettings previewSettings = BuildSettingsFromUi();
             if (_onRequestTestLock != null)
             {

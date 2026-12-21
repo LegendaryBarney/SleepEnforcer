@@ -160,7 +160,8 @@ namespace SleepEnforcer
                     _settings,
                     _standbyIcon,
                     OnSettingsSaved,
-                    OnRequestTestLock);
+                    OnRequestTestLock,
+                    _melodyPlayer);
             }
             else
             {
@@ -314,7 +315,7 @@ namespace SleepEnforcer
                 ShowSettingsWindow();
                 MessageBox.Show(
                     _settingsForm,
-                    "霸屏測試已結束！\n\n滑鼠游標、低階鍵盤與多螢幕控制權皆已完整歸還，請確認操作是否一切正常。",
+                    "霸屏測試已結束！\n\n滑鼠游標、低階鍵盤與多螢幕控制權皆已完整歸還；若已開啟鎖屏自動靜音，系統音量亦已自動恢復原狀態，請確認操作是否一切正常。",
                     "SleepEnforcer 測試完成",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
