@@ -61,6 +61,7 @@ namespace SleepEnforcer
 
         // Dynamic update banner (hidden unless UpdateAvailable / ReadyToInstall)
         private Panel _updateBannerPanel;
+        private bool _isUpdateBannerVisible;
         private Label _lblUpdateBannerTitle;
         private Label _lblUpdateBannerSummary;
         private Button _btnViewReleaseNotes;
@@ -477,7 +478,7 @@ namespace SleepEnforcer
             int gap = Math.Max(4, (int)Math.Round(8.0 * _dpiScale));
             int y = _btnTabNight.Bottom + gap;
 
-            if (_updateBannerPanel != null && _updateBannerPanel.Visible)
+            if (_updateBannerPanel != null && _isUpdateBannerVisible)
             {
                 _updateBannerPanel.Top = y;
                 y = _updateBannerPanel.Bottom + gap;
@@ -636,6 +637,7 @@ namespace SleepEnforcer
             _updateBannerPanel.BackColor = UpdateBannerBgColor;
             _updateBannerPanel.Location = new Point(x, y);
             _updateBannerPanel.Size = new Size(cardWidth, 74);
+            _isUpdateBannerVisible = false;
             _updateBannerPanel.Visible = false;
             _updateBannerPanel.Paint += delegate(object sender, PaintEventArgs pe)
             {
@@ -2037,6 +2039,7 @@ namespace SleepEnforcer
 
             _panelUpdateProgressRow.Visible = false;
             _panelUpdateStatusRow.Visible = true;
+            bool showActionButton = false;
             _btnUpdateAction.Visible = false;
             _isActionButtonWebFallback = false;
 
@@ -2061,6 +2064,7 @@ namespace SleepEnforcer
                     _btnUpdateAction.BackColor = AccentBlue;
                     _btnUpdateAction.ForeColor = Color.White;
                     _btnUpdateAction.FlatAppearance.BorderSize = 0;
+                    showActionButton = true;
                     _btnUpdateAction.Visible = true;
                     break;
                 case UpdateState.Error:
@@ -2080,6 +2084,7 @@ namespace SleepEnforcer
                         _btnUpdateAction.ForeColor = TextPrimary;
                         _btnUpdateAction.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
                         _btnUpdateAction.FlatAppearance.BorderSize = 1;
+                        showActionButton = true;
                         _btnUpdateAction.Visible = true;
                     }
                     break;
@@ -2092,18 +2097,20 @@ namespace SleepEnforcer
                     break;
             }
 
-            _lblUpdateStatus.Width = _btnUpdateAction.Visible
+            // Use tracked boolean instead of child Control.Visible getter, which returns false while parent Form is hidden.
+            _lblUpdateStatus.Width = showActionButton
                 ? Math.Max(120, _panelUpdateStatusRow.Width - _btnUpdateAction.Width - 6)
                 : _panelUpdateStatusRow.Width;
         }
 
         private void SetUpdateBannerVisible(bool visible)
         {
-            if (_updateBannerPanel == null || _updateBannerPanel.Visible == visible)
+            if (_updateBannerPanel == null || _isUpdateBannerVisible == visible)
             {
                 return;
             }
 
+            _isUpdateBannerVisible = visible;
             _updateBannerPanel.Visible = visible;
             ReflowVerticalLayout();
             if (IsHandleCreated && WindowState != FormWindowState.Minimized)
