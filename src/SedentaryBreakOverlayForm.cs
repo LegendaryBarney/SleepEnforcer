@@ -334,13 +334,14 @@ namespace SleepEnforcer
             if (contentWidth < 520) contentWidth = Math.Max(320, primaryRect.Width - 24);
             int contentLeft = centerX - (contentWidth / 2);
 
-            using (Font badgeFont = new Font("Microsoft JhengHei UI", 14f * scale, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font titleFont = new Font("Microsoft JhengHei UI", 36f * scale, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font countdownFont = new Font("Microsoft JhengHei UI", 42f * scale, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font cardTitleFont = new Font("Microsoft JhengHei UI", 16f * scale, FontStyle.Bold, GraphicsUnit.Point))
-            using (Font cardBodyFont = new Font("Microsoft JhengHei UI", 12.5f * scale, FontStyle.Regular, GraphicsUnit.Point))
-            using (Font subFont = new Font("Microsoft JhengHei UI", 13.5f * scale, FontStyle.Regular, GraphicsUnit.Point))
-            using (Font btnFont = new Font("Microsoft JhengHei UI", 13.5f * scale, FontStyle.Bold, GraphicsUnit.Point))
+            const float pxPerPt = 96f / 72f;
+            using (Font badgeFont = new Font("Microsoft JhengHei UI", 14f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font titleFont = new Font("Microsoft JhengHei UI", 36f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font countdownFont = new Font("Microsoft JhengHei UI", 42f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font cardTitleFont = new Font("Microsoft JhengHei UI", 16f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font cardBodyFont = new Font("Microsoft JhengHei UI", 12.5f * pxPerPt * scale, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font subFont = new Font("Microsoft JhengHei UI", 13.5f * pxPerPt * scale, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font btnFont = new Font("Microsoft JhengHei UI", 13.5f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
             using (SolidBrush badgeBrush = new SolidBrush(TestBadgeAmber))
             using (SolidBrush titleBrush = new SolidBrush(TextPrimary))
             using (SolidBrush countdownBrush = new SolidBrush(CountdownIceBlue))
@@ -450,7 +451,7 @@ namespace SleepEnforcer
                     centerFormat);
 
                 // 6. Bottom 3-second continuous hold emergency unlock button
-                int btnWidth = (int)(340 * scale);
+                int btnWidth = (int)(360 * scale);
                 int btnHeight = (int)(54 * scale);
                 int btnTop = cardTop + cardHeight + (int)(108 * scale);
                 int maxBtnTop = primaryRect.Bottom - btnHeight - (int)(36 * scale);

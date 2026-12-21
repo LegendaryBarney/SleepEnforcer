@@ -285,7 +285,7 @@ namespace SleepEnforcer
             _sedentaryController.ForceReleaseAll();
             EvaluateState();
 
-            if (wasTest)
+            if (wasTest && !_lockController.IsLocked)
             {
                 ShowSedentaryTestCompletedFeedback(SedentaryTestOutcome.EmergencyUnlocked);
             }
@@ -635,6 +635,44 @@ namespace SleepEnforcer
             }
         }
 
+        private string FormatShortWorkGuardTooltip(SedentaryTickSnapshot snapshot)
+        {
+            if (snapshot == null)
+            {
+                return "工作護眼待命";
+            }
+
+            switch (snapshot.State)
+            {
+                case SedentaryGuardState.OutsideWorkHours:
+                    return "工作護眼非時段";
+                case SedentaryGuardState.YieldedToNightLock:
+                    return "夜間睡眠鎖優先";
+                case SedentaryGuardState.Working:
+                    if (snapshot.IsIdleResting)
+                    {
+                        return "離座重置待命";
+                    }
+                    if (snapshot.SedentaryMultiplier <= 1)
+                    {
+                        return "久坐 " + SchedulePolicy.FormatCountdown(snapshot.TimeUntilNextSedentaryBreak);
+                    }
+                    return "護眼 " + SchedulePolicy.FormatCountdown(snapshot.TimeUntilNextCycle)
+                        + " / 久坐 " + SchedulePolicy.FormatCountdown(snapshot.TimeUntilNextSedentaryBreak);
+                case SedentaryGuardState.EyeCareBanner:
+                case SedentaryGuardState.PreviewEyeCare:
+                    return "護眼提示 " + SchedulePolicy.FormatCountdown(snapshot.PhaseRemaining);
+                case SedentaryGuardState.PreBreakWarning:
+                    return "久坐預告 " + SchedulePolicy.FormatCountdown(snapshot.PhaseRemaining);
+                case SedentaryGuardState.SedentaryBreakLock:
+                case SedentaryGuardState.TestSedentaryBreak:
+                    return "久坐休息 " + SchedulePolicy.FormatCountdown(snapshot.PhaseRemaining);
+                case SedentaryGuardState.Disabled:
+                default:
+                    return "工作護眼待命";
+            }
+        }
+
         private void UpdateTrayVisuals(bool isLocked)
         {
             bool isSedentaryOverlay = !isLocked && _sedentaryController.IsOverlayActive;
@@ -661,11 +699,11 @@ namespace SleepEnforcer
             }
             else if (_settings.SedentaryGuardEnabled && _settings.ScheduleEnabled)
             {
-                tooltip = "SleepEnforcer — 夜間與工作護眼守護中";
+                tooltip = "SleepEnforcer｜夜間＋" + FormatShortWorkGuardTooltip(_lastSedentarySnapshot);
             }
             else if (_settings.SedentaryGuardEnabled)
             {
-                tooltip = "SleepEnforcer — 工作護眼守護中 (" + _settings.FormatWorkWindowRange() + ")";
+                tooltip = "SleepEnforcer｜" + FormatShortWorkGuardTooltip(_lastSedentarySnapshot);
             }
             else
             {

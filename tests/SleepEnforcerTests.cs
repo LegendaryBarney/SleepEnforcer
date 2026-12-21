@@ -80,6 +80,16 @@ namespace SleepEnforcer.Tests
             RunTest("HoldToUnlock: 1.5s release resets to zero; continuous 3.0s unlocks cleanly", TestHoldToUnlockTrackerAbortAndComplete);
             RunTest("Display: Bottom-center banner stays above taskbar, away from top-right, handles offsets & clamping", TestDisplayBottomCenterBannerLocation);
 
+            RunTest("QA2: AppSettings.LoadOrDefault upgrades physical v2.0.0 & v2.1.0 files and handles empty/corrupt JSON", TestQa2PhysicalSettingsUpgradeAndCorruption);
+            RunTest("QA2: Sedentary parameter exact min/max boundaries, extreme ints, and cross-midnight summary", TestQa2SedentaryParameterExactBoundaries);
+            RunTest("QA2: WorkSchedulePolicy boundary ticks, 23:59-00:00 shift, null/short days, and invalid time throws", TestQa2WorkScheduleEdgeCases);
+            RunTest("QA2: Sedentary SM multiplier N=6 runs 5 eye-care banners before 6th cycle pre-warning & break", TestQa2SedentaryMultiplierN6);
+            RunTest("QA2: Sedentary SM night lock preempts all workday states incl. Working, EyeCareBanner, PreBreakWarning", TestQa2NightLockPreemptsAllStates);
+            RunTest("QA2: Sedentary SM post-break idle latch, session lock on PreBreakWarning, and preview/test clamping", TestQa2PostBreakIdleSessionLockAndClamping);
+            RunTest("QA2: HoldToUnlockTracker strict boundaries (0s, 2.999s, 3.0s, 3.5s, idle Update, re-hold)", TestQa2HoldToUnlockStrictBoundaries);
+            RunTest("QA2: DisplayLayoutHelper bottom-center across 1080p, 1366x768, 125/150/200% DPI & top taskbar", TestQa2BannerGeometryAcrossResolutionsAndDpi);
+            RunTest("QA2: Red-line audit - sedentary isolation, night-lock zero backdoor, BMP glyphs, zero TabControl", TestQa2RedLineStructuralAudit);
+
             Console.WriteLine();
             Console.WriteLine("Results: {0} passed, {1} failed", _passed, _failed);
             return _failed == 0 ? 0 : 1;
@@ -1923,6 +1933,523 @@ namespace SleepEnforcer.Tests
             Rectangle tinyScreen = new Rectangle(100, 50, 400, 40);
             Point clamped = DisplayLayoutHelper.CalculateBottomCenterBannerLocation(tinyScreen, banner, 18);
             AssertEqual(new Point(100, 50), clamped, "Oversized banner clamps to working area Left/Top");
+        }
+
+        private static string FindRepoRootForAudit()
+        {
+            string[] starts = new string[]
+            {
+                Environment.CurrentDirectory,
+                AppDomain.CurrentDomain.BaseDirectory
+            };
+
+            for (int s = 0; s < starts.Length; s++)
+            {
+                string current = starts[s];
+                for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(current); depth++)
+                {
+                    if (File.Exists(Path.Combine(Path.Combine(current, "src"), "SedentaryBreakController.cs")))
+                    {
+                        return current;
+                    }
+                    DirectoryInfo parent = Directory.GetParent(current);
+                    current = parent != null ? parent.FullName : null;
+                }
+            }
+
+            throw new Exception("Could not locate repository root containing src\\SedentaryBreakController.cs");
+        }
+
+        private static void TestQa2PhysicalSettingsUpgradeAndCorruption()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "SleepEnforcerQa2_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // 1) Physical v2.0.0 JSON (no audio fields, no sedentary fields)
+                string v200Path = Path.Combine(tempDir, "settings_v200.json");
+                string v200Json =
+                    "{" +
+                    "\"AutoStartEnabled\":false," +
+                    "\"BlockControllerApps\":false," +
+                    "\"DurationMinutes\":45," +
+                    "\"EnabledDays\":[false,true,true,true,true,true,false]," +
+                    "\"PreWarningMinutes\":10," +
+                    "\"ReminderMessage\":\"準時休息\"," +
+                    "\"ScheduleEnabled\":true," +
+                    "\"StartHour\":23," +
+                    "\"StartMinute\":50" +
+                    "}";
+                File.WriteAllText(v200Path, v200Json, Encoding.UTF8);
+
+                AppSettings up200 = AppSettings.LoadOrDefault(v200Path);
+                AssertEqual(true, up200.ScheduleEnabled, "v2.0.0 ScheduleEnabled");
+                AssertEqual(23, up200.StartHour, "v2.0.0 StartHour");
+                AssertEqual(50, up200.StartMinute, "v2.0.0 StartMinute");
+                AssertEqual(45, up200.DurationMinutes, "v2.0.0 DurationMinutes");
+                AssertEqual("準時休息", up200.ReminderMessage, "v2.0.0 ReminderMessage");
+                AssertEqual(ReminderMode.AudioOnly, up200.GetReminderMode(), "v2.0.0 default ReminderMode");
+                AssertEqual(60, up200.MusicVolumePercent, "v2.0.0 default MusicVolumePercent");
+                AssertEqual(true, up200.AutoMuteOnLock, "v2.0.0 default AutoMuteOnLock");
+                AssertEqual(false, up200.SedentaryGuardEnabled, "v2.0.0 default SedentaryGuardEnabled=false");
+                AssertEqual(9, up200.WorkStartHour, "v2.0.0 default WorkStartHour=9");
+                AssertEqual(18, up200.WorkEndHour, "v2.0.0 default WorkEndHour=18");
+                AssertEqual(false, up200.WorkEnabledDays[0], "v2.0.0 default Sunday off");
+                AssertEqual(true, up200.WorkEnabledDays[1], "v2.0.0 default Monday on");
+                AssertEqual(true, up200.WorkEnabledDays[5], "v2.0.0 default Friday on");
+                AssertEqual(false, up200.WorkEnabledDays[6], "v2.0.0 default Saturday off");
+                AssertEqual(25, up200.EyeCareIntervalMinutes, "v2.0.0 default EyeCareIntervalMinutes=25");
+                AssertEqual(40, up200.EyeCareDurationSeconds, "v2.0.0 default EyeCareDurationSeconds=40");
+                AssertEqual(2, up200.SedentaryMultiplier, "v2.0.0 default SedentaryMultiplier=2");
+                AssertEqual(5, up200.SedentaryBreakMinutes, "v2.0.0 default SedentaryBreakMinutes=5");
+
+                // 2) Physical v2.1.0 JSON (has audio fields, no sedentary fields)
+                string v210Path = Path.Combine(tempDir, "settings_v210.json");
+                string v210Json =
+                    "{" +
+                    "\"AutoMuteOnLock\":false," +
+                    "\"AutoStartEnabled\":true," +
+                    "\"BlockControllerApps\":true," +
+                    "\"DurationMinutes\":120," +
+                    "\"EnabledDays\":[true,false,true,false,true,false,true]," +
+                    "\"MusicVolumePercent\":85," +
+                    "\"PreWarningMinutes\":15," +
+                    "\"ReminderMessage\":\"關燈睡覺\"," +
+                    "\"ReminderMode\":\"NotificationOnly\"," +
+                    "\"ScheduleEnabled\":false," +
+                    "\"StartHour\":2," +
+                    "\"StartMinute\":15" +
+                    "}";
+                File.WriteAllText(v210Path, v210Json, Encoding.UTF8);
+
+                AppSettings up210 = AppSettings.LoadOrDefault(v210Path);
+                AssertEqual(false, up210.ScheduleEnabled, "v2.1.0 ScheduleEnabled");
+                AssertEqual(2, up210.StartHour, "v2.1.0 StartHour");
+                AssertEqual(15, up210.StartMinute, "v2.1.0 StartMinute");
+                AssertEqual(120, up210.DurationMinutes, "v2.1.0 DurationMinutes");
+                AssertEqual(15, up210.PreWarningMinutes, "v2.1.0 PreWarningMinutes");
+                AssertEqual("關燈睡覺", up210.ReminderMessage, "v2.1.0 ReminderMessage");
+                AssertEqual(ReminderMode.NotificationOnly, up210.GetReminderMode(), "v2.1.0 ReminderMode");
+                AssertEqual(85, up210.MusicVolumePercent, "v2.1.0 MusicVolumePercent");
+                AssertEqual(false, up210.AutoMuteOnLock, "v2.1.0 AutoMuteOnLock");
+                AssertEqual(false, up210.SedentaryGuardEnabled, "v2.1.0 default SedentaryGuardEnabled=false");
+                AssertEqual(9, up210.WorkStartHour, "v2.1.0 default WorkStartHour=9");
+                AssertEqual(18, up210.WorkEndHour, "v2.1.0 default WorkEndHour=18");
+                AssertEqual(25, up210.EyeCareIntervalMinutes, "v2.1.0 default EyeCareIntervalMinutes=25");
+                AssertEqual(40, up210.EyeCareDurationSeconds, "v2.1.0 default EyeCareDurationSeconds=40");
+                AssertEqual(2, up210.SedentaryMultiplier, "v2.1.0 default SedentaryMultiplier=2");
+                AssertEqual(5, up210.SedentaryBreakMinutes, "v2.1.0 default SedentaryBreakMinutes=5");
+
+                // 3) Empty, whitespace, and truncated JSON files fall back cleanly
+                string[] badPayloads = new string[]
+                {
+                    "",
+                    "   \r\n\t  ",
+                    "{\"SedentaryGuardEnabled\":true,\"EyeCareIntervalMinutes\":",
+                    "[1,2,3]"
+                };
+
+                for (int i = 0; i < badPayloads.Length; i++)
+                {
+                    string badPath = Path.Combine(tempDir, "bad_" + i + ".json");
+                    File.WriteAllText(badPath, badPayloads[i], Encoding.UTF8);
+                    AppSettings fallback = AppSettings.LoadOrDefault(badPath);
+                    AssertEqual(false, fallback.SedentaryGuardEnabled, "Bad payload " + i + " defaults SedentaryGuardEnabled=false");
+                    AssertEqual(25, fallback.EyeCareIntervalMinutes, "Bad payload " + i + " defaults EyeCareIntervalMinutes=25");
+                    AssertEqual(40, fallback.EyeCareDurationSeconds, "Bad payload " + i + " defaults EyeCareDurationSeconds=40");
+                    AssertEqual(2, fallback.SedentaryMultiplier, "Bad payload " + i + " defaults SedentaryMultiplier=2");
+                    AssertEqual(5, fallback.SedentaryBreakMinutes, "Bad payload " + i + " defaults SedentaryBreakMinutes=5");
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void TestQa2SedentaryParameterExactBoundaries()
+        {
+            AppSettings minOk = new AppSettings();
+            minOk.EyeCareIntervalMinutes = 10;
+            minOk.EyeCareDurationSeconds = 15;
+            minOk.SedentaryMultiplier = 1;
+            minOk.SedentaryBreakMinutes = 1;
+            minOk.Sanitize();
+            AssertEqual(10, minOk.EyeCareIntervalMinutes, "Exact min interval preserved");
+            AssertEqual(15, minOk.EyeCareDurationSeconds, "Exact min duration preserved");
+            AssertEqual(1, minOk.SedentaryMultiplier, "Exact min multiplier preserved");
+            AssertEqual(1, minOk.SedentaryBreakMinutes, "Exact min break preserved");
+            AssertEqual(10, minOk.GetSedentaryIntervalMinutes(), "Min sedentary interval = 10");
+
+            AppSettings maxOk = new AppSettings();
+            maxOk.EyeCareIntervalMinutes = 120;
+            maxOk.EyeCareDurationSeconds = 180;
+            maxOk.SedentaryMultiplier = 6;
+            maxOk.SedentaryBreakMinutes = 30;
+            maxOk.Sanitize();
+            AssertEqual(120, maxOk.EyeCareIntervalMinutes, "Exact max interval preserved");
+            AssertEqual(180, maxOk.EyeCareDurationSeconds, "Exact max duration preserved");
+            AssertEqual(6, maxOk.SedentaryMultiplier, "Exact max multiplier preserved");
+            AssertEqual(30, maxOk.SedentaryBreakMinutes, "Exact max break preserved");
+            AssertEqual(720, maxOk.GetSedentaryIntervalMinutes(), "Max sedentary interval = 720");
+            AssertEqual("每 120 分鐘護眼提示 180 秒；每 720 分鐘（×6）強制久坐休息 30 分鐘", maxOk.FormatSedentaryRhythmSummary(), "Max summary string");
+
+            AppSettings extremeLow = new AppSettings();
+            extremeLow.WorkStartHour = int.MinValue;
+            extremeLow.WorkStartMinute = int.MinValue;
+            extremeLow.WorkEndHour = int.MaxValue;
+            extremeLow.WorkEndMinute = int.MaxValue;
+            extremeLow.EyeCareIntervalMinutes = int.MinValue;
+            extremeLow.EyeCareDurationSeconds = int.MinValue;
+            extremeLow.SedentaryMultiplier = int.MinValue;
+            extremeLow.SedentaryBreakMinutes = int.MinValue;
+            extremeLow.WorkEnabledDays = new bool[0];
+            extremeLow.Sanitize();
+            AssertEqual(9, extremeLow.WorkStartHour, "int.MinValue WorkStartHour resets");
+            AssertEqual(0, extremeLow.WorkStartMinute, "int.MinValue WorkStartMinute resets");
+            AssertEqual(18, extremeLow.WorkEndHour, "int.MaxValue WorkEndHour resets");
+            AssertEqual(0, extremeLow.WorkEndMinute, "int.MaxValue WorkEndMinute resets");
+            AssertEqual(10, extremeLow.EyeCareIntervalMinutes, "int.MinValue interval clamps to 10");
+            AssertEqual(15, extremeLow.EyeCareDurationSeconds, "int.MinValue duration clamps to 15");
+            AssertEqual(1, extremeLow.SedentaryMultiplier, "int.MinValue multiplier clamps to 1");
+            AssertEqual(1, extremeLow.SedentaryBreakMinutes, "int.MinValue break clamps to 1");
+            AssertEqual(7, extremeLow.WorkEnabledDays.Length, "Empty WorkEnabledDays resets to 7");
+            AssertEqual("09:00 – 18:00", extremeLow.FormatWorkWindowRange(), "Sanitized window format");
+        }
+
+        private static void TestQa2WorkScheduleEdgeCases()
+        {
+            bool[] weekdays = new bool[] { false, true, true, true, true, true, false };
+
+            // Constructor range guards
+            bool threwStart = false;
+            try
+            {
+                new WorkSchedulePolicy(TimeSpan.FromHours(24), new TimeSpan(18, 0, 0), weekdays, true);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                threwStart = true;
+            }
+            AssertTrue(threwStart, "WorkStartTime == 24:00 must throw ArgumentOutOfRangeException");
+
+            bool threwEnd = false;
+            try
+            {
+                new WorkSchedulePolicy(new TimeSpan(9, 0, 0), TimeSpan.FromMinutes(-1), weekdays, true);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                threwEnd = true;
+            }
+            AssertTrue(threwEnd, "Negative WorkEndTime must throw ArgumentOutOfRangeException");
+
+            // Null or malformed enabledDays defaults to Mon-Fri
+            WorkSchedulePolicy nullDays = new WorkSchedulePolicy(new TimeSpan(9, 0, 0), new TimeSpan(18, 0, 0), null, true);
+            AssertEqual(false, nullDays.IsDayEnabled(DayOfWeek.Sunday), "Null days Sunday off");
+            AssertEqual(true, nullDays.IsDayEnabled(DayOfWeek.Monday), "Null days Monday on");
+            AssertEqual(true, nullDays.IsDayEnabled(DayOfWeek.Friday), "Null days Friday on");
+            AssertEqual(false, nullDays.IsDayEnabled(DayOfWeek.Saturday), "Null days Saturday off");
+
+            // 1-minute cross-midnight shift: 23:59 -> 00:00 (Monday only)
+            bool[] monOnly = new bool[] { false, true, false, false, false, false, false };
+            WorkSchedulePolicy oneMinShift = new WorkSchedulePolicy(new TimeSpan(23, 59, 0), new TimeSpan(0, 0, 0), monOnly, true);
+            AssertEqual(true, oneMinShift.IsCrossMidnight, "23:59-00:00 is cross-midnight");
+            AssertEqual(TimeSpan.FromMinutes(1), oneMinShift.WindowDuration, "23:59-00:00 duration is 1m");
+            AssertEqual(false, oneMinShift.IsWithinWorkWindow(new DateTime(2026, 12, 21, 23, 58, 59, 999)), "23:58:59.999 outside");
+            AssertEqual(true, oneMinShift.IsWithinWorkWindow(new DateTime(2026, 12, 21, 23, 59, 0, 0)), "23:59:00.000 inside");
+            AssertEqual(true, oneMinShift.IsWithinWorkWindow(new DateTime(2026, 12, 21, 23, 59, 59, 999)), "23:59:59.999 inside");
+            AssertEqual(false, oneMinShift.IsWithinWorkWindow(new DateTime(2026, 12, 22, 0, 0, 0, 0)), "Tuesday 00:00:00.000 outside");
+
+            // Sub-millisecond boundaries on 09:00-18:00
+            WorkSchedulePolicy regular = new WorkSchedulePolicy(new TimeSpan(9, 0, 0), new TimeSpan(18, 0, 0), weekdays, true);
+            AssertEqual(false, regular.IsWithinWorkWindow(new DateTime(2026, 12, 21, 8, 59, 59, 999)), "08:59:59.999 outside");
+            AssertEqual(true, regular.IsWithinWorkWindow(new DateTime(2026, 12, 21, 17, 59, 59, 999)), "17:59:59.999 inside");
+            AssertEqual(false, regular.IsWithinWorkWindow(new DateTime(2026, 12, 21, 18, 0, 0, 0)), "18:00:00.000 outside");
+
+            // 00:00-00:00 treated as invalid empty window
+            WorkSchedulePolicy midnightEqual = new WorkSchedulePolicy(TimeSpan.Zero, TimeSpan.Zero, weekdays, true);
+            AssertEqual(false, midnightEqual.IsValidWindow, "00:00-00:00 invalid");
+            AssertEqual(false, midnightEqual.IsWithinWorkWindow(new DateTime(2026, 12, 21, 0, 0, 0)), "00:00-00:00 never activates");
+        }
+
+        private static void TestQa2SedentaryMultiplierN6()
+        {
+            AppSettings s = new AppSettings();
+            s.SedentaryGuardEnabled = true;
+            s.WorkEnabledDays = new bool[] { true, true, true, true, true, true, true };
+            s.WorkStartHour = 0;
+            s.WorkStartMinute = 0;
+            s.WorkEndHour = 23;
+            s.WorkEndMinute = 59;
+            s.EyeCareIntervalMinutes = 10;
+            s.EyeCareDurationSeconds = 15;
+            s.SedentaryMultiplier = 6;
+            s.SedentaryBreakMinutes = 5;
+
+            DateTime localNow = new DateTime(2026, 12, 21, 9, 0, 0);
+            DateTime utcNow = new DateTime(2026, 12, 21, 1, 0, 0, DateTimeKind.Utc);
+            SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+
+            int eyeCareCount = 0;
+            for (int cycle = 1; cycle <= 5; cycle++)
+            {
+                SedentaryTickSnapshot snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromSeconds(30), TimeSpan.Zero, false);
+                AssertEqual(SedentaryGuardState.EyeCareBanner, snap.State, "N=6 cycle " + cycle + " must enter EyeCareBanner");
+                eyeCareCount++;
+                snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(5), TimeSpan.Zero, false);
+                AssertEqual(SedentaryGuardState.Working, snap.State, "N=6 cycle " + cycle + " returns to Working");
+                AssertEqual(cycle, snap.CompletedEyeCycles, "N=6 completed cycles = " + cycle);
+            }
+            AssertEqual(5, eyeCareCount, "N=6 must trigger exactly 5 eye-care banners");
+
+            SedentaryTickSnapshot warnSnap = AdvanceBySteps(sm, ref localNow, ref utcNow, new TimeSpan(0, 9, 30), TimeSpan.FromSeconds(30), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.PreBreakWarning, warnSnap.State, "N=6 cycle 6 enters 30s PreBreakWarning");
+            SedentaryTickSnapshot lockSnap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(10), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.SedentaryBreakLock, lockSnap.State, "N=6 cycle 6 enters SedentaryBreakLock");
+        }
+
+        private static void TestQa2NightLockPreemptsAllStates()
+        {
+            AppSettings s = new AppSettings();
+            s.SedentaryGuardEnabled = true;
+            s.WorkStartHour = 0;
+            s.WorkStartMinute = 0;
+            s.WorkEndHour = 23;
+            s.WorkEndMinute = 59;
+            s.WorkEnabledDays = new bool[] { true, true, true, true, true, true, true };
+            s.EyeCareIntervalMinutes = 10;
+            s.EyeCareDurationSeconds = 20;
+            s.SedentaryMultiplier = 2;
+            s.SedentaryBreakMinutes = 5;
+
+            DateTime localNow = new DateTime(2026, 12, 21, 1, 0, 0);
+            DateTime utcNow = new DateTime(2026, 12, 20, 17, 0, 0, DateTimeKind.Utc);
+
+            // 1) Preempt Working
+            SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.Working, sm.State, "Working before night lock");
+            SedentaryTickSnapshot snap = sm.Tick(localNow.AddSeconds(1), utcNow.AddSeconds(1), TimeSpan.Zero, true);
+            AssertEqual(SedentaryGuardState.YieldedToNightLock, snap.State, "Night lock preempts Working");
+
+            // 2) Preempt EyeCareBanner
+            localNow = new DateTime(2026, 12, 21, 1, 0, 0);
+            utcNow = new DateTime(2026, 12, 20, 17, 0, 0, DateTimeKind.Utc);
+            sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, sm.State, "EyeCareBanner before night lock");
+            snap = sm.Tick(localNow.AddSeconds(1), utcNow.AddSeconds(1), TimeSpan.Zero, true);
+            AssertEqual(SedentaryGuardState.YieldedToNightLock, snap.State, "Night lock preempts EyeCareBanner");
+            AssertEqual(false, snap.ShouldShowBanner, "Banner suppressed under night lock");
+
+            // 3) Preempt PreBreakWarning
+            localNow = new DateTime(2026, 12, 21, 1, 0, 0);
+            utcNow = new DateTime(2026, 12, 20, 17, 0, 0, DateTimeKind.Utc);
+            sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(5), TimeSpan.Zero, false);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, new TimeSpan(0, 9, 30), TimeSpan.FromSeconds(30), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.PreBreakWarning, sm.State, "PreBreakWarning before night lock");
+            snap = sm.Tick(localNow.AddSeconds(1), utcNow.AddSeconds(1), TimeSpan.Zero, true);
+            AssertEqual(SedentaryGuardState.YieldedToNightLock, snap.State, "Night lock preempts PreBreakWarning");
+            AssertEqual(false, snap.ShouldShowBanner, "Warning banner suppressed under night lock");
+        }
+
+        private static void TestQa2PostBreakIdleSessionLockAndClamping()
+        {
+            AppSettings s = new AppSettings();
+            s.SedentaryGuardEnabled = true;
+            s.EyeCareIntervalMinutes = 10;
+            s.EyeCareDurationSeconds = 15;
+            s.SedentaryMultiplier = 1;
+            s.SedentaryBreakMinutes = 5;
+
+            DateTime localNow = new DateTime(2026, 12, 21, 10, 0, 0);
+            DateTime utcNow = new DateTime(2026, 12, 21, 2, 0, 0, DateTimeKind.Utc);
+            SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+
+            // Enter PreBreakWarning -> OnSessionLockOrResume resets cleanly to Working at 0
+            AdvanceBySteps(sm, ref localNow, ref utcNow, new TimeSpan(0, 9, 30), TimeSpan.FromSeconds(30), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.PreBreakWarning, sm.State, "In PreBreakWarning");
+            sm.OnSessionLockOrResume(utcNow);
+            SedentaryTickSnapshot snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "Session lock resets PreBreakWarning to Working");
+            AssertEqual(TimeSpan.FromMinutes(10), snap.TimeUntilNextCycle, "WorkElapsed reset after session lock in PreBreakWarning");
+
+            // Preview/Test clamping: below 5 -> 5, above 60 -> 60
+            AssertEqual(true, sm.StartEyeCarePreview(utcNow, 1), "Start preview with 1s");
+            snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(TimeSpan.FromSeconds(5), snap.PhaseRemaining, "Preview clamped min to 5s");
+            sm.DismissCurrentBanner(utcNow);
+
+            AssertEqual(true, sm.StartSedentaryBreakTest(utcNow, 999), "Start test with 999s");
+            snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(TimeSpan.FromSeconds(60), snap.PhaseRemaining, "Test clamped max to 60s");
+            sm.CompleteEmergencyUnlock(utcNow);
+
+            // Natural break ending while user is still idle >= threshold latches IsIdleResting=true
+            sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.SedentaryBreakLock, sm.State, "Entered SedentaryBreakLock");
+            AssertEqual(false, sm.StartEyeCarePreview(utcNow, 10), "Preview disallowed during SedentaryBreakLock");
+            AssertEqual(false, sm.StartSedentaryBreakTest(utcNow, 15), "Test disallowed during SedentaryBreakLock");
+
+            localNow = localNow.AddMinutes(5);
+            utcNow = utcNow.AddMinutes(5);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromMinutes(5), false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "Break ends cleanly");
+            AssertEqual(true, snap.IsIdleResting, "Still-idle user after break latches IsIdleResting=true");
+        }
+
+        private static void TestQa2HoldToUnlockStrictBoundaries()
+        {
+            HoldToUnlockTracker tracker = new HoldToUnlockTracker();
+            DateTime t0 = new DateTime(2026, 12, 21, 5, 0, 0, DateTimeKind.Utc);
+
+            // Update without BeginHold must never unlock
+            AssertEqual(false, tracker.Update(t0.AddSeconds(10)), "Update while not holding returns false");
+            AssertEqual(false, tracker.IsUnlocked, "Still not unlocked");
+
+            tracker.BeginHold(t0);
+            AssertEqual(false, tracker.Update(t0), "0.0s does not unlock");
+            AssertEqual(false, tracker.Update(t0.AddSeconds(2.999)), "2.999s must NOT unlock");
+            AssertEqual(false, tracker.IsUnlocked, "IsUnlocked false at 2.999s");
+            AssertEqual(true, tracker.Update(t0.AddSeconds(3.0)), "3.000s unlocks");
+            AssertEqual(true, tracker.IsUnlocked, "IsUnlocked true at 3.000s");
+
+            // Jump straight past 3.0s to 3.5s
+            tracker.BeginHold(t0.AddSeconds(10));
+            AssertEqual(false, tracker.IsUnlocked, "New BeginHold resets IsUnlocked");
+            AssertEqual(true, tracker.Update(t0.AddSeconds(13.5)), "3.5s continuous hold unlocks");
+            AssertEqual(1.0, tracker.Progress, "Progress clamped to 1.0");
+            AssertEqual(0.0, tracker.RemainingSeconds, "Remaining clamped to 0.0");
+        }
+
+        private static void TestQa2BannerGeometryAcrossResolutionsAndDpi()
+        {
+            Rectangle[] workAreas = new Rectangle[]
+            {
+                new Rectangle(0, 0, 1920, 1040),       // 1080p standard bottom taskbar
+                new Rectangle(0, 0, 1366, 728),        // 1366x768 laptop bottom taskbar
+                new Rectangle(0, 40, 1920, 1040),      // 1080p top-docked taskbar
+                new Rectangle(-1920, 0, 1920, 1040)    // Left secondary monitor
+            };
+            Size[] bannerSizes = new Size[]
+            {
+                new Size(560, 52),   // 100% DPI
+                new Size(700, 65),   // 125% DPI
+                new Size(840, 78),   // 150% DPI
+                new Size(1120, 104)  // 200% DPI
+            };
+
+            for (int w = 0; w < workAreas.Length; w++)
+            {
+                Rectangle wa = workAreas[w];
+                for (int b = 0; b < bannerSizes.Length; b++)
+                {
+                    Size sz = bannerSizes[b];
+                    int margin = (int)Math.Round(18.0 * (sz.Height / 52.0));
+                    Point loc = DisplayLayoutHelper.CalculateBottomCenterBannerLocation(wa, sz, margin);
+
+                    AssertTrue(loc.X >= wa.Left, "Banner X >= Left for wa=" + wa + " sz=" + sz);
+                    AssertTrue(loc.Y >= wa.Top, "Banner Y >= Top for wa=" + wa + " sz=" + sz);
+                    AssertTrue(loc.Y + sz.Height <= wa.Bottom, "Banner above taskbar bottom for wa=" + wa + " sz=" + sz);
+
+                    int expectedCenterX = wa.Left + (wa.Width / 2);
+                    int actualCenterX = loc.X + (sz.Width / 2);
+                    AssertTrue(Math.Abs(expectedCenterX - actualCenterX) <= 1, "Banner horizontally centered");
+
+                    // Strictly forbidden: Windows top-right window controls corner
+                    bool inTopRightCorner = (loc.Y < wa.Top + 120) && (loc.X + sz.Width > wa.Right - 200);
+                    AssertEqual(false, inTopRightCorner, "Banner MUST NEVER occupy Windows top-right corner");
+                }
+            }
+        }
+
+        private static void TestQa2RedLineStructuralAudit()
+        {
+            string repoRoot = FindRepoRootForAudit();
+            string srcDir = Path.Combine(repoRoot, "src");
+
+            // 1. Sedentary subsystem must never reference ProcessBlocker, WindowsMuteGuard, MouseLocker, or cursor hiding/clipping
+            string[] sedentaryFiles = new string[]
+            {
+                "SedentaryBreakController.cs",
+                "SedentaryBreakOverlayForm.cs",
+                "SedentaryBreakStateMachine.cs",
+                "FloatingCareBannerForm.cs",
+                "HoldToUnlockTracker.cs",
+                "WorkSchedulePolicy.cs"
+            };
+            string[] forbiddenSedentaryTokens = new string[]
+            {
+                "ProcessBlocker",
+                "WindowsMuteGuard",
+                "MouseLocker",
+                "ClipCursor",
+                "SetCursorPos",
+                "Cursor.Hide",
+                "Cursor.Clip"
+            };
+            for (int i = 0; i < sedentaryFiles.Length; i++)
+            {
+                string content = File.ReadAllText(Path.Combine(srcDir, sedentaryFiles[i]), Encoding.UTF8);
+                for (int j = 0; j < forbiddenSedentaryTokens.Length; j++)
+                {
+                    AssertEqual(
+                        false,
+                        content.Contains(forbiddenSedentaryTokens[j]),
+                        sedentaryFiles[i] + " must not reference " + forbiddenSedentaryTokens[j]);
+                }
+            }
+
+            // 2. Night sleep lock must remain strictly free of any emergency unlock backdoor
+            string[] nightFiles = new string[] { "LockOverlayForm.cs", "LockSessionController.cs" };
+            string[] forbiddenNightTokens = new string[] { "HoldToUnlock", "EmergencyUnlock", "緊急解鎖", "Button" };
+            for (int i = 0; i < nightFiles.Length; i++)
+            {
+                string content = File.ReadAllText(Path.Combine(srcDir, nightFiles[i]), Encoding.UTF8);
+                for (int j = 0; j < forbiddenNightTokens.Length; j++)
+                {
+                    AssertEqual(
+                        false,
+                        content.Contains(forbiddenNightTokens[j]),
+                        nightFiles[i] + " must not contain " + forbiddenNightTokens[j]);
+                }
+            }
+
+            // 3. No non-BMP surrogate pairs or U+FE0F variation selectors anywhere in src/*.cs
+            string[] allSrc = Directory.GetFiles(srcDir, "*.cs");
+            for (int i = 0; i < allSrc.Length; i++)
+            {
+                string content = File.ReadAllText(allSrc[i], Encoding.UTF8);
+                for (int c = 0; c < content.Length; c++)
+                {
+                    int code = (int)content[c];
+                    AssertEqual(
+                        false,
+                        code >= 0xD800 && code <= 0xDFFF,
+                        Path.GetFileName(allSrc[i]) + " must not contain UTF-16 surrogate pair");
+                    AssertEqual(
+                        false,
+                        code == 0xFE0F,
+                        Path.GetFileName(allSrc[i]) + " must not contain U+FE0F variation selector");
+                }
+            }
+
+            // 4. SettingsForm must not instantiate WinForms TabControl
+            string settingsSrc = File.ReadAllText(Path.Combine(srcDir, "SettingsForm.cs"), Encoding.UTF8);
+            AssertEqual(false, settingsSrc.Contains("new TabControl"), "SettingsForm must not instantiate TabControl");
         }
     }
 }
