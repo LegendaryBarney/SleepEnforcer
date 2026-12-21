@@ -17,6 +17,9 @@ class SleepSettingsTest {
         assertEquals(SleepSettings.EVERY_DAY, settings.enabledDays)
         assertEquals(5, settings.preWarningMinutes)
         assertEquals("該去睡覺了", settings.reminderMessage)
+        assertEquals(ReminderMode.AudioOnly, settings.reminderMode)
+        assertEquals(60, settings.musicVolumePercent)
+        assertTrue(settings.autoMuteOnLock)
     }
 
     @Test
@@ -118,5 +121,59 @@ class SleepSettingsTest {
         assertTrue(policy.isDayEnabled(DayOfWeek.MONDAY))
         assertTrue(policy.isDayEnabled(DayOfWeek.FRIDAY))
         assertEquals(false, policy.isDayEnabled(DayOfWeek.SUNDAY))
+    }
+
+    @Test
+    fun sanitizedFallsBackOutOfRangeMusicVolumeToDefault60() {
+        val invalidVolumes = listOf(Int.MIN_VALUE, -10, 0, 9, 101, 200, Int.MAX_VALUE)
+        for (invalidVolume in invalidVolumes) {
+            val clean = SleepSettings(
+                startHour = 23,
+                startMinute = 15,
+                durationMinutes = 90,
+                enabledDays = SleepSettings.WEEKDAYS,
+                preWarningMinutes = 10,
+                reminderMessage = "晚安",
+                reminderMode = ReminderMode.AudioAndNotification,
+                musicVolumePercent = invalidVolume,
+                autoMuteOnLock = false
+            ).sanitized()
+
+            assertEquals(
+                "Out-of-range volume $invalidVolume must fall back to 60",
+                SleepSettings.DEFAULT_MUSIC_VOLUME_PERCENT,
+                clean.musicVolumePercent
+            )
+            // 確認既有欄位與其他新欄位不被破壞
+            assertEquals(23, clean.startHour)
+            assertEquals(15, clean.startMinute)
+            assertEquals(90, clean.durationMinutes)
+            assertEquals(SleepSettings.WEEKDAYS, clean.enabledDays)
+            assertEquals(10, clean.preWarningMinutes)
+            assertEquals("晚安", clean.reminderMessage)
+            assertEquals(ReminderMode.AudioAndNotification, clean.reminderMode)
+            assertEquals(false, clean.autoMuteOnLock)
+        }
+    }
+
+    @Test
+    fun sanitizedPreservesValidMusicVolumeBoundariesAndAudioFields() {
+        val minValid = SleepSettings(
+            reminderMode = ReminderMode.NotificationOnly,
+            musicVolumePercent = 10,
+            autoMuteOnLock = false
+        ).sanitized()
+        assertEquals(ReminderMode.NotificationOnly, minValid.reminderMode)
+        assertEquals(10, minValid.musicVolumePercent)
+        assertEquals(false, minValid.autoMuteOnLock)
+
+        val maxValid = SleepSettings(
+            reminderMode = ReminderMode.AudioAndNotification,
+            musicVolumePercent = 100,
+            autoMuteOnLock = true
+        ).sanitized()
+        assertEquals(ReminderMode.AudioAndNotification, maxValid.reminderMode)
+        assertEquals(100, maxValid.musicVolumePercent)
+        assertEquals(true, maxValid.autoMuteOnLock)
     }
 }

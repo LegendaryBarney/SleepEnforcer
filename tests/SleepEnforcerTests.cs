@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Text;
 
 namespace SleepEnforcer.Tests
 {
@@ -34,6 +35,14 @@ namespace SleepEnforcer.Tests
             RunTest("Display: Top-left secondary monitor negative X & Y offsets", TestDisplayNegativeXYOffsets);
 
             RunTest("TrayIcon: Standby and locked icons generate cleanly", TestTrayIconsGenerateCleanly);
+
+            RunTest("Settings: Audio fields JSON round-trip and Clone preserve values", TestSettingsAudioFieldsRoundTrip);
+            RunTest("Settings: Legacy v2.0.0 JSON upgrades losslessly with safe audio defaults", TestSettingsLegacyV2JsonCompatibility);
+            RunTest("Settings: Out-of-range volume falls back to 60 and invalid ReminderMode falls back to AudioOnly", TestSettingsAudioValidationAndFallback);
+            RunTest("ReminderMode: Dispatch matrix across 3 modes, preWarning, and scheduleEnabled", TestReminderModeDispatchMatrix);
+            RunTest("Melody: Primary (11.0s) and FinalOneMinute (5.5s) durations and RIFF/WAVE header", TestMelodySynthesizerDurationsAndWavHeader);
+            RunTest("Melody: Zero-endpoint anti-click, no clipping (<=25000), and fade-in/out RMS envelope", TestMelodySynthesizerAntiClickAndEnvelope);
+            RunTest("Melody: Volume RMS monotonicity (0 < 10% < 60% < 100%) and out-of-range fallback to 60%", TestMelodySynthesizerVolumeMonotonicityAndNormalization);
 
             Console.WriteLine();
             Console.WriteLine("Results: {0} passed, {1} failed", _passed, _failed);
@@ -309,6 +318,314 @@ namespace SleepEnforcer.Tests
                 AssertTrue(standby != null && standby.Width == 32 && standby.Height == 32, "Standby icon must be 32x32");
                 AssertTrue(locked != null && locked.Width == 32 && locked.Height == 32, "Locked icon must be 32x32");
             }
+        }
+
+        private static void TestSettingsAudioFieldsRoundTrip()
+        {
+            ReminderMode[] modes = new ReminderMode[]
+            {
+                ReminderMode.AudioOnly,
+                ReminderMode.AudioAndNotification,
+                ReminderMode.NotificationOnly
+            };
+            int[] volumes = new int[] { 10, 60, 100 };
+            bool[] autoMuteFlags = new bool[] { true, false, true };
+
+            for (int i = 0; i < modes.Length; i++)
+            {
+                AppSettings original = new AppSettings();
+                original.SetReminderMode(modes[i]);
+                original.MusicVolumePercent = volumes[i];
+                original.AutoMuteOnLock = autoMuteFlags[i];
+
+                AppSettings cloned = original.Clone();
+                AssertEqual(modes[i], cloned.GetReminderMode(), "Cloned ReminderMode");
+                AssertEqual(volumes[i], cloned.MusicVolumePercent, "Cloned MusicVolumePercent");
+                AssertEqual(autoMuteFlags[i], cloned.AutoMuteOnLock, "Cloned AutoMuteOnLock");
+
+                string json = AppSettings.SerializeToJson(original);
+                AppSettings restored = AppSettings.DeserializeFromJson(json);
+
+                AssertEqual(modes[i], restored.GetReminderMode(), "Round-trip ReminderMode");
+                AssertEqual(ReminderModePolicy.ToStorageName(modes[i]), restored.ReminderMode, "Round-trip ReminderMode storage string");
+                AssertEqual(volumes[i], restored.MusicVolumePercent, "Round-trip MusicVolumePercent");
+                AssertEqual(autoMuteFlags[i], restored.AutoMuteOnLock, "Round-trip AutoMuteOnLock");
+            }
+        }
+
+        private static void TestSettingsLegacyV2JsonCompatibility()
+        {
+            string legacyV2Json =
+                "{" +
+                "\"AutoStartEnabled\":false," +
+                "\"BlockControllerApps\":false," +
+                "\"DurationMinutes\":75," +
+                "\"EnabledDays\":[false,true,true,true,true,true,false]," +
+                "\"PreWarningMinutes\":10," +
+                "\"ReminderMessage\":\"舊版睡前提醒\"," +
+                "\"ScheduleEnabled\":true," +
+                "\"StartHour\":23," +
+                "\"StartMinute\":15" +
+                "}";
+
+            AppSettings upgraded = AppSettings.DeserializeFromJson(legacyV2Json);
+
+            AssertEqual(true, upgraded.ScheduleEnabled, "Legacy ScheduleEnabled preserved");
+            AssertEqual(23, upgraded.StartHour, "Legacy StartHour preserved");
+            AssertEqual(15, upgraded.StartMinute, "Legacy StartMinute preserved");
+            AssertEqual(75, upgraded.DurationMinutes, "Legacy DurationMinutes preserved");
+            AssertEqual(10, upgraded.PreWarningMinutes, "Legacy PreWarningMinutes preserved");
+            AssertEqual("舊版睡前提醒", upgraded.ReminderMessage, "Legacy ReminderMessage preserved");
+            AssertEqual(false, upgraded.AutoStartEnabled, "Legacy AutoStartEnabled preserved");
+            AssertEqual(false, upgraded.BlockControllerApps, "Legacy BlockControllerApps preserved");
+            AssertEqual(false, upgraded.EnabledDays[0], "Legacy Sunday preserved");
+            AssertEqual(true, upgraded.EnabledDays[1], "Legacy Monday preserved");
+            AssertEqual(false, upgraded.EnabledDays[6], "Legacy Saturday preserved");
+
+            AssertEqual(ReminderMode.AudioOnly, upgraded.GetReminderMode(), "Upgraded default ReminderMode");
+            AssertEqual(ReminderModePolicy.AudioOnlyName, upgraded.ReminderMode, "Upgraded default ReminderMode name");
+            AssertEqual(AppSettings.DefaultMusicVolumePercent, upgraded.MusicVolumePercent, "Upgraded default MusicVolumePercent");
+            AssertEqual(true, upgraded.AutoMuteOnLock, "Upgraded default AutoMuteOnLock must be true");
+
+            string explicitFalseJson =
+                "{" +
+                "\"AutoMuteOnLock\":false," +
+                "\"MusicVolumePercent\":25," +
+                "\"ReminderMode\":\"NotificationOnly\"" +
+                "}";
+            AppSettings explicitFalse = AppSettings.DeserializeFromJson(explicitFalseJson);
+            AssertEqual(false, explicitFalse.AutoMuteOnLock, "Explicit false AutoMuteOnLock must not be overwritten");
+            AssertEqual(25, explicitFalse.MusicVolumePercent, "Explicit MusicVolumePercent preserved");
+            AssertEqual(ReminderMode.NotificationOnly, explicitFalse.GetReminderMode(), "Explicit ReminderMode preserved");
+        }
+
+        private static void TestSettingsAudioValidationAndFallback()
+        {
+            int[] invalidVolumes = new int[] { 0, -10, 9, 101, 999 };
+            for (int i = 0; i < invalidVolumes.Length; i++)
+            {
+                AppSettings s = new AppSettings();
+                s.MusicVolumePercent = invalidVolumes[i];
+                s.Sanitize();
+                AssertEqual(60, s.MusicVolumePercent, "Invalid volume should fall back to 60 for " + invalidVolumes[i]);
+
+                string badVolJson = "{\"MusicVolumePercent\":" + invalidVolumes[i] + "}";
+                AppSettings fromJson = AppSettings.DeserializeFromJson(badVolJson);
+                AssertEqual(60, fromJson.MusicVolumePercent, "JSON invalid volume should fall back to 60 for " + invalidVolumes[i]);
+            }
+
+            AppSettings minVol = new AppSettings();
+            minVol.MusicVolumePercent = 10;
+            minVol.Sanitize();
+            AssertEqual(10, minVol.MusicVolumePercent, "Boundary volume 10 is valid");
+
+            AppSettings maxVol = new AppSettings();
+            maxVol.MusicVolumePercent = 100;
+            maxVol.Sanitize();
+            AssertEqual(100, maxVol.MusicVolumePercent, "Boundary volume 100 is valid");
+
+            string[] invalidModes = new string[] { null, "", "   ", "Bogus", "SoundOnly" };
+            for (int i = 0; i < invalidModes.Length; i++)
+            {
+                AssertEqual(ReminderMode.AudioOnly, ReminderModePolicy.ParseOrDefault(invalidModes[i]), "ParseOrDefault invalid mode");
+
+                AppSettings s = new AppSettings();
+                s.ReminderMode = invalidModes[i];
+                s.Sanitize();
+                AssertEqual(ReminderModePolicy.AudioOnlyName, s.ReminderMode, "Sanitize invalid ReminderMode");
+                AssertEqual(ReminderMode.AudioOnly, s.GetReminderMode(), "GetReminderMode invalid fallback");
+            }
+
+            AssertEqual(ReminderMode.AudioOnly, ReminderModePolicy.ParseOrDefault("audioonly"), "Case-insensitive AudioOnly");
+            AssertEqual(ReminderMode.AudioAndNotification, ReminderModePolicy.ParseOrDefault("  audioAndNotification "), "Case-insensitive AudioAndNotification");
+            AssertEqual(ReminderMode.NotificationOnly, ReminderModePolicy.ParseOrDefault("NOTIFICATIONONLY"), "Case-insensitive NotificationOnly");
+
+            AppSettings normalizedCase = AppSettings.DeserializeFromJson("{\"ReminderMode\":\"audioandnotification\"}");
+            AssertEqual(ReminderModePolicy.AudioAndNotificationName, normalizedCase.ReminderMode, "Sanitize normalizes ReminderMode casing");
+        }
+
+        private static void TestReminderModeDispatchMatrix()
+        {
+            AssertEqual(true, ReminderModePolicy.PlaysAudio(ReminderMode.AudioOnly), "AudioOnly plays audio");
+            AssertEqual(false, ReminderModePolicy.ShowsNotification(ReminderMode.AudioOnly), "AudioOnly hides notification");
+
+            AssertEqual(true, ReminderModePolicy.PlaysAudio(ReminderMode.AudioAndNotification), "AudioAndNotification plays audio");
+            AssertEqual(true, ReminderModePolicy.ShowsNotification(ReminderMode.AudioAndNotification), "AudioAndNotification shows notification");
+
+            AssertEqual(false, ReminderModePolicy.PlaysAudio(ReminderMode.NotificationOnly), "NotificationOnly skips audio");
+            AssertEqual(true, ReminderModePolicy.ShowsNotification(ReminderMode.NotificationOnly), "NotificationOnly shows notification");
+
+            ReminderMode[] modes = new ReminderMode[]
+            {
+                ReminderMode.AudioOnly,
+                ReminderMode.AudioAndNotification,
+                ReminderMode.NotificationOnly
+            };
+            int[] preWarnings = new int[] { 0, 5 };
+            bool[] scheduleFlags = new bool[] { false, true };
+
+            for (int s = 0; s < scheduleFlags.Length; s++)
+            {
+                bool scheduleEnabled = scheduleFlags[s];
+                for (int w = 0; w < preWarnings.Length; w++)
+                {
+                    int preWarning = preWarnings[w];
+                    for (int m = 0; m < modes.Length; m++)
+                    {
+                        ReminderMode mode = modes[m];
+                        bool active = scheduleEnabled && preWarning > 0;
+                        bool expectedAudio = active && (mode == ReminderMode.AudioOnly || mode == ReminderMode.AudioAndNotification);
+                        bool expectedNotif = active && (mode == ReminderMode.AudioAndNotification || mode == ReminderMode.NotificationOnly);
+
+                        string label = string.Format("sched={0}, pre={1}, mode={2}", scheduleEnabled, preWarning, mode);
+                        AssertEqual(expectedAudio, ReminderModePolicy.ShouldPlayAudio(scheduleEnabled, preWarning, mode), "ShouldPlayAudio " + label);
+                        AssertEqual(expectedNotif, ReminderModePolicy.ShouldShowNotification(scheduleEnabled, preWarning, mode), "ShouldShowNotification " + label);
+                    }
+                }
+            }
+        }
+
+        private static void TestMelodySynthesizerDurationsAndWavHeader()
+        {
+            VerifyMelodyDurationAndWav(MelodyKind.Primary, 242550, 10.0, 12.0);
+            VerifyMelodyDurationAndWav(MelodyKind.FinalOneMinute, 121275, 5.0, 6.0);
+        }
+
+        private static void VerifyMelodyDurationAndWav(MelodyKind kind, int expectedSamples, double minSeconds, double maxSeconds)
+        {
+            short[] pcm = SleepMelodySynthesizer.SynthesizePcm(kind, 60);
+            AssertEqual(expectedSamples, pcm.Length, kind + " sample count");
+
+            double durationSec = (double)pcm.Length / SleepMelodySynthesizer.SampleRateHz;
+            AssertTrue(durationSec >= minSeconds && durationSec <= maxSeconds,
+                string.Format("{0} duration {1:F2}s must be within [{2:F1}s, {3:F1}s]", kind, durationSec, minSeconds, maxSeconds));
+
+            byte[] wav = SleepMelodySynthesizer.BuildWavBytes(kind, 60);
+            int expectedDataBytes = pcm.Length * 2;
+            AssertEqual(44 + expectedDataBytes, wav.Length, kind + " WAV byte length");
+
+            AssertEqual("RIFF", Encoding.ASCII.GetString(wav, 0, 4), kind + " RIFF tag");
+            AssertEqual(36 + expectedDataBytes, ReadInt32LE(wav, 4), kind + " RIFF chunk size");
+            AssertEqual("WAVE", Encoding.ASCII.GetString(wav, 8, 4), kind + " WAVE tag");
+            AssertEqual("fmt ", Encoding.ASCII.GetString(wav, 12, 4), kind + " fmt tag");
+            AssertEqual(16, ReadInt32LE(wav, 16), kind + " PCM fmt size");
+            AssertEqual(1, ReadInt16LE(wav, 20), kind + " PCM format code");
+            AssertEqual(1, ReadInt16LE(wav, 22), kind + " mono channel");
+            AssertEqual(22050, ReadInt32LE(wav, 24), kind + " sample rate");
+            AssertEqual(44100, ReadInt32LE(wav, 28), kind + " byte rate");
+            AssertEqual(2, ReadInt16LE(wav, 32), kind + " block align");
+            AssertEqual(16, ReadInt16LE(wav, 34), kind + " bits per sample");
+            AssertEqual("data", Encoding.ASCII.GetString(wav, 36, 4), kind + " data tag");
+            AssertEqual(expectedDataBytes, ReadInt32LE(wav, 40), kind + " data chunk size");
+
+            // Verify sample payload Little-Endian encoding at start, middle, and end
+            int[] checkIndices = new int[] { 0, pcm.Length / 4, pcm.Length / 2, pcm.Length - 1 };
+            for (int c = 0; c < checkIndices.Length; c++)
+            {
+                int idx = checkIndices[c];
+                short decoded = (short)ReadInt16LE(wav, 44 + idx * 2);
+                AssertEqual(pcm[idx], decoded, kind + " WAV payload mismatch at sample " + idx);
+            }
+        }
+
+        private static void TestMelodySynthesizerAntiClickAndEnvelope()
+        {
+            VerifyAntiClickAndEnvelope(MelodyKind.Primary);
+            VerifyAntiClickAndEnvelope(MelodyKind.FinalOneMinute);
+        }
+
+        private static void VerifyAntiClickAndEnvelope(MelodyKind kind)
+        {
+            short[] pcm = SleepMelodySynthesizer.SynthesizePcm(kind, 100);
+
+            AssertEqual((short)0, pcm[0], kind + " first sample must be 0");
+            AssertEqual((short)0, pcm[pcm.Length - 1], kind + " last sample must be 0");
+
+            int maxAbs = 0;
+            for (int i = 0; i < pcm.Length; i++)
+            {
+                int abs = pcm[i] == short.MinValue ? 32768 : Math.Abs((int)pcm[i]);
+                if (abs > maxAbs)
+                {
+                    maxAbs = abs;
+                }
+            }
+
+            AssertTrue(maxAbs <= 25000, kind + " max amplitude must be <= 25000 to avoid clipping, got " + maxAbs);
+            AssertTrue(maxAbs > 5000, kind + " max amplitude at 100% should be clearly audible, got " + maxAbs);
+
+            int samples20Ms = (int)Math.Round(0.020 * SleepMelodySynthesizer.SampleRateHz);
+            int samples100Ms = (int)Math.Round(0.100 * SleepMelodySynthesizer.SampleRateHz);
+            int samples400Ms = (int)Math.Round(0.400 * SleepMelodySynthesizer.SampleRateHz);
+            int midStart = pcm.Length / 3;
+            int midLength = pcm.Length / 3;
+
+            double head20MsRms = ComputeRms(pcm, 0, samples20Ms);
+            double fadeInRms = ComputeRms(pcm, 0, samples400Ms);
+            double midRms = ComputeRms(pcm, midStart, midLength);
+            double tail100MsRms = ComputeRms(pcm, pcm.Length - samples100Ms, samples100Ms);
+            double tail20MsRms = ComputeRms(pcm, pcm.Length - samples20Ms, samples20Ms);
+
+            AssertTrue(midRms > 1000.0, kind + " mid-section RMS should be audible, got " + midRms);
+            AssertTrue(head20MsRms < midRms * 0.1, kind + " first 20ms RMS must be much lower than mid-section");
+            AssertTrue(fadeInRms < midRms, kind + " fade-in RMS must be lower than mid-section");
+            AssertTrue(tail100MsRms < midRms * 0.1, kind + " last 100ms RMS must be much lower than mid-section");
+            AssertTrue(tail20MsRms <= tail100MsRms + 1e-6, kind + " last 20ms RMS must converge toward 0");
+            AssertTrue(tail20MsRms < 50.0, kind + " last 20ms RMS must be near silence, got " + tail20MsRms);
+        }
+
+        private static void TestMelodySynthesizerVolumeMonotonicityAndNormalization()
+        {
+            MelodyKind[] kinds = new MelodyKind[] { MelodyKind.Primary, MelodyKind.FinalOneMinute };
+            for (int k = 0; k < kinds.Length; k++)
+            {
+                MelodyKind kind = kinds[k];
+                short[] pcm10 = SleepMelodySynthesizer.SynthesizePcm(kind, 10);
+                short[] pcm60 = SleepMelodySynthesizer.SynthesizePcm(kind, 60);
+                short[] pcm100 = SleepMelodySynthesizer.SynthesizePcm(kind, 100);
+
+                double rms10 = ComputeRms(pcm10, 0, pcm10.Length);
+                double rms60 = ComputeRms(pcm60, 0, pcm60.Length);
+                double rms100 = ComputeRms(pcm100, 0, pcm100.Length);
+
+                AssertTrue(rms10 > 0.0, kind + " RMS(10%) must be > 0");
+                AssertTrue(rms10 < rms60, string.Format("{0} RMS(10%)={1:F2} must be < RMS(60%)={2:F2}", kind, rms10, rms60));
+                AssertTrue(rms60 < rms100, string.Format("{0} RMS(60%)={1:F2} must be < RMS(100%)={2:F2}", kind, rms60, rms100));
+
+                // Out-of-range volume falls back to 60%
+                int[] invalidVolumes = new int[] { -10, 0, 9, 101, 999 };
+                for (int i = 0; i < invalidVolumes.Length; i++)
+                {
+                    short[] fallbackPcm = SleepMelodySynthesizer.SynthesizePcm(kind, invalidVolumes[i]);
+                    AssertEqual(pcm60.Length, fallbackPcm.Length, kind + " fallback length");
+                    AssertEqual(pcm60[pcm60.Length / 2], fallbackPcm[fallbackPcm.Length / 2],
+                        kind + " out-of-range volume " + invalidVolumes[i] + " must match 60% sample");
+                }
+            }
+        }
+
+        private static double ComputeRms(short[] samples, int offset, int count)
+        {
+            double sumSq = 0.0;
+            for (int i = 0; i < count; i++)
+            {
+                double v = samples[offset + i];
+                sumSq += v * v;
+            }
+            return Math.Sqrt(sumSq / count);
+        }
+
+        private static int ReadInt16LE(byte[] buffer, int offset)
+        {
+            return (short)(buffer[offset] | (buffer[offset + 1] << 8));
+        }
+
+        private static int ReadInt32LE(byte[] buffer, int offset)
+        {
+            return buffer[offset]
+                | (buffer[offset + 1] << 8)
+                | (buffer[offset + 2] << 16)
+                | (buffer[offset + 3] << 24);
         }
     }
 }

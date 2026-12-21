@@ -16,7 +16,10 @@ data class SleepSettings(
     val durationMinutes: Int = DEFAULT_DURATION_MINUTES,
     val enabledDays: Set<DayOfWeek> = EVERY_DAY,
     val preWarningMinutes: Int = DEFAULT_PRE_WARNING_MINUTES,
-    val reminderMessage: String = DEFAULT_REMINDER_MESSAGE
+    val reminderMessage: String = DEFAULT_REMINDER_MESSAGE,
+    val reminderMode: ReminderMode = ReminderMode.AudioOnly,
+    val musicVolumePercent: Int = DEFAULT_MUSIC_VOLUME_PERCENT,
+    val autoMuteOnLock: Boolean = true
 ) {
     companion object {
         const val DEFAULT_START_HOUR = 1
@@ -28,6 +31,9 @@ data class SleepSettings(
         const val MAX_PRE_WARNING_MINUTES = 60
         const val MAX_REMINDER_LENGTH = 40
         const val DEFAULT_REMINDER_MESSAGE = "該去睡覺了"
+        const val MIN_MUSIC_VOLUME_PERCENT = 10
+        const val MAX_MUSIC_VOLUME_PERCENT = 100
+        const val DEFAULT_MUSIC_VOLUME_PERCENT = 60
 
         val DURATION_PRESETS: List<Int> = listOf(30, 60, 90, 120)
         val PRE_WARNING_OPTIONS: List<Int> = listOf(0, 5, 10, 15)
@@ -65,6 +71,11 @@ data class SleepSettings(
         } else {
             reminderMessage.trim().take(MAX_REMINDER_LENGTH)
         }
+        val cleanVolume = if (musicVolumePercent in MIN_MUSIC_VOLUME_PERCENT..MAX_MUSIC_VOLUME_PERCENT) {
+            musicVolumePercent
+        } else {
+            DEFAULT_MUSIC_VOLUME_PERCENT
+        }
 
         return copy(
             startHour = cleanHour,
@@ -72,7 +83,10 @@ data class SleepSettings(
             durationMinutes = cleanDuration,
             enabledDays = enabledDays.toSet(),
             preWarningMinutes = cleanPreWarning,
-            reminderMessage = cleanMessage
+            reminderMessage = cleanMessage,
+            reminderMode = reminderMode,
+            musicVolumePercent = cleanVolume,
+            autoMuteOnLock = autoMuteOnLock
         )
     }
 

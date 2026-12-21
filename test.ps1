@@ -9,7 +9,9 @@ if (-not (Test-Path $cscPath)) {
 
 $testExe = Join-Path $projectRoot "tests\SleepEnforcerTests.exe"
 $sources = @(
+    (Join-Path $projectRoot "src\ReminderMode.cs")
     (Join-Path $projectRoot "src\AppSettings.cs")
+    (Join-Path $projectRoot "src\SleepMelodySynthesizer.cs")
     (Join-Path $projectRoot "src\SchedulePolicy.cs")
     (Join-Path $projectRoot "src\KeyboardFilterPolicy.cs")
     (Join-Path $projectRoot "src\DisplayLayoutHelper.cs")

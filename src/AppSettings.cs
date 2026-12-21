@@ -15,6 +15,9 @@ namespace SleepEnforcer
     {
         public const int MinDurationMinutes = 5;
         public const int MaxDurationMinutes = 480;
+        public const int MinMusicVolumePercent = 10;
+        public const int MaxMusicVolumePercent = 100;
+        public const int DefaultMusicVolumePercent = 60;
 
         [DataMember]
         public bool ScheduleEnabled { get; set; }
@@ -50,7 +53,27 @@ namespace SleepEnforcer
         [DataMember]
         public bool BlockControllerApps { get; set; }
 
+        [DataMember]
+        public string ReminderMode { get; set; }
+
+        [DataMember]
+        public int MusicVolumePercent { get; set; }
+
+        [DataMember]
+        public bool AutoMuteOnLock { get; set; }
+
         public AppSettings()
+        {
+            ApplyDefaults();
+        }
+
+        [OnDeserializing]
+        private void OnDeserializing(StreamingContext context)
+        {
+            ApplyDefaults();
+        }
+
+        private void ApplyDefaults()
         {
             ScheduleEnabled = true;
             StartHour = 1;
@@ -61,6 +84,19 @@ namespace SleepEnforcer
             ReminderMessage = "該去睡覺了";
             AutoStartEnabled = true;
             BlockControllerApps = true;
+            ReminderMode = ReminderModePolicy.AudioOnlyName;
+            MusicVolumePercent = DefaultMusicVolumePercent;
+            AutoMuteOnLock = true;
+        }
+
+        public SleepEnforcer.ReminderMode GetReminderMode()
+        {
+            return ReminderModePolicy.ParseOrDefault(ReminderMode);
+        }
+
+        public void SetReminderMode(SleepEnforcer.ReminderMode mode)
+        {
+            ReminderMode = ReminderModePolicy.ToStorageName(mode);
         }
 
         public AppSettings Clone()
@@ -83,6 +119,9 @@ namespace SleepEnforcer
             copy.ReminderMessage = ReminderMessage;
             copy.AutoStartEnabled = AutoStartEnabled;
             copy.BlockControllerApps = BlockControllerApps;
+            copy.ReminderMode = ReminderMode;
+            copy.MusicVolumePercent = MusicVolumePercent;
+            copy.AutoMuteOnLock = AutoMuteOnLock;
             return copy.Sanitize();
         }
 
@@ -114,6 +153,13 @@ namespace SleepEnforcer
                 {
                     ReminderMessage = ReminderMessage.Substring(0, 40);
                 }
+            }
+
+            ReminderMode = ReminderModePolicy.ToStorageName(ReminderModePolicy.ParseOrDefault(ReminderMode));
+
+            if (MusicVolumePercent < MinMusicVolumePercent || MusicVolumePercent > MaxMusicVolumePercent)
+            {
+                MusicVolumePercent = DefaultMusicVolumePercent;
             }
 
             return this;
