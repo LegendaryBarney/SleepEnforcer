@@ -10,7 +10,10 @@
 - **Android 手機版（`android/` 獨立子目錄，R-20261217-android-mvp 起）**：
   - Kotlin 2.x + Gradle Kotlin DSL + Jetpack Compose Material 3。
   - **支援版本**：`minSdk = 36`（僅支援 Android 16 / API 36 與 Android 17 / API 37，不背負舊版相容包袱）。
-  - **最小單向連網更新權限（R-20261221-auto-update 核准更新）**：僅限對接公開 GitHub Releases 白名單網域（`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）執行 HTTPS 單向檢查更新與下載 APK（強制 SHA-256 校驗），僅宣告 `INTERNET`、`ACCESS_NETWORK_STATE`、`REQUEST_INSTALL_PACKAGES` 與私有 `FileProvider`。**仍嚴禁任何遙測、追蹤、分析、廣告或使用者資料上傳**；離線狀態下所有核心守護功能必須 100% 正常運作。
+  - **最小單向連網與選配權限（R-20261221-auto-update / R-20261221-sync-and-polish 核准更新）**：
+    - 更新檢查與下載僅限對接公開 GitHub Releases 白名單網域（`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）執行 HTTPS 單向查詢與 SHA-256 校驗（`INTERNET`、`ACCESS_NETWORK_STATE`、`REQUEST_INSTALL_PACKAGES` 與私有 `FileProvider`）。
+    - 區網同步（`R-20261221-sync-and-polish`）僅限 RFC 1918 私人網段加密直連（`ECDH P-256` + `AES-256-CBC/HMAC-SHA256`）；新增 3 項**選配**權限：`CAMERA`（僅供 QR 掃碼，拒權可手動輸入 6 位配對碼）、`ACTIVITY_RECOGNITION`（硬體低耗電計步）、`ACCESS_COARSE_LOCATION`（**預設關閉**，開啟才申請、僅本機計算 ≥50m 位移後即丟棄座標）。共精確 **14 項 `android.permission.*`**，嚴禁 `ACCESS_FINE_LOCATION`、`ACCESS_BACKGROUND_LOCATION`、`RECORD_AUDIO`、`CHANGE_WIFI_MULTICAST_STATE`、`ACCESS_WIFI_STATE`、`WRITE_EXTERNAL_STORAGE`、`READ_EXTERNAL_STORAGE`、`READ_PHONE_STATE`、`QUERY_ALL_PACKAGES`、`ACCESS_NOTIFICATION_POLICY`。
+    - **仍嚴禁任何 GMS/ML Kit、遙測、追蹤、分析、廣告或使用者資料上傳**；離線與未授權狀態下所有核心守護功能必須 100% 正常運作。
   - **介面語言**：繁體中文（與 Windows 版一致）。
 
 ## 怎麼跑測試（驗收閘門）
@@ -43,6 +46,7 @@
 ## 額外紅線
 
 - 嚴禁未經批准跨平台改動或破壞既有 Windows 電腦版核心（夜間強制睡眠鎖零後門、日間久坐護眼機器不停工）。
-- 嚴禁在 Android 或 Windows 導入任何追蹤／分析／廣告／遠端資料上傳 SDK；Android 僅允許 GitHub Releases 白名單之最小單向連網更新權限（`INTERNET`、`ACCESS_NETWORK_STATE`、`REQUEST_INSTALL_PACKAGES`），禁止其他非必要權限。
+- **Windows 零打擾背景測試鐵則**：任何自動化測試、佈局量測、截圖或獨立 QA **嚴禁呼叫會彈出前景視窗的 `.Show()` / `ShowDialog()` / `MessageBox.Show()` / `Application.Run()`，亦嚴禁啟動任何會觸發全域單例 Mutex 喚醒現役 `SleepEnforcer.exe` 的程序**；所有 UI 驗證一律採純離屏 `Bitmap` 與未顯示控制項（`form.Visible == false`），網路／同步測試一律採 DI Transport 或 Loopback 隔離實測。
+- **嚴禁在 Android 或 Windows 導入任何追蹤／分析／廣告／GMS/ML Kit／遠端資料上傳 SDK**；Android 僅允許上述精確 14 項權限（既有 8 項 ＋ 更新最小 3 項 ＋ 選配感測器／相機 3 項），禁止任何其他非必要權限。
 - 嚴禁任何更新流程跳過 HTTPS 白名單或強制 SHA-256 校驗，或於鎖屏／久坐霸屏進行中彈出更新通知／重啟程式。
 - 嚴禁將本機絕對路徑（如 `android/local.properties`）或金鑰提交進 Git。
