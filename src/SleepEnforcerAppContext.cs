@@ -161,6 +161,11 @@ namespace SleepEnforcer
 
         private void ShowSettingsWindow()
         {
+            ShowSettingsWindow(false);
+        }
+
+        private void ShowSettingsWindow(bool selectWorkTab)
+        {
             if (_lockController.IsLocked || _sedentaryController.IsOverlayActive)
             {
                 return;
@@ -173,11 +178,19 @@ namespace SleepEnforcer
                     _standbyIcon,
                     OnSettingsSaved,
                     OnRequestTestLock,
-                    _melodyPlayer);
+                    _melodyPlayer,
+                    delegate { RequestEyeCarePreview(SedentaryBreakStateMachine.DefaultEyeCarePreviewSeconds); },
+                    RequestSedentaryBreakTest,
+                    GetCurrentWorkGuardStatusSummary);
             }
             else
             {
                 _settingsForm.RefreshFromSettings(_settings);
+            }
+
+            if (selectWorkTab)
+            {
+                _settingsForm.SelectTab(true);
             }
 
             if (!_settingsForm.Visible)
@@ -192,6 +205,11 @@ namespace SleepEnforcer
 
             _settingsForm.BringToFront();
             _settingsForm.Activate();
+        }
+
+        private string GetCurrentWorkGuardStatusSummary()
+        {
+            return FormatWorkGuardStatusLabel(_lastSedentarySnapshot);
         }
 
         private void OnSettingsSaved(AppSettings updated)
@@ -232,15 +250,14 @@ namespace SleepEnforcer
                 return;
             }
 
-            if (_settingsForm != null && !_settingsForm.IsDisposed && _settingsForm.Visible)
-            {
-                _settingsForm.Hide();
-            }
-
-            _melodyPlayer.Stop();
-
             if (_sedentaryStateMachine.StartSedentaryBreakTest(DateTime.UtcNow, durationSeconds))
             {
+                if (_settingsForm != null && !_settingsForm.IsDisposed && _settingsForm.Visible)
+                {
+                    _settingsForm.Hide();
+                }
+
+                _melodyPlayer.Stop();
                 EvaluateState();
             }
         }
@@ -276,7 +293,7 @@ namespace SleepEnforcer
 
         private void ShowSedentaryTestCompletedFeedback(SedentaryTestOutcome outcome)
         {
-            ShowSettingsWindow();
+            ShowSettingsWindow(true);
             string message = (outcome == SedentaryTestOutcome.EmergencyUnlocked)
                 ? "已透過長按 3 秒緊急解鎖結束久坐霸屏測試！\n\n背景運行中的程式與系統音量皆未被更動，鍵盤與桌面控制權已完整歸還。"
                 : "15 秒久坐霸屏測試已自然倒數結束！\n\n背景運行中的程式與系統音量皆未被更動，鍵盤與桌面控制權已自動完整歸還。";

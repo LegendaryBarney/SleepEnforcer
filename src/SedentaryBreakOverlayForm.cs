@@ -388,10 +388,10 @@ namespace SleepEnforcer
                 // 4. Four health guidance action cards
                 string[] cardTitles = new string[]
                 {
-                    "👀 望向遠方",
-                    "🚶 起身走動",
-                    "💧 喝一杯水",
-                    "🧘 伸展肩頸"
+                    "01 · 望向遠方",
+                    "02 · 起身走動",
+                    "03 · 喝一杯水",
+                    "04 · 伸展肩頸"
                 };
                 string[] cardBodies = new string[]
                 {

@@ -94,17 +94,17 @@ namespace SleepEnforcer
             switch (kind)
             {
                 case FloatingBannerKind.EyeCarePreview:
-                    nextMessage = "【預覽】👀 護眼時間：望向 6 公尺遠方（不搶焦點） — 剩 " + formattedCountdown;
+                    nextMessage = "【預覽】◉ 護眼時間：望向 6 公尺遠方（不搶焦點） — 剩 " + formattedCountdown;
                     break;
                 case FloatingBannerKind.PreBreakWarning:
                     nextMessage = string.Format(
-                        "🚶 30 秒後進入 {0} 分鐘久坐休息，請準備收尾起身  —  倒數 {1}",
+                        "◆ 30 秒後進入 {0} 分鐘久坐休息，請準備收尾起身  —  倒數 {1}",
                         breakMinutes,
                         formattedCountdown);
                     break;
                 case FloatingBannerKind.EyeCare:
                 default:
-                    nextMessage = "👀 護眼時間：請望向 6 公尺外遠方並多眨眼  —  剩 " + formattedCountdown;
+                    nextMessage = "◉ 護眼時間：請望向 6 公尺外遠方並多眨眼  —  剩 " + formattedCountdown;
                     break;
             }
 

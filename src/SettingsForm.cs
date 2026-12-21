@@ -5,8 +5,10 @@ using System.Windows.Forms;
 namespace SleepEnforcer
 {
     /// <summary>
-    /// Clean Windows GUI for configuring SleepEnforcer schedule, bedtime warning,
-    /// custom reminder message, system protections, and launching a safe short test lock.
+    /// Dark-themed two-tab Windows GUI for configuring both Nighttime Forced Sleep Guard
+    /// (schedule, bedtime melody, auto-mute, controller protection, test lock) and
+    /// Workday Sedentary/Eye-Care Guard (work window, integer-multiple rhythm, live preview & test).
+    /// Uses a custom segmented dark tab bar to avoid WinForms TabControl white borders.
     /// </summary>
     public sealed class SettingsForm : Form
     {
@@ -16,14 +18,30 @@ namespace SleepEnforcer
         private static readonly Color TextPrimary = Color.FromArgb(242, 245, 250);
         private static readonly Color TextSecondary = Color.FromArgb(165, 176, 196);
         private static readonly Color AccentBlue = Color.FromArgb(59, 130, 246);
+        private static readonly Color AccentTeal = Color.FromArgb(13, 148, 136);
+        private static readonly Color AccentTealBright = Color.FromArgb(94, 234, 212);
         private static readonly Color AccentAmber = Color.FromArgb(217, 119, 6);
         private static readonly Color AccentGreen = Color.FromArgb(34, 197, 94);
+        private static readonly Color WarnRed = Color.FromArgb(248, 113, 113);
+        private static readonly Color WarnYellow = Color.FromArgb(251, 191, 36);
+        private static readonly Color TabBorderColor = Color.FromArgb(56, 66, 86);
 
         private readonly Action<AppSettings> _onSaveSettings;
         private readonly Action<int, AppSettings> _onRequestTestLock;
         private readonly ISleepMelodyPlayer _melodyPlayer;
+        private readonly Action _onRequestPreviewEyeCare;
+        private readonly Action<int> _onRequestTestSedentaryBreak;
+        private readonly Func<string> _getWorkStatusSummary;
 
-        private Label _nextLockBanner;
+        // Shared header & tabs
+        private Label _statusBanner;
+        private Button _btnTabNight;
+        private Button _btnTabWork;
+        private Panel _panelNightTab;
+        private Panel _panelWorkTab;
+        private bool _isWorkTabActive;
+
+        // Night tab controls (100% preserved)
         private CheckBox _chkScheduleEnabled;
         private DateTimePicker _dtpStartTime;
         private NumericUpDown _nudDuration;
@@ -40,12 +58,30 @@ namespace SleepEnforcer
         private CheckBox _chkBlockControllers;
         private ComboBox _cmbTestSeconds;
         private Button _btnRunTest;
+
+        // Work sedentary/eye-care tab controls
+        private CheckBox _chkSedentaryEnabled;
+        private DateTimePicker _dtpWorkStart;
+        private DateTimePicker _dtpWorkEnd;
+        private Label _lblWorkWindowHint;
+        private readonly CheckBox[] _workDayCheckBoxes = new CheckBox[7];
+        private NumericUpDown _nudEyeInterval;
+        private NumericUpDown _nudEyeDuration;
+        private NumericUpDown _nudSedentaryMultiplier;
+        private NumericUpDown _nudSedentaryBreakMinutes;
+        private Label _lblSedentarySummary;
+        private Button _btnPreviewEyeCare;
+        private Button _btnTestSedentaryBreak;
+
+        // Shared footer
         private Button _btnSave;
         private Label _lblSaveFeedback;
         private Timer _statusRefreshTimer;
 
         private bool _forceRealClose;
         private bool _isLoadingSettings;
+        private Font _tabFontActive;
+        private Font _tabFontInactive;
 
         // Display order: Mon(1), Tue(2), Wed(3), Thu(4), Fri(5), Sat(6), Sun(0)
         private static readonly int[] DayDisplayOrder = new int[] { 1, 2, 3, 4, 5, 6, 0 };
@@ -64,15 +100,21 @@ namespace SleepEnforcer
             Icon windowIcon,
             Action<AppSettings> onSaveSettings,
             Action<int, AppSettings> onRequestTestLock,
-            ISleepMelodyPlayer melodyPlayer)
+            ISleepMelodyPlayer melodyPlayer,
+            Action onRequestPreviewEyeCare,
+            Action<int> onRequestTestSedentaryBreak,
+            Func<string> getWorkStatusSummary)
         {
             _onSaveSettings = onSaveSettings;
             _onRequestTestLock = onRequestTestLock;
             _melodyPlayer = melodyPlayer;
+            _onRequestPreviewEyeCare = onRequestPreviewEyeCare;
+            _onRequestTestSedentaryBreak = onRequestTestSedentaryBreak;
+            _getWorkStatusSummary = getWorkStatusSummary;
 
             SuspendLayout();
 
-            Text = "SleepEnforcer — 強制睡眠守護設定";
+            Text = "SleepEnforcer — 全天候健康守護設定";
             Icon = windowIcon;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -83,13 +125,16 @@ namespace SleepEnforcer
             Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(560, 768);
+            ClientSize = new Size(560, 812);
+
+            _tabFontActive = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
+            _tabFontInactive = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
 
             BuildLayout();
             ResumeLayout(true);
 
             LoadFromSettings(initialSettings);
-            UpdateWindowPreview();
+            SelectTab(false);
 
             if (_melodyPlayer != null)
             {
@@ -105,6 +150,18 @@ namespace SleepEnforcer
             _statusRefreshTimer.Interval = 1000;
             _statusRefreshTimer.Tick += delegate { UpdateWindowPreview(); };
             _statusRefreshTimer.Start();
+        }
+
+        public void SelectTab(bool workTab)
+        {
+            _isWorkTabActive = workTab;
+            _panelNightTab.Visible = !workTab;
+            _panelWorkTab.Visible = workTab;
+
+            StyleTabButton(_btnTabNight, !workTab, AccentBlue);
+            StyleTabButton(_btnTabWork, workTab, AccentTeal);
+
+            UpdateWindowPreview();
         }
 
         public void ForceClose()
@@ -164,6 +221,19 @@ namespace SleepEnforcer
                 _melodyPlayer.PlaybackStateChanged -= OnMelodyPlaybackStateChanged;
             }
             base.Dispose(disposing);
+            if (disposing)
+            {
+                if (_tabFontActive != null)
+                {
+                    _tabFontActive.Dispose();
+                    _tabFontActive = null;
+                }
+                if (_tabFontInactive != null)
+                {
+                    _tabFontInactive.Dispose();
+                    _tabFontInactive = null;
+                }
+            }
         }
 
         private void EnsureFitsWithinWorkingArea()
@@ -189,28 +259,96 @@ namespace SleepEnforcer
         private void BuildLayout()
         {
             int margin = 18;
-            int cardWidth = ClientSize.Width - (margin * 2);
+            int cardWidth = ClientSize.Width - (margin * 2); // 524
 
-            // Header
+            // Header (y = 12..62)
             Label lblTitle = new Label();
-            lblTitle.Text = "SleepEnforcer 強制睡眠守護";
+            lblTitle.Text = "SleepEnforcer 全天候健康守護";
             lblTitle.Font = new Font("Microsoft JhengHei UI", 14f, FontStyle.Bold);
             lblTitle.ForeColor = TextPrimary;
             lblTitle.AutoSize = true;
-            lblTitle.Location = new Point(margin, 14);
+            lblTitle.Location = new Point(margin, 12);
             Controls.Add(lblTitle);
 
-            _nextLockBanner = new Label();
-            _nextLockBanner.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
-            _nextLockBanner.ForeColor = AccentGreen;
-            _nextLockBanner.AutoSize = false;
-            _nextLockBanner.Size = new Size(cardWidth, 22);
-            _nextLockBanner.Location = new Point(margin, 44);
-            Controls.Add(_nextLockBanner);
+            _statusBanner = new Label();
+            _statusBanner.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            _statusBanner.ForeColor = AccentGreen;
+            _statusBanner.AutoSize = false;
+            _statusBanner.Size = new Size(cardWidth, 22);
+            _statusBanner.Location = new Point(margin, 42);
+            Controls.Add(_statusBanner);
 
-            // Card 1: Schedule settings
-            Panel cardSchedule = CreateCard(margin, 74, cardWidth, 212);
-            Controls.Add(cardSchedule);
+            // Segmented Dark Tab Bar (y = 68..106)
+            _btnTabNight = CreateTabButton("☾ 夜間睡眠守護", margin, 68, 260, 38);
+            _btnTabNight.Click += delegate { SelectTab(false); };
+            Controls.Add(_btnTabNight);
+
+            _btnTabWork = CreateTabButton("☀ 工作久坐護眼", margin + 264, 68, 260, 38);
+            _btnTabWork.Click += delegate { SelectTab(true); };
+            Controls.Add(_btnTabWork);
+
+            // Content Containers (y = 114..750, height = 636)
+            _panelNightTab = new Panel();
+            _panelNightTab.BackColor = BgColor;
+            _panelNightTab.Location = new Point(margin, 114);
+            _panelNightTab.Size = new Size(cardWidth, 636);
+            Controls.Add(_panelNightTab);
+
+            _panelWorkTab = new Panel();
+            _panelWorkTab.BackColor = BgColor;
+            _panelWorkTab.Location = new Point(margin, 114);
+            _panelWorkTab.Size = new Size(cardWidth, 636);
+            _panelWorkTab.Visible = false;
+            Controls.Add(_panelWorkTab);
+
+            BuildNightTabContent(_panelNightTab, cardWidth);
+            BuildWorkTabContent(_panelWorkTab, cardWidth);
+
+            // Shared Footer (y = 758..800)
+            _lblSaveFeedback = new Label();
+            _lblSaveFeedback.Text = "關閉視窗將縮小至右下角系統匣背景守護";
+            _lblSaveFeedback.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
+            _lblSaveFeedback.ForeColor = TextSecondary;
+            _lblSaveFeedback.AutoSize = false;
+            _lblSaveFeedback.Size = new Size(276, 34);
+            _lblSaveFeedback.Location = new Point(margin, 762);
+            Controls.Add(_lblSaveFeedback);
+
+            _btnSave = new Button();
+            _btnSave.Text = "儲存設定";
+            _btnSave.BackColor = AccentBlue;
+            _btnSave.ForeColor = Color.White;
+            _btnSave.FlatStyle = FlatStyle.Flat;
+            _btnSave.FlatAppearance.BorderSize = 0;
+            _btnSave.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
+            _btnSave.Size = new Size(112, 34);
+            _btnSave.Location = new Point(304, 760);
+            _btnSave.Cursor = Cursors.Hand;
+            _btnSave.Click += OnSaveClick;
+            Controls.Add(_btnSave);
+
+            Button btnMinimize = new Button();
+            btnMinimize.Text = "縮小至系統匣";
+            btnMinimize.BackColor = InputBgColor;
+            btnMinimize.ForeColor = TextPrimary;
+            btnMinimize.FlatStyle = FlatStyle.Flat;
+            btnMinimize.FlatAppearance.BorderSize = 0;
+            btnMinimize.Size = new Size(118, 34);
+            btnMinimize.Location = new Point(424, 760);
+            btnMinimize.Cursor = Cursors.Hand;
+            btnMinimize.Click += delegate
+            {
+                StopMelodyPreview();
+                Hide();
+            };
+            Controls.Add(btnMinimize);
+        }
+
+        private void BuildNightTabContent(Panel container, int cardWidth)
+        {
+            // Card 1: Schedule settings (y = 0, h = 212)
+            Panel cardSchedule = CreateCard(0, 0, cardWidth, 212);
+            container.Controls.Add(cardSchedule);
 
             Label lblScheduleHeader = CreateSectionTitle("1. 睡眠鎖定排程", 14, 12);
             cardSchedule.Controls.Add(lblScheduleHeader);
@@ -266,7 +404,6 @@ namespace SleepEnforcer
             lblMinUnit.Location = new Point(424, 48);
             cardSchedule.Controls.Add(lblMinUnit);
 
-            // Quick duration buttons
             Label lblQuick = new Label();
             lblQuick.Text = "快速選擇：";
             lblQuick.AutoSize = true;
@@ -296,7 +433,6 @@ namespace SleepEnforcer
             _lblWindowPreview.Location = new Point(14, 118);
             cardSchedule.Controls.Add(_lblWindowPreview);
 
-            // Active days row
             Label lblDays = new Label();
             lblDays.Text = "啟用星期：";
             lblDays.AutoSize = true;
@@ -339,9 +475,9 @@ namespace SleepEnforcer
             lblDayHint.Location = new Point(14, 182);
             cardSchedule.Controls.Add(lblDayHint);
 
-            // Card 2: Reminders, Bedtime Melody & Protections
-            Panel cardOptions = CreateCard(margin, 298, cardWidth, 282);
-            Controls.Add(cardOptions);
+            // Card 2: Reminders, Bedtime Melody & Protections (y = 224, h = 282)
+            Panel cardOptions = CreateCard(0, 224, cardWidth, 282);
+            container.Controls.Add(cardOptions);
 
             Label lblOptHeader = CreateSectionTitle("2. 提醒、舒眠音樂與防繞過保護", 14, 12);
             cardOptions.Controls.Add(lblOptHeader);
@@ -475,11 +611,11 @@ namespace SleepEnforcer
             _chkBlockControllers.CheckedChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_chkBlockControllers);
 
-            // Card 3: Instant Safe Test Mode
-            Panel cardTest = CreateCard(margin, 592, cardWidth, 112);
-            Controls.Add(cardTest);
+            // Card 3: Instant Safe Night Test Mode (y = 518, h = 112)
+            Panel cardTest = CreateCard(0, 518, cardWidth, 112);
+            container.Controls.Add(cardTest);
 
-            Label lblTestHeader = CreateSectionTitle("3. 立即測試霸屏（無需等待半夜）", 14, 12);
+            Label lblTestHeader = CreateSectionTitle("3. 立即測試睡眠霸屏（無需等待半夜）", 14, 12);
             cardTest.Controls.Add(lblTestHeader);
 
             Label lblTestDesc = new Label();
@@ -522,45 +658,339 @@ namespace SleepEnforcer
             _btnRunTest.Cursor = Cursors.Hand;
             _btnRunTest.Click += OnRunTestClick;
             cardTest.Controls.Add(_btnRunTest);
+        }
 
-            // Footer bar
-            _lblSaveFeedback = new Label();
-            _lblSaveFeedback.Text = "關閉視窗將縮小至右下角系統匣背景守護";
-            _lblSaveFeedback.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
-            _lblSaveFeedback.ForeColor = TextSecondary;
-            _lblSaveFeedback.AutoSize = false;
-            _lblSaveFeedback.Size = new Size(275, 34);
-            _lblSaveFeedback.Location = new Point(margin, 718);
-            Controls.Add(_lblSaveFeedback);
+        private void BuildWorkTabContent(Panel container, int cardWidth)
+        {
+            // Card A: Work Window (y = 0, h = 176)
+            Panel cardWorkWindow = CreateCard(0, 0, cardWidth, 176);
+            container.Controls.Add(cardWorkWindow);
 
-            _btnSave = new Button();
-            _btnSave.Text = "儲存設定";
-            _btnSave.BackColor = AccentBlue;
-            _btnSave.ForeColor = Color.White;
-            _btnSave.FlatStyle = FlatStyle.Flat;
-            _btnSave.FlatAppearance.BorderSize = 0;
-            _btnSave.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
-            _btnSave.Size = new Size(112, 34);
-            _btnSave.Location = new Point(304, 716);
-            _btnSave.Cursor = Cursors.Hand;
-            _btnSave.Click += OnSaveClick;
-            Controls.Add(_btnSave);
+            Label lblWorkHeader = CreateSectionTitle("1. 工作時間區間", 14, 12);
+            cardWorkWindow.Controls.Add(lblWorkHeader);
 
-            Button btnMinimize = new Button();
-            btnMinimize.Text = "縮小至系統匣";
-            btnMinimize.BackColor = InputBgColor;
-            btnMinimize.ForeColor = TextPrimary;
-            btnMinimize.FlatStyle = FlatStyle.Flat;
-            btnMinimize.FlatAppearance.BorderSize = 0;
-            btnMinimize.Size = new Size(118, 34);
-            btnMinimize.Location = new Point(424, 716);
-            btnMinimize.Cursor = Cursors.Hand;
-            btnMinimize.Click += delegate
+            _chkSedentaryEnabled = new CheckBox();
+            _chkSedentaryEnabled.Text = "啟用工作時段久坐與護眼守護";
+            _chkSedentaryEnabled.AutoSize = true;
+            _chkSedentaryEnabled.ForeColor = TextPrimary;
+            _chkSedentaryEnabled.Location = new Point(276, 12);
+            _chkSedentaryEnabled.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
+            cardWorkWindow.Controls.Add(_chkSedentaryEnabled);
+
+            Label lblWorkStart = new Label();
+            lblWorkStart.Text = "開始工作：";
+            lblWorkStart.AutoSize = true;
+            lblWorkStart.ForeColor = TextSecondary;
+            lblWorkStart.Location = new Point(14, 50);
+            cardWorkWindow.Controls.Add(lblWorkStart);
+
+            _dtpWorkStart = new DateTimePicker();
+            _dtpWorkStart.Format = DateTimePickerFormat.Custom;
+            _dtpWorkStart.CustomFormat = "HH:mm";
+            _dtpWorkStart.ShowUpDown = true;
+            _dtpWorkStart.Width = 88;
+            _dtpWorkStart.Location = new Point(92, 46);
+            _dtpWorkStart.Font = new Font("Consolas", 11f, FontStyle.Bold);
+            _dtpWorkStart.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
+            cardWorkWindow.Controls.Add(_dtpWorkStart);
+
+            Label lblWorkEnd = new Label();
+            lblWorkEnd.Text = "～  結束工作：";
+            lblWorkEnd.AutoSize = true;
+            lblWorkEnd.ForeColor = TextSecondary;
+            lblWorkEnd.Location = new Point(192, 50);
+            cardWorkWindow.Controls.Add(lblWorkEnd);
+
+            _dtpWorkEnd = new DateTimePicker();
+            _dtpWorkEnd.Format = DateTimePickerFormat.Custom;
+            _dtpWorkEnd.CustomFormat = "HH:mm";
+            _dtpWorkEnd.ShowUpDown = true;
+            _dtpWorkEnd.Width = 88;
+            _dtpWorkEnd.Location = new Point(294, 46);
+            _dtpWorkEnd.Font = new Font("Consolas", 11f, FontStyle.Bold);
+            _dtpWorkEnd.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
+            cardWorkWindow.Controls.Add(_dtpWorkEnd);
+
+            _lblWorkWindowHint = new Label();
+            _lblWorkWindowHint.Font = new Font("Microsoft JhengHei UI", 9.2f, FontStyle.Bold);
+            _lblWorkWindowHint.ForeColor = AccentTealBright;
+            _lblWorkWindowHint.AutoSize = false;
+            _lblWorkWindowHint.Size = new Size(cardWidth - 28, 22);
+            _lblWorkWindowHint.Location = new Point(14, 82);
+            cardWorkWindow.Controls.Add(_lblWorkWindowHint);
+
+            Label lblWorkDays = new Label();
+            lblWorkDays.Text = "啟用星期：";
+            lblWorkDays.AutoSize = true;
+            lblWorkDays.ForeColor = TextSecondary;
+            lblWorkDays.Location = new Point(14, 114);
+            cardWorkWindow.Controls.Add(lblWorkDays);
+
+            for (int i = 0; i < DayDisplayOrder.Length; i++)
             {
-                StopMelodyPreview();
-                Hide();
+                int dayIndex = DayDisplayOrder[i];
+                CheckBox chk = new CheckBox();
+                chk.Text = DayLabels[dayIndex];
+                chk.AutoSize = true;
+                chk.ForeColor = TextPrimary;
+                chk.Location = new Point(102 + (i * 44), 112);
+                chk.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
+                _workDayCheckBoxes[dayIndex] = chk;
+                cardWorkWindow.Controls.Add(chk);
+            }
+
+            Button btnWorkWeekdays = CreateSmallButton("平日", 412, 108, 46, 25);
+            btnWorkWeekdays.Click += delegate
+            {
+                for (int d = 0; d < 7; d++) _workDayCheckBoxes[d].Checked = (d >= 1 && d <= 5);
             };
-            Controls.Add(btnMinimize);
+            cardWorkWindow.Controls.Add(btnWorkWeekdays);
+
+            Button btnWorkAllDays = CreateSmallButton("每天", 464, 108, 46, 25);
+            btnWorkAllDays.Click += delegate
+            {
+                for (int d = 0; d < 7; d++) _workDayCheckBoxes[d].Checked = true;
+            };
+            cardWorkWindow.Controls.Add(btnWorkAllDays);
+
+            Label lblWorkDayNote = new Label();
+            lblWorkDayNote.Text = "支援跨午夜班表（例 22:00 – 06:00），依開始工作時所屬星期判定。";
+            lblWorkDayNote.Font = new Font("Microsoft JhengHei UI", 8.2f, FontStyle.Regular);
+            lblWorkDayNote.ForeColor = TextSecondary;
+            lblWorkDayNote.AutoSize = true;
+            lblWorkDayNote.Location = new Point(14, 146);
+            cardWorkWindow.Controls.Add(lblWorkDayNote);
+
+            // Card B: Dual-track rhythm & full parameters (y = 188, h = 304)
+            Panel cardRhythm = CreateCard(0, 188, cardWidth, 304);
+            container.Controls.Add(cardRhythm);
+
+            Label lblRhythmHeader = CreateSectionTitle("2. 雙軌休息節奏與全參數", 14, 12);
+            cardRhythm.Controls.Add(lblRhythmHeader);
+
+            Label lblPresets = new Label();
+            lblPresets.Text = "推薦節奏：";
+            lblPresets.AutoSize = true;
+            lblPresets.ForeColor = TextSecondary;
+            lblPresets.Location = new Point(14, 48);
+            cardRhythm.Controls.Add(lblPresets);
+
+            Button btnFlowBalanced = CreateSmallButton("心流平衡 (25分/×2)", 92, 43, 134, 28);
+            btnFlowBalanced.Click += delegate { ApplyPresetToUi(SedentaryPreset.FlowBalanced); };
+            cardRhythm.Controls.Add(btnFlowBalanced);
+
+            Button btnStrictHealth = CreateSmallButton("嚴格衛教 (20分/×3)", 232, 43, 134, 28);
+            btnStrictHealth.Click += delegate { ApplyPresetToUi(SedentaryPreset.StrictHealth); };
+            cardRhythm.Controls.Add(btnStrictHealth);
+
+            Button btnDeepFlow = CreateSmallButton("深度心流 (50分/×1)", 372, 43, 134, 28);
+            btnDeepFlow.Click += delegate { ApplyPresetToUi(SedentaryPreset.DeepFlow); };
+            cardRhythm.Controls.Add(btnDeepFlow);
+
+            // 2x2 parameter grid
+            Label lblEyeInterval = new Label();
+            lblEyeInterval.Text = "護眼間隔：";
+            lblEyeInterval.AutoSize = true;
+            lblEyeInterval.ForeColor = TextSecondary;
+            lblEyeInterval.Location = new Point(14, 92);
+            cardRhythm.Controls.Add(lblEyeInterval);
+
+            _nudEyeInterval = CreateParamNumericUpDown(
+                AppSettings.MinEyeCareIntervalMinutes,
+                AppSettings.MaxEyeCareIntervalMinutes,
+                5,
+                92,
+                88);
+            cardRhythm.Controls.Add(_nudEyeInterval);
+
+            Label lblEyeIntervalUnit = new Label();
+            lblEyeIntervalUnit.Text = "分鐘 (10–120)";
+            lblEyeIntervalUnit.AutoSize = true;
+            lblEyeIntervalUnit.ForeColor = TextSecondary;
+            lblEyeIntervalUnit.Location = new Point(164, 92);
+            cardRhythm.Controls.Add(lblEyeIntervalUnit);
+
+            Label lblEyeDuration = new Label();
+            lblEyeDuration.Text = "護眼時長：";
+            lblEyeDuration.AutoSize = true;
+            lblEyeDuration.ForeColor = TextSecondary;
+            lblEyeDuration.Location = new Point(272, 92);
+            cardRhythm.Controls.Add(lblEyeDuration);
+
+            _nudEyeDuration = CreateParamNumericUpDown(
+                AppSettings.MinEyeCareDurationSeconds,
+                AppSettings.MaxEyeCareDurationSeconds,
+                5,
+                350,
+                88);
+            cardRhythm.Controls.Add(_nudEyeDuration);
+
+            Label lblEyeDurationUnit = new Label();
+            lblEyeDurationUnit.Text = "秒 (15–180)";
+            lblEyeDurationUnit.AutoSize = true;
+            lblEyeDurationUnit.ForeColor = TextSecondary;
+            lblEyeDurationUnit.Location = new Point(422, 92);
+            cardRhythm.Controls.Add(lblEyeDurationUnit);
+
+            Label lblMultiplier = new Label();
+            lblMultiplier.Text = "久坐倍率：";
+            lblMultiplier.AutoSize = true;
+            lblMultiplier.ForeColor = TextSecondary;
+            lblMultiplier.Location = new Point(14, 134);
+            cardRhythm.Controls.Add(lblMultiplier);
+
+            _nudSedentaryMultiplier = CreateParamNumericUpDown(
+                AppSettings.MinSedentaryMultiplier,
+                AppSettings.MaxSedentaryMultiplier,
+                1,
+                92,
+                130);
+            cardRhythm.Controls.Add(_nudSedentaryMultiplier);
+
+            Label lblMultiplierUnit = new Label();
+            lblMultiplierUnit.Text = "倍（每第 N 次）";
+            lblMultiplierUnit.AutoSize = true;
+            lblMultiplierUnit.ForeColor = TextSecondary;
+            lblMultiplierUnit.Location = new Point(164, 134);
+            cardRhythm.Controls.Add(lblMultiplierUnit);
+
+            Label lblBreakMinutes = new Label();
+            lblBreakMinutes.Text = "久坐休息：";
+            lblBreakMinutes.AutoSize = true;
+            lblBreakMinutes.ForeColor = TextSecondary;
+            lblBreakMinutes.Location = new Point(272, 134);
+            cardRhythm.Controls.Add(lblBreakMinutes);
+
+            _nudSedentaryBreakMinutes = CreateParamNumericUpDown(
+                AppSettings.MinSedentaryBreakMinutes,
+                AppSettings.MaxSedentaryBreakMinutes,
+                1,
+                350,
+                130);
+            cardRhythm.Controls.Add(_nudSedentaryBreakMinutes);
+
+            Label lblBreakMinutesUnit = new Label();
+            lblBreakMinutesUnit.Text = "分鐘 (1–30)";
+            lblBreakMinutesUnit.AutoSize = true;
+            lblBreakMinutesUnit.ForeColor = TextSecondary;
+            lblBreakMinutesUnit.Location = new Point(422, 134);
+            cardRhythm.Controls.Add(lblBreakMinutesUnit);
+
+            // Live rhythm summary box
+            Panel summaryBox = new Panel();
+            summaryBox.BackColor = InputBgColor;
+            summaryBox.Location = new Point(14, 176);
+            summaryBox.Size = new Size(cardWidth - 28, 42);
+            cardRhythm.Controls.Add(summaryBox);
+
+            _lblSedentarySummary = new Label();
+            _lblSedentarySummary.Font = new Font("Microsoft JhengHei UI", 9.3f, FontStyle.Bold);
+            _lblSedentarySummary.ForeColor = AccentTealBright;
+            _lblSedentarySummary.AutoSize = false;
+            _lblSedentarySummary.Dock = DockStyle.Fill;
+            _lblSedentarySummary.Padding = new Padding(10, 0, 10, 0);
+            _lblSedentarySummary.TextAlign = ContentAlignment.MiddleLeft;
+            summaryBox.Controls.Add(_lblSedentarySummary);
+
+            Label lblRhythmNotes = new Label();
+            lblRhythmNotes.Text =
+                "• 護眼採主螢幕底部正中央不搶焦點提示條；久坐前 30 秒預告後全螢幕霸屏（不殺背景程式、不靜音、長按 3 秒可緊急解鎖）。\n" +
+                "• 離座超過久坐時長或鎖屏／休眠喚醒自動重置計時；夜間睡眠鎖優先權永遠最高。";
+            lblRhythmNotes.Font = new Font("Microsoft JhengHei UI", 8.3f, FontStyle.Regular);
+            lblRhythmNotes.ForeColor = TextSecondary;
+            lblRhythmNotes.AutoSize = false;
+            lblRhythmNotes.Size = new Size(cardWidth - 28, 66);
+            lblRhythmNotes.Location = new Point(14, 228);
+            cardRhythm.Controls.Add(lblRhythmNotes);
+
+            // Card C: Instant preview & safe test (y = 504, h = 126)
+            Panel cardWorkTest = CreateCard(0, 504, cardWidth, 126);
+            container.Controls.Add(cardWorkTest);
+
+            Label lblWorkTestHeader = CreateSectionTitle("3. 即時預覽與安全測試（免等 50 分鐘）", 14, 12);
+            cardWorkTest.Controls.Add(lblWorkTestHeader);
+
+            Label lblWorkTestDesc = new Label();
+            lblWorkTestDesc.Text = "立即驗證護眼懸浮條位置與不搶焦點效果，或啟動 15 秒久坐霸屏實測「長按 3 秒緊急解鎖」（絕不關閉任何背景程式、不動系統音量）。";
+            lblWorkTestDesc.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
+            lblWorkTestDesc.ForeColor = TextSecondary;
+            lblWorkTestDesc.AutoSize = false;
+            lblWorkTestDesc.Size = new Size(cardWidth - 28, 36);
+            lblWorkTestDesc.Location = new Point(14, 36);
+            cardWorkTest.Controls.Add(lblWorkTestDesc);
+
+            _btnPreviewEyeCare = new Button();
+            _btnPreviewEyeCare.Text = "◉ 預覽護眼懸浮條（10 秒）";
+            _btnPreviewEyeCare.BackColor = AccentTeal;
+            _btnPreviewEyeCare.ForeColor = Color.White;
+            _btnPreviewEyeCare.FlatStyle = FlatStyle.Flat;
+            _btnPreviewEyeCare.FlatAppearance.BorderSize = 0;
+            _btnPreviewEyeCare.Font = new Font("Microsoft JhengHei UI", 9.3f, FontStyle.Bold);
+            _btnPreviewEyeCare.Size = new Size(242, 34);
+            _btnPreviewEyeCare.Location = new Point(14, 80);
+            _btnPreviewEyeCare.Cursor = Cursors.Hand;
+            _btnPreviewEyeCare.Click += OnPreviewEyeCareClick;
+            cardWorkTest.Controls.Add(_btnPreviewEyeCare);
+
+            _btnTestSedentaryBreak = new Button();
+            _btnTestSedentaryBreak.Text = "▶ 立即測試久坐霸屏（15 秒）";
+            _btnTestSedentaryBreak.BackColor = AccentAmber;
+            _btnTestSedentaryBreak.ForeColor = Color.White;
+            _btnTestSedentaryBreak.FlatStyle = FlatStyle.Flat;
+            _btnTestSedentaryBreak.FlatAppearance.BorderSize = 0;
+            _btnTestSedentaryBreak.Font = new Font("Microsoft JhengHei UI", 9.3f, FontStyle.Bold);
+            _btnTestSedentaryBreak.Size = new Size(242, 34);
+            _btnTestSedentaryBreak.Location = new Point(268, 80);
+            _btnTestSedentaryBreak.Cursor = Cursors.Hand;
+            _btnTestSedentaryBreak.Click += OnTestSedentaryBreakClick;
+            cardWorkTest.Controls.Add(_btnTestSedentaryBreak);
+        }
+
+        private NumericUpDown CreateParamNumericUpDown(int min, int max, int increment, int x, int y)
+        {
+            NumericUpDown nud = new NumericUpDown();
+            nud.Minimum = min;
+            nud.Maximum = max;
+            nud.Increment = increment;
+            nud.Width = 66;
+            nud.Location = new Point(x, y);
+            nud.Font = new Font("Consolas", 10.5f, FontStyle.Bold);
+            nud.BackColor = InputBgColor;
+            nud.ForeColor = TextPrimary;
+            nud.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
+            return nud;
+        }
+
+        private static Button CreateTabButton(string text, int x, int y, int width, int height)
+        {
+            Button btn = new Button();
+            btn.Text = text;
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(width, height);
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.FlatAppearance.BorderColor = TabBorderColor;
+            btn.FlatAppearance.BorderSize = 1;
+            btn.Cursor = Cursors.Hand;
+            return btn;
+        }
+
+        private void StyleTabButton(Button button, bool selected, Color activeColor)
+        {
+            if (selected)
+            {
+                button.BackColor = activeColor;
+                button.ForeColor = Color.White;
+                button.FlatAppearance.BorderSize = 0;
+                button.Font = _tabFontActive;
+            }
+            else
+            {
+                button.BackColor = CardColor;
+                button.ForeColor = TextSecondary;
+                button.FlatAppearance.BorderColor = TabBorderColor;
+                button.FlatAppearance.BorderSize = 1;
+                button.Font = _tabFontInactive;
+            }
         }
 
         private static Panel CreateCard(int x, int y, int width, int height)
@@ -599,12 +1029,26 @@ namespace SleepEnforcer
             return btn;
         }
 
+        private void ApplyPresetToUi(SedentaryPreset preset)
+        {
+            AppSettings temp = new AppSettings();
+            temp.ApplySedentaryPreset(preset);
+            _nudEyeInterval.Value = temp.EyeCareIntervalMinutes;
+            _nudEyeDuration.Value = temp.EyeCareDurationSeconds;
+            _nudSedentaryMultiplier.Value = temp.SedentaryMultiplier;
+            _nudSedentaryBreakMinutes.Value = temp.SedentaryBreakMinutes;
+            UpdateWindowPreview();
+            ClearSaveFeedback();
+        }
+
         private void LoadFromSettings(AppSettings settings)
         {
             _isLoadingSettings = true;
             try
             {
                 AppSettings s = settings.Clone();
+
+                // Night tab
                 _chkScheduleEnabled.Checked = s.ScheduleEnabled;
                 _dtpStartTime.Value = DateTime.Today.AddHours(s.StartHour).AddMinutes(s.StartMinute);
                 _nudDuration.Value = s.DurationMinutes;
@@ -645,6 +1089,21 @@ namespace SleepEnforcer
                 _chkAutoMuteOnLock.Checked = s.AutoMuteOnLock;
                 _chkAutoStart.Checked = s.AutoStartEnabled;
                 _chkBlockControllers.Checked = s.BlockControllerApps;
+
+                // Work sedentary/eye-care tab
+                _chkSedentaryEnabled.Checked = s.SedentaryGuardEnabled;
+                _dtpWorkStart.Value = DateTime.Today.AddHours(s.WorkStartHour).AddMinutes(s.WorkStartMinute);
+                _dtpWorkEnd.Value = DateTime.Today.AddHours(s.WorkEndHour).AddMinutes(s.WorkEndMinute);
+
+                for (int i = 0; i < 7; i++)
+                {
+                    _workDayCheckBoxes[i].Checked = s.WorkEnabledDays[i];
+                }
+
+                _nudEyeInterval.Value = s.EyeCareIntervalMinutes;
+                _nudEyeDuration.Value = s.EyeCareDurationSeconds;
+                _nudSedentaryMultiplier.Value = s.SedentaryMultiplier;
+                _nudSedentaryBreakMinutes.Value = s.SedentaryBreakMinutes;
             }
             finally
             {
@@ -655,6 +1114,8 @@ namespace SleepEnforcer
         private AppSettings BuildSettingsFromUi()
         {
             AppSettings s = new AppSettings();
+
+            // Night tab
             s.ScheduleEnabled = _chkScheduleEnabled.Checked;
             s.StartHour = _dtpStartTime.Value.Hour;
             s.StartMinute = _dtpStartTime.Value.Minute;
@@ -681,45 +1142,161 @@ namespace SleepEnforcer
             s.AutoMuteOnLock = _chkAutoMuteOnLock.Checked;
             s.AutoStartEnabled = _chkAutoStart.Checked;
             s.BlockControllerApps = _chkBlockControllers.Checked;
+
+            // Work sedentary/eye-care tab
+            s.SedentaryGuardEnabled = _chkSedentaryEnabled.Checked;
+            s.WorkStartHour = _dtpWorkStart.Value.Hour;
+            s.WorkStartMinute = _dtpWorkStart.Value.Minute;
+            s.WorkEndHour = _dtpWorkEnd.Value.Hour;
+            s.WorkEndMinute = _dtpWorkEnd.Value.Minute;
+            s.WorkEnabledDays = new bool[7];
+            for (int i = 0; i < 7; i++)
+            {
+                s.WorkEnabledDays[i] = _workDayCheckBoxes[i].Checked;
+            }
+
+            s.EyeCareIntervalMinutes = (int)_nudEyeInterval.Value;
+            s.EyeCareDurationSeconds = (int)_nudEyeDuration.Value;
+            s.SedentaryMultiplier = (int)_nudSedentaryMultiplier.Value;
+            s.SedentaryBreakMinutes = (int)_nudSedentaryBreakMinutes.Value;
+
             return s.Sanitize();
         }
 
         private void UpdateWindowPreview()
         {
             AppSettings draft = BuildSettingsFromUi();
-            SchedulePolicy policy = draft.ToSchedulePolicy();
 
+            // Night schedule preview
+            SchedulePolicy nightPolicy = draft.ToSchedulePolicy();
             _lblWindowPreview.Text = string.Format(
                 "預計鎖定時段：{0}（共 {1} 分鐘）",
                 draft.FormatWindowRange(),
                 draft.DurationMinutes);
 
+            // Work schedule & rhythm preview
+            WorkSchedulePolicy workPolicy = draft.ToWorkSchedulePolicy();
+            if (workPolicy.WorkStartTime == workPolicy.WorkEndTime)
+            {
+                _lblWorkWindowHint.ForeColor = WarnRed;
+                _lblWorkWindowHint.Text = "開始與結束時間不可相同，請重新設定工作時段";
+            }
+            else if (workPolicy.IsCrossMidnight)
+            {
+                _lblWorkWindowHint.ForeColor = AccentTealBright;
+                _lblWorkWindowHint.Text = "工作時段 " + draft.FormatWorkWindowRange() + "（跨午夜班表）";
+            }
+            else
+            {
+                _lblWorkWindowHint.ForeColor = AccentTealBright;
+                _lblWorkWindowHint.Text = "工作時段 " + draft.FormatWorkWindowRange();
+            }
+
+            _lblSedentarySummary.Text = draft.FormatSedentaryRhythmSummary();
+
+            // Shared dynamic status banner reflects the active tab
+            if (!_isWorkTabActive)
+            {
+                UpdateNightStatusBanner(draft, nightPolicy);
+            }
+            else
+            {
+                UpdateWorkStatusBanner(draft, workPolicy);
+            }
+        }
+
+        private void UpdateNightStatusBanner(AppSettings draft, SchedulePolicy policy)
+        {
             if (!draft.ScheduleEnabled)
             {
-                _nextLockBanner.ForeColor = Color.FromArgb(248, 113, 113);
-                _nextLockBanner.Text = "狀態：每日排程已暫停（僅可手動測試霸屏）";
+                _statusBanner.ForeColor = WarnRed;
+                _statusBanner.Text = "狀態：夜間睡眠排程已暫停（僅可手動測試霸屏）";
                 return;
             }
 
             TimeSpan? untilNext = policy.GetTimeUntilNextLock(DateTime.Now);
             if (!untilNext.HasValue)
             {
-                _nextLockBanner.ForeColor = Color.FromArgb(251, 191, 36);
-                _nextLockBanner.Text = "狀態：尚未勾選任何星期，排程不會自動觸發";
+                _statusBanner.ForeColor = WarnYellow;
+                _statusBanner.Text = "狀態：尚未勾選任何星期，夜間排程不會自動觸發";
             }
             else if (untilNext.Value == TimeSpan.Zero)
             {
-                _nextLockBanner.ForeColor = Color.FromArgb(248, 113, 113);
-                _nextLockBanner.Text = "狀態：目前正處於鎖定時段內！";
+                _statusBanner.ForeColor = WarnRed;
+                _statusBanner.Text = "狀態：目前正處於夜間睡眠鎖定時段內！";
             }
             else
             {
-                _nextLockBanner.ForeColor = AccentGreen;
-                _nextLockBanner.Text = string.Format(
-                    "狀態：守護待命中 — 距離下次鎖定還有 {0} 小時 {1} 分 {2} 秒",
+                _statusBanner.ForeColor = AccentGreen;
+                _statusBanner.Text = string.Format(
+                    "狀態：夜間守護待命中 — 距離下次鎖定還有 {0} 小時 {1} 分 {2} 秒",
                     (int)untilNext.Value.TotalHours,
                     untilNext.Value.Minutes,
                     untilNext.Value.Seconds);
+            }
+        }
+
+        private void UpdateWorkStatusBanner(AppSettings draft, WorkSchedulePolicy workPolicy)
+        {
+            if (!draft.SedentaryGuardEnabled)
+            {
+                _statusBanner.ForeColor = TextSecondary;
+                _statusBanner.Text = "狀態：工作久坐護眼已停用（勾選上方開關並儲存即可啟用）";
+                return;
+            }
+
+            if (workPolicy.WorkStartTime == workPolicy.WorkEndTime)
+            {
+                _statusBanner.ForeColor = WarnRed;
+                _statusBanner.Text = "狀態：開始與結束時間相同，工作護眼不會觸發";
+                return;
+            }
+
+            if (!workPolicy.HasAnyEnabledDay())
+            {
+                _statusBanner.ForeColor = WarnYellow;
+                _statusBanner.Text = "狀態：尚未勾選任何工作星期，工作護眼不會觸發";
+                return;
+            }
+
+            if (_getWorkStatusSummary != null)
+            {
+                string live = _getWorkStatusSummary();
+                if (!string.IsNullOrEmpty(live) && !live.Contains("已停用"))
+                {
+                    const string prefix = "工作護眼：";
+                    if (live.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        live = live.Substring(prefix.Length);
+                    }
+                    _statusBanner.ForeColor = AccentTealBright;
+                    _statusBanner.Text = "狀態：" + live;
+                    return;
+                }
+            }
+
+            DateTime now = DateTime.Now;
+            if (workPolicy.IsWithinWorkWindow(now))
+            {
+                _statusBanner.ForeColor = AccentTealBright;
+                _statusBanner.Text = "狀態：目前位於工作時段內（" + draft.FormatWorkWindowRange() + "），儲存後即開始計時";
+            }
+            else
+            {
+                DateTime? nextStart = workPolicy.GetNextWorkStart(now);
+                _statusBanner.ForeColor = AccentGreen;
+                if (nextStart.HasValue)
+                {
+                    TimeSpan wait = nextStart.Value - now;
+                    _statusBanner.Text = string.Format(
+                        "狀態：目前非工作時段 — 距離下次工作守護還有 {0} 小時 {1} 分",
+                        (int)wait.TotalHours,
+                        wait.Minutes);
+                }
+                else
+                {
+                    _statusBanner.Text = "狀態：目前非工作時段（" + draft.FormatWorkWindowRange() + "）";
+                }
             }
         }
 
@@ -815,7 +1392,7 @@ namespace SleepEnforcer
             }
 
             _lblSaveFeedback.ForeColor = AccentGreen;
-            _lblSaveFeedback.Text = "✓ 設定已儲存並立即生效！";
+            _lblSaveFeedback.Text = "✓ 雙分頁設定已儲存並立即生效！";
             UpdateWindowPreview();
         }
 
@@ -849,6 +1426,42 @@ namespace SleepEnforcer
             if (_onRequestTestLock != null)
             {
                 _onRequestTestLock(seconds, previewSettings);
+            }
+        }
+
+        private void OnPreviewEyeCareClick(object sender, EventArgs e)
+        {
+            // Intentionally keep SettingsForm open & focused so the user can directly observe
+            // the bottom-center floating banner without losing window focus.
+            if (_onRequestPreviewEyeCare != null)
+            {
+                _onRequestPreviewEyeCare();
+            }
+        }
+
+        private void OnTestSedentaryBreakClick(object sender, EventArgs e)
+        {
+            DialogResult confirm = MessageBox.Show(
+                this,
+                "即將啟動 15 秒工作久坐霸屏測試：\n\n" +
+                "• 所有螢幕將以深靛藍護眼畫面覆蓋並置頂 15 秒\n" +
+                "• 背景運行中的程式與系統音量皆不受影響（人休息，機器不停工）\n" +
+                "• 滑鼠游標保持可見，您可實測長按畫面底部「緊急解鎖」按鈕 3 秒解除霸屏\n" +
+                "• 或等待 15 秒自然倒數歸零自動歸還桌面與鍵盤控制權\n\n" +
+                "確定現在測試？",
+                "確認開始久坐霸屏測試",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Information);
+
+            if (confirm != DialogResult.OK)
+            {
+                return;
+            }
+
+            StopMelodyPreview();
+            if (_onRequestTestSedentaryBreak != null)
+            {
+                _onRequestTestSedentaryBreak(SedentaryBreakStateMachine.DefaultSedentaryTestSeconds);
             }
         }
     }
