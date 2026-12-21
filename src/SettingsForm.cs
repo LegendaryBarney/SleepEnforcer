@@ -386,28 +386,69 @@ namespace SleepEnforcer
 
         private void EnsureFitsWithinWorkingArea()
         {
+            EnsureFitsWithinWorkingArea(true);
+        }
+
+        private void EnsureFitsWithinWorkingArea(bool recenter)
+        {
             Rectangle workingArea = Screen.FromControl(this).WorkingArea;
-            ApplyWorkingAreaConstraint(workingArea);
+            ApplyWorkingAreaConstraint(workingArea, recenter);
         }
 
         public void ApplyWorkingAreaConstraint(Rectangle workingArea)
         {
-            int idealHeight = _contentRoot.Height + _footerBar.Height + (Height - ClientSize.Height);
-            int maxAllowedHeight = Math.Max(420, (int)Math.Floor(workingArea.Height * 0.90));
+            ApplyWorkingAreaConstraint(workingArea, true);
+        }
+
+        private void ApplyWorkingAreaConstraint(Rectangle workingArea, bool recenter)
+        {
+            int autoScrollMarginW = _scrollHost != null ? _scrollHost.AutoScrollMargin.Width : 0;
+            int autoScrollMarginH = _scrollHost != null ? _scrollHost.AutoScrollMargin.Height : 0;
+            int nonClientHeight = Math.Max(0, Height - ClientSize.Height);
             int nonClientWidth = Math.Max(0, Width - ClientSize.Width);
+            int idealHeight = _contentRoot.Height + autoScrollMarginH + _footerBar.Height + nonClientHeight;
+            int maxAllowedHeight = Math.Max(420, (int)Math.Floor(workingArea.Height * 0.90));
             int scrollBarWidth = SystemInformation.VerticalScrollBarWidth + 4;
             bool needsScroll = idealHeight > maxAllowedHeight;
 
             int targetHeight = needsScroll ? maxAllowedHeight : idealHeight;
-            int desiredWidth = _contentRoot.Width + nonClientWidth + (needsScroll ? scrollBarWidth : 0);
+            int desiredWidth = _contentRoot.Width + autoScrollMarginW + nonClientWidth + (needsScroll ? scrollBarWidth : 0);
             int targetWidth = Math.Min(Math.Max(320, workingArea.Width - 24), desiredWidth);
 
+            if (_scrollHost != null)
+            {
+                _scrollHost.AutoScrollPosition = Point.Empty;
+                // Disable AutoScroll before resizing to prevent WinForms scrollbar hysteresis deadlocks.
+                _scrollHost.AutoScroll = false;
+            }
+
             Size = new Size(targetWidth, targetHeight);
+
+            if (_scrollHost != null)
+            {
+                _scrollHost.AutoScroll = needsScroll;
+                _scrollHost.PerformLayout();
+            }
+
             CenterContentRootHorizontally();
 
-            int left = workingArea.Left + Math.Max(0, (workingArea.Width - Width) / 2);
-            int top = workingArea.Top + Math.Max(0, (workingArea.Height - Height) / 2);
-            Location = new Point(left, top);
+            if (recenter)
+            {
+                int left = workingArea.Left + Math.Max(0, (workingArea.Width - Width) / 2);
+                int top = workingArea.Top + Math.Max(0, (workingArea.Height - Height) / 2);
+                Location = new Point(left, top);
+            }
+            else
+            {
+                int maxLeft = Math.Max(workingArea.Left, workingArea.Right - Width);
+                int maxTop = Math.Max(workingArea.Top, workingArea.Bottom - Height);
+                int clampedLeft = Math.Min(Math.Max(workingArea.Left, Left), maxLeft);
+                int clampedTop = Math.Min(Math.Max(workingArea.Top, Top), maxTop);
+                if (clampedLeft != Left || clampedTop != Top)
+                {
+                    Location = new Point(clampedLeft, clampedTop);
+                }
+            }
         }
 
         private void CenterContentRootHorizontally()
@@ -463,7 +504,7 @@ namespace SleepEnforcer
             _scrollHost = new Panel();
             _scrollHost.Dock = DockStyle.Fill;
             _scrollHost.AutoScroll = true;
-            _scrollHost.AutoScrollMargin = new Size(0, 6);
+            _scrollHost.AutoScrollMargin = Size.Empty;
             _scrollHost.BackColor = BgColor;
             _scrollHost.Resize += delegate { CenterContentRootHorizontally(); };
 
@@ -2065,6 +2106,10 @@ namespace SleepEnforcer
 
             _updateBannerPanel.Visible = visible;
             ReflowVerticalLayout();
+            if (IsHandleCreated && WindowState != FormWindowState.Minimized)
+            {
+                EnsureFitsWithinWorkingArea(false);
+            }
         }
 
         private static string FormatProgressLabel(int percent, long receivedBytes, long totalBytes)

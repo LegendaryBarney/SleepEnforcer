@@ -249,6 +249,10 @@ namespace SleepEnforcer.UpdateTests
             AssertTrue(UpdatePolicy.ValidateHttpsWhitelistUri(baseUri, "/LegendaryBarney/SleepEnforcer/releases/tag/v2.3.0", out validated), "Relative same-host redirect allowed");
             AssertTrue(!UpdatePolicy.ValidateHttpsWhitelistUri(baseUri, "https://evil.com/dropper.exe", out validated), "Cross-domain redirect blocked");
             AssertTrue(!UpdatePolicy.ValidateHttpsWhitelistUri(baseUri, "//evil.com/dropper.exe", out validated), "Protocol-relative evil redirect blocked");
+            AssertTrue(!UpdatePolicy.ValidateHttpsWhitelistUri(baseUri, "/\\evil.com/x", out validated), "Relative slash-backslash redirect blocked");
+            AssertTrue(!UpdatePolicy.ValidateHttpsWhitelistUri(baseUri, "\\evil.com/x", out validated), "Relative leading-backslash redirect blocked");
+            AssertTrue(!UpdatePolicy.ValidateHttpsWhitelistUri(baseUri, "\\\\evil.com/x", out validated), "Relative double-backslash redirect blocked");
+            AssertTrue(!UpdatePolicy.ValidateHttpsWhitelistUri(baseUri, "/path\r\ninjected", out validated), "Control char in redirect blocked");
         }
 
         private static void TestCandidateUrlAndSizeValidation()

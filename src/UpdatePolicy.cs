@@ -107,7 +107,7 @@ namespace SleepEnforcer
             }
 
             string trimmed = url.Trim();
-            if (RawAuthorityContainsDisallowedChars(trimmed))
+            if (ContainsBackslashOrControlChar(trimmed) || RawAuthorityContainsDisallowedChars(trimmed))
             {
                 return false;
             }
@@ -130,7 +130,7 @@ namespace SleepEnforcer
             }
 
             string trimmed = location.Trim();
-            if (RawAuthorityContainsDisallowedChars(trimmed))
+            if (ContainsBackslashOrControlChar(trimmed) || RawAuthorityContainsDisallowedChars(trimmed))
             {
                 return false;
             }
@@ -142,6 +142,19 @@ namespace SleepEnforcer
             }
 
             return ValidateParsedWhitelistUri(resolved, out validatedUri);
+        }
+
+        private static bool ContainsBackslashOrControlChar(string value)
+        {
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c == '\\' || c <= 0x1F || c == 0x7F)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static bool RawAuthorityContainsDisallowedChars(string rawUrl)
