@@ -61,10 +61,15 @@ object DynamicWhitelistResolver {
         return runCatching {
             val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
             val mode = audioManager?.mode ?: AudioManager.MODE_NORMAL
-            mode == AudioManager.MODE_RINGTONE ||
-                mode == AudioManager.MODE_IN_CALL ||
-                mode == AudioManager.MODE_IN_COMMUNICATION
+            isCallOrRingingAudioMode(mode)
         }.getOrDefault(false)
+    }
+
+    internal fun isCallOrRingingAudioMode(mode: Int): Boolean {
+        return mode == AudioManager.MODE_RINGTONE ||
+            mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_CALL_SCREENING
     }
 
     fun isDeviceKeyguardLocked(context: Context): Boolean {

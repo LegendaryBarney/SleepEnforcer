@@ -13,7 +13,10 @@ import com.sleepenforcer.android.engine.LockRuntimeSnapshot
 import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.engine.TriggerSource
 import com.sleepenforcer.android.platform.NotificationHelper
+import com.sleepenforcer.domain.MelodyKind
 import com.sleepenforcer.domain.SleepGuardState
+import com.sleepenforcer.domain.SleepMelodySynthesizer
+import com.sleepenforcer.domain.SleepSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +41,7 @@ class LockEnforcerService : Service() {
     private lateinit var fallbackShield: OverlayShieldController
 
     private var watchdogJob: Job? = null
+    private var melodyTimeoutJob: Job? = null
     private var lastNotificationKey: String? = null
 
     override fun onCreate() {
@@ -51,6 +55,15 @@ class LockEnforcerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val snapshot = coordinator.runtimeSnapshot.value
+        val isActivelyLocked = snapshot.isLocked && !isSnapshotExpiredNow(snapshot)
+
+        if (intent?.action == ACTION_PLAY_BEDTIME_MELODY && !isActivelyLocked) {
+            return handleBedtimeMelodyStart(intent)
+        }
+
+        melodyTimeoutJob?.cancel()
+        melodyTimeoutJob = null
+
         val model = OverlayDisplayModel.fromSnapshot(snapshot)
         val notification = coordinator.notificationHelper.buildLockGuardNotification(
             countdownHms = model.countdownHms,
@@ -76,13 +89,75 @@ class LockEnforcerService : Service() {
             return START_NOT_STICKY
         }
 
-        if (!snapshot.isLocked || isSnapshotExpiredNow(snapshot)) {
+        if (!isActivelyLocked) {
             releaseAndStop()
             return START_NOT_STICKY
         }
 
+        // Android 17 前景保底：前景服務確立後補確認媒體靜音已生效
+        coordinator.ensureLockMuteAppliedIfNeeded()
+
         updateFallbackShield(snapshot, model)
         ensureWatchdogRunning()
+        return START_NOT_STICKY
+    }
+
+    private fun handleBedtimeMelodyStart(intent: Intent): Int {
+        val kindName = intent.getStringExtra(EXTRA_MELODY_KIND)
+        val kind = runCatching { MelodyKind.valueOf(kindName.orEmpty()) }
+            .getOrDefault(MelodyKind.PRIMARY)
+        val volumePercent = intent.getIntExtra(
+            EXTRA_VOLUME_PERCENT,
+            SleepSettings.DEFAULT_MUSIC_VOLUME_PERCENT
+        )
+
+        val notification = coordinator.notificationHelper.buildBedtimeMelodyNotification(kind)
+        try {
+            startForeground(
+                NotificationHelper.NOTIF_ID_LOCK_ACTIVE,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } catch (_: ForegroundServiceStartNotAllowedException) {
+            stopSelf()
+            return START_NOT_STICKY
+        } catch (_: SecurityException) {
+            stopSelf()
+            return START_NOT_STICKY
+        } catch (_: IllegalStateException) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val started = coordinator.playBedtimeMelodyFromForegroundService(
+            kind = kind,
+            volumePercent = volumePercent
+        ) {
+            serviceScope.launch {
+                if (!coordinator.runtimeSnapshot.value.isLocked) {
+                    releaseAndStop()
+                }
+            }
+        }
+
+        if (!started) {
+            if (!coordinator.runtimeSnapshot.value.isLocked) {
+                releaseAndStop()
+            }
+            return START_NOT_STICKY
+        }
+
+        melodyTimeoutJob?.cancel()
+        val timeoutMs = ((SleepMelodySynthesizer.durationSeconds(kind) + 2.5) * 1_000.0).toLong()
+        melodyTimeoutJob = serviceScope.launch {
+            delay(timeoutMs)
+            if (!coordinator.runtimeSnapshot.value.isLocked &&
+                !coordinator.isMelodyPreviewPlaying.value
+            ) {
+                releaseAndStop()
+            }
+        }
+
         return START_NOT_STICKY
     }
 
@@ -146,6 +221,8 @@ class LockEnforcerService : Service() {
     private fun releaseAndStop() {
         watchdogJob?.cancel()
         watchdogJob = null
+        melodyTimeoutJob?.cancel()
+        melodyTimeoutJob = null
         fallbackShield.detach()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
@@ -156,6 +233,8 @@ class LockEnforcerService : Service() {
     override fun onDestroy() {
         watchdogJob?.cancel()
         watchdogJob = null
+        melodyTimeoutJob?.cancel()
+        melodyTimeoutJob = null
         if (::fallbackShield.isInitialized) {
             fallbackShield.detach()
         }
@@ -166,6 +245,9 @@ class LockEnforcerService : Service() {
     companion object {
         private const val WATCHDOG_INTERVAL_MS = 500L
         private const val ACTION_START_OR_UPDATE = "com.sleepenforcer.android.action.START_LOCK_FGS"
+        const val ACTION_PLAY_BEDTIME_MELODY = "com.sleepenforcer.android.action.PLAY_BEDTIME_MELODY"
+        const val EXTRA_MELODY_KIND = "extra_melody_kind"
+        const val EXTRA_VOLUME_PERCENT = "extra_volume_percent"
 
         /**
          * 安全啟動 specialUse 前景服務；若 Android 16/17 於背景或 BOOT_COMPLETED 場景拒絕啟動，
@@ -175,6 +257,33 @@ class LockEnforcerService : Service() {
             val appContext = context.applicationContext
             val intent = Intent(appContext, LockEnforcerService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
+            }
+            return try {
+                ContextCompat.startForegroundService(appContext, intent)
+                true
+            } catch (_: ForegroundServiceStartNotAllowedException) {
+                false
+            } catch (_: IllegalStateException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
+        }
+
+        /**
+         * 以既有靜默低優先通道承載背景 11s / 5.5s 睡前舒眠旋律播放（合規 Android 17 Background Audio Hardening）。
+         * 若受背景 FGS 啟動限制則安全回傳 false，交由呼叫端降級處理。
+         */
+        fun startForBedtimeMelodySafely(
+            context: Context,
+            kind: MelodyKind,
+            volumePercent: Int
+        ): Boolean {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, LockEnforcerService::class.java).apply {
+                action = ACTION_PLAY_BEDTIME_MELODY
+                putExtra(EXTRA_MELODY_KIND, kind.name)
+                putExtra(EXTRA_VOLUME_PERCENT, volumePercent)
             }
             return try {
                 ContextCompat.startForegroundService(appContext, intent)

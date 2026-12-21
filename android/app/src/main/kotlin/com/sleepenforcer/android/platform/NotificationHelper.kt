@@ -12,6 +12,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.sleepenforcer.android.R
+import com.sleepenforcer.domain.MelodyKind
 import com.sleepenforcer.domain.WarningEvent
 import com.sleepenforcer.domain.WarningKind
 
@@ -109,6 +110,27 @@ class NotificationHelper(context: Context) {
         return NotificationCompat.Builder(appContext, CHANNEL_LOCK_GUARD)
             .setSmallIcon(R.drawable.ic_stat_sleep)
             .setContentTitle(title)
+            .setContentText(content)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    fun buildBedtimeMelodyNotification(kind: MelodyKind): Notification {
+        ensureChannelsCreated()
+
+        val content = when (kind) {
+            MelodyKind.PRIMARY -> "正在播放睡前舒眠旋律，請準備收尾就寢"
+            MelodyKind.FINAL_ONE_MINUTE -> "最後 1 分鐘舒眠收尾提醒，即將進入睡眠鎖定"
+        }
+
+        return NotificationCompat.Builder(appContext, CHANNEL_LOCK_GUARD)
+            .setSmallIcon(R.drawable.ic_stat_sleep)
+            .setContentTitle("SleepEnforcer 睡前舒眠提醒播放中")
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

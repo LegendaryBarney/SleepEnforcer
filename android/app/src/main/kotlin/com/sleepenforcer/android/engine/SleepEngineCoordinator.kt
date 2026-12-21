@@ -1,11 +1,18 @@
 package com.sleepenforcer.android.engine
 
 import android.content.Context
+import com.sleepenforcer.android.audio.AndroidMediaAudioBackend
+import com.sleepenforcer.android.audio.AndroidSleepMelodyPlayer
+import com.sleepenforcer.android.audio.AudioAlertDispatcher
+import com.sleepenforcer.android.audio.MediaMuteGuard
+import com.sleepenforcer.android.audio.SleepMelodyPlayer
 import com.sleepenforcer.android.data.SettingsRepository
+import com.sleepenforcer.android.guard.LockEnforcerService
 import com.sleepenforcer.android.platform.NotificationHelper
 import com.sleepenforcer.android.platform.PermissionChecker
 import com.sleepenforcer.android.platform.PermissionSnapshot
 import com.sleepenforcer.android.schedule.ScheduleAlarmScheduler
+import com.sleepenforcer.domain.MelodyKind
 import com.sleepenforcer.domain.SleepGuardState
 import com.sleepenforcer.domain.SleepSettings
 import com.sleepenforcer.domain.SleepStateMachine
@@ -20,16 +27,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * SleepEnforcer Android 全域單例協調中樞。
  * 統一串接 SettingsRepository、SleepStateMachine、ScheduleAlarmScheduler、NotificationHelper、
- * PermissionChecker 與守護引擎委派（LockEnforcementDelegate），確保所有狀態轉移執行緒安全且無競態。
+ * PermissionChecker、SleepMelodyPlayer、MediaMuteGuard 與守護引擎委派（LockEnforcementDelegate），
+ * 確保所有狀態轉移與音訊副作用執行緒安全且無競態。
  */
 class SleepEngineCoordinator private constructor(
-    context: Context
+    context: Context,
+    melodyPlayerOverride: SleepMelodyPlayer? = null,
+    mediaMuteGuardOverride: MediaMuteGuard? = null
 ) {
     private val appContext: Context = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -39,6 +50,26 @@ class SleepEngineCoordinator private constructor(
     val notificationHelper = NotificationHelper(appContext)
     val alarmScheduler = ScheduleAlarmScheduler(appContext)
     private val stateMachine = SleepStateMachine()
+
+    private val melodyPlayer: SleepMelodyPlayer =
+        melodyPlayerOverride ?: AndroidSleepMelodyPlayer(appContext)
+    private val mediaMuteGuard: MediaMuteGuard =
+        mediaMuteGuardOverride ?: MediaMuteGuard(
+            backend = AndroidMediaAudioBackend(appContext),
+            store = settingsRepository
+        )
+    private val alertDispatcher = AudioAlertDispatcher(
+        melodyPlayer = melodyPlayer,
+        startForegroundMelodyService = { kind, volumePercent ->
+            LockEnforcerService.startForBedtimeMelodySafely(appContext, kind, volumePercent)
+        },
+        showPreWarningNotification = { warning ->
+            notificationHelper.showPreWarningNotification(warning)
+        }
+    )
+
+    val isMelodyPreviewPlaying: StateFlow<Boolean>
+        get() = melodyPlayer.isPlaying
 
     private val accessibilityConnectedFlag = AtomicBoolean(false)
     private val testEventCounter = AtomicLong(0L)
@@ -211,6 +242,57 @@ class SleepEngineCoordinator private constructor(
         }
     }
 
+    /**
+     * 試聽完整舒眠主旋律；鎖定期間或通話／響鈴中回傳 false。
+     */
+    fun startMelodyPreview(volumePercent: Int): Boolean {
+        if (_runtimeSnapshot.value.isLocked) {
+            return false
+        }
+        return melodyPlayer.play(
+            kind = MelodyKind.PRIMARY,
+            volumePercent = volumePercent,
+            skipIfInCall = true
+        )
+    }
+
+    fun stopMelodyPreview() {
+        melodyPlayer.stop()
+    }
+
+    /**
+     * 由 LockEnforcerService 前景承載播放鎖前舒眠旋律（Android 17 Background Audio Hardening）。
+     */
+    internal fun playBedtimeMelodyFromForegroundService(
+        kind: MelodyKind,
+        volumePercent: Int,
+        onFinished: () -> Unit
+    ): Boolean {
+        if (_runtimeSnapshot.value.isLocked) {
+            return false
+        }
+        return melodyPlayer.play(
+            kind = kind,
+            volumePercent = volumePercent,
+            skipIfInCall = true,
+            onFinished = onFinished
+        )
+    }
+
+    /**
+     * 供 LockOverlayActivity / LockEnforcerService 於前景建立時補呼保底，確保鎖屏靜音已生效。
+     */
+    fun ensureLockMuteAppliedIfNeeded() {
+        scope.launch {
+            stateMutex.withLock {
+                val current = _runtimeSnapshot.value
+                if (current.isLocked && current.settings.autoMuteOnLock) {
+                    mediaMuteGuard.ensureLockMuteApplied()
+                }
+            }
+        }
+    }
+
     private suspend fun loadLatestSettings(forceReload: Boolean): SleepSettings {
         val existing = cachedSettings
         if (!forceReload && existing != null) {
@@ -221,7 +303,7 @@ class SleepEngineCoordinator private constructor(
         return loaded
     }
 
-    private fun evaluateLocked(
+    private suspend fun evaluateLocked(
         settings: SleepSettings,
         localNow: LocalDateTime,
         nowInstant: Instant,
@@ -234,10 +316,6 @@ class SleepEngineCoordinator private constructor(
             localNow = localNow,
             nowInstant = nowInstant
         )
-
-        result.warningToEmit?.let { warning ->
-            notificationHelper.showPreWarningNotification(warning)
-        }
 
         val nextEventId = if (result.testJustCompleted) {
             testEventCounter.incrementAndGet()
@@ -261,12 +339,45 @@ class SleepEngineCoordinator private constructor(
 
         val delegate = enforcementDelegate
         if (snapshot.isLocked) {
+            // §5.4 嚴格順序：① 立即中斷任何播放中的舒眠音樂／試聽 → ② 啟動前景守護 → ③ 執行媒體聲道靜音
+            alertDispatcher.onEnterLock()
             delegate?.onLockActive(snapshot, triggerSource)
-        } else if (previous.isLocked || triggerSource == TriggerSource.BOOT_RECOVERY || triggerSource == TriggerSource.ALARM_TRIGGERED) {
-            delegate?.onLockReleased(snapshot)
+            if (snapshot.settings.autoMuteOnLock) {
+                val lockEndEpochMs = resolveLockEndEpochMs(snapshot.guardState, nowInstant)
+                mediaMuteGuard.onEnterLock(
+                    lockEndEpochMs = lockEndEpochMs,
+                    isTestMode = snapshot.isTestMode
+                )
+            }
+        } else {
+            // §5.4 嚴格順序：① 趁前景服務與鎖屏仍在前景時先還原媒體音量 → ② 再停止前景守護服務
+            mediaMuteGuard.restoreIfNeeded()
+            if (previous.isLocked || triggerSource == TriggerSource.BOOT_RECOVERY || triggerSource == TriggerSource.ALARM_TRIGGERED) {
+                delegate?.onLockReleased(snapshot)
+            }
+            result.warningToEmit?.let { warning ->
+                alertDispatcher.dispatchPreWarning(
+                    settings = snapshot.settings,
+                    warning = warning,
+                    triggerSource = triggerSource
+                )
+            }
         }
 
         return snapshot
+    }
+
+    private fun resolveLockEndEpochMs(
+        guardState: SleepGuardState,
+        fallbackInstant: Instant
+    ): Long {
+        return when (guardState) {
+            is SleepGuardState.ScheduledLock ->
+                guardState.windowEnd.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            is SleepGuardState.TestLock ->
+                guardState.endInstant.toEpochMilli()
+            else -> fallbackInstant.toEpochMilli()
+        }
     }
 
     companion object {

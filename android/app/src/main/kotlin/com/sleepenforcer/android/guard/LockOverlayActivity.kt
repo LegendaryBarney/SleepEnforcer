@@ -73,6 +73,9 @@ class LockOverlayActivity : ComponentActivity() {
             return
         }
 
+        // Android 17 前景保底：鎖屏 Activity 進入前景時補確認媒體靜音已生效
+        coordinator.ensureLockMuteAppliedIfNeeded()
+
         registerBackInterceptors()
         startIndependentWatchdog()
 
