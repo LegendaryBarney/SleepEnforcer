@@ -47,8 +47,59 @@ class NotificationHelper(context: Context) {
             setShowBadge(false)
         }
 
+        val appUpdateChannel = NotificationChannel(
+            CHANNEL_APP_UPDATE,
+            appContext.getString(R.string.notification_channel_update_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = appContext.getString(R.string.notification_channel_update_desc)
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+
         notificationManager.createNotificationChannel(preWarningChannel)
         notificationManager.createNotificationChannel(lockGuardChannel)
+        notificationManager.createNotificationChannel(appUpdateChannel)
+    }
+
+    /**
+     * 發送低打擾（靜音、不震動、無圓點徽章）之新版本提醒通知。
+     * 點擊後附帶 [EXTRA_OPEN_UPDATE_SECTION] 開啟 App 並直達首頁更新區。
+     */
+    fun showUpdateAvailableNotification(versionTag: String, summary: String): Boolean {
+        ensureChannelsCreated()
+        if (!hasPostNotificationPermission()) {
+            return false
+        }
+
+        val content = summary.ifBlank { "點此查看更新重點並一鍵升級。" }
+        val builder = NotificationCompat.Builder(appContext, CHANNEL_APP_UPDATE)
+            .setSmallIcon(R.drawable.ic_stat_sleep)
+            .setContentTitle("SleepEnforcer 發現新版本 $versionTag")
+            .setContentText(content)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+
+        createLaunchPendingIntent(
+            requestCode = REQ_LAUNCH_UPDATE,
+            openUpdateSection = true
+        )?.let { builder.setContentIntent(it) }
+
+        return try {
+            NotificationManagerCompat.from(appContext).notify(NOTIF_ID_UPDATE_AVAILABLE, builder.build())
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun cancelUpdateNotification() {
+        notificationManager.cancel(NOTIF_ID_UPDATE_AVAILABLE)
     }
 
     fun showPreWarningNotification(event: WarningEvent): Boolean {
@@ -169,15 +220,25 @@ class NotificationHelper(context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun createLaunchPendingIntent(): PendingIntent? {
+    private fun createLaunchPendingIntent(
+        requestCode: Int = REQ_LAUNCH_APP,
+        openUpdateSection: Boolean = false
+    ): PendingIntent? {
         val launchIntent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
             ?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+                if (openUpdateSection) {
+                    putExtra(EXTRA_OPEN_UPDATE_SECTION, true)
+                }
             } ?: return null
 
         return PendingIntent.getActivity(
             appContext,
-            REQ_LAUNCH_APP,
+            requestCode,
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -186,11 +247,16 @@ class NotificationHelper(context: Context) {
     companion object {
         const val CHANNEL_PRE_WARNING = "sleep_pre_warning"
         const val CHANNEL_LOCK_GUARD = "sleep_lock_guard"
+        const val CHANNEL_APP_UPDATE = "app_update"
 
         const val NOTIF_ID_PRIMARY_WARNING = 2001
         const val NOTIF_ID_FINAL_WARNING = 2002
         const val NOTIF_ID_LOCK_ACTIVE = 2003
+        const val NOTIF_ID_UPDATE_AVAILABLE = 2004
+
+        const val EXTRA_OPEN_UPDATE_SECTION = "extra_open_update_section"
 
         private const val REQ_LAUNCH_APP = 2100
+        private const val REQ_LAUNCH_UPDATE = 2101
     }
 }

@@ -1,14 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-        100% 離線運作：明確移除任何第三方 AAR（如 WorkManager）可能合併進來的網路權限。
-        僅宣告強制睡眠守護、精準排程、通知與跨重開機恢復所需之標準權限。
+        最小權限原則（R-20261221-auto-update 核准）：
+        僅於使用者主動或背景檢查 GitHub Releases 白名單更新與拉起系統 APK 安裝時，
+        使用 INTERNET、ACCESS_NETWORK_STATE 與 REQUEST_INSTALL_PACKAGES。
+        核心睡眠守護 100% 離線運作，絕不導入追蹤、分析、廣告或任何資料上傳 SDK。
     -->
-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
-
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -17,6 +15,9 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!--
         最小套件可見度宣告（Android 11+/16+/17 規範）：
@@ -111,6 +112,17 @@
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- 私有 FileProvider：僅暴露 cacheDir/updates/ 供系統套件安裝器讀取已通過 SHA-256 校驗之 APK -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

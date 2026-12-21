@@ -8,6 +8,9 @@ import com.sleepenforcer.android.audio.MuteRecoverySnapshot
 import com.sleepenforcer.android.data.SettingsRepository
 import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepSettings
+import com.sleepenforcer.domain.update.SemanticVersion
+import com.sleepenforcer.domain.update.UpdatePolicy
+import com.sleepenforcer.domain.update.UpdateSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
@@ -231,5 +234,110 @@ class SettingsRepositoryTest {
 
         repo.clear()
         assertNull(repo.load())
+    }
+
+    @Test
+    fun legacyV110DataStoreUpgradesLosslesslyWithUpdateDefaults() = runTest {
+        val dataStore = createTempDataStore(backgroundScope)
+        val repo = SettingsRepository(dataStore)
+
+        // 模擬 v1.1.0 既有 10 個 SleepSettings 鍵 + 5 個 MuteRecovery 鍵（完全不含 update_* 鍵）
+        dataStore.edit { prefs ->
+            prefs[SettingsRepository.KEY_SCHEDULE_ENABLED] = true
+            prefs[SettingsRepository.KEY_START_HOUR] = 0
+            prefs[SettingsRepository.KEY_START_MINUTE] = 45
+            prefs[SettingsRepository.KEY_DURATION_MINUTES] = 75
+            prefs[SettingsRepository.KEY_ENABLED_DAYS_CSV] = "MONDAY,THURSDAY"
+            prefs[SettingsRepository.KEY_PRE_WARNING_MINUTES] = 10
+            prefs[SettingsRepository.KEY_REMINDER_MESSAGE] = "準備就寢"
+            prefs[SettingsRepository.KEY_REMINDER_MODE] = ReminderMode.AudioAndNotification.name
+            prefs[SettingsRepository.KEY_MUSIC_VOLUME_PERCENT] = 70
+            prefs[SettingsRepository.KEY_AUTO_MUTE_ON_LOCK] = false
+
+            prefs[SettingsRepository.KEY_MUTE_BY_APP] = true
+            prefs[SettingsRepository.KEY_MUTE_PRIOR_MUSIC_VOLUME] = 9
+            prefs[SettingsRepository.KEY_MUTE_PRIOR_MUSIC_MUTED] = false
+            prefs[SettingsRepository.KEY_MUTE_LOCK_END_EPOCH_MS] = 1_760_000_123_000L
+            prefs[SettingsRepository.KEY_MUTE_IS_TEST_MODE] = true
+        }
+
+        val sleepSettings = repo.getCurrentSettings()
+        assertEquals(0, sleepSettings.startHour)
+        assertEquals(45, sleepSettings.startMinute)
+        assertEquals(75, sleepSettings.durationMinutes)
+        assertEquals(setOf(DayOfWeek.MONDAY, DayOfWeek.THURSDAY), sleepSettings.enabledDays)
+        assertEquals(ReminderMode.AudioAndNotification, sleepSettings.reminderMode)
+        assertEquals(70, sleepSettings.musicVolumePercent)
+        assertFalse(sleepSettings.autoMuteOnLock)
+
+        val muteSnapshot = repo.load()
+        assertEquals(9, muteSnapshot?.priorMusicVolume)
+        assertTrue(muteSnapshot?.isTestMode == true)
+
+        // 更新偏好預設 autoCheckUpdates = true，其餘為空／0
+        val updateSettings = repo.getUpdateSettings()
+        assertEquals(UpdateSettings(), updateSettings)
+        assertTrue(updateSettings.autoCheckUpdates)
+        assertEquals(0L, updateSettings.lastUpdateCheckEpochMs)
+        assertEquals("", updateSettings.skippedUpdateVersion)
+        assertEquals("", updateSettings.snoozedUpdateVersion)
+        assertEquals(0L, updateSettings.snoozedUntilEpochMs)
+    }
+
+    @Test
+    fun updateSettingsRoundTripAtomicMutationsAndSanitization() = runTest {
+        val dataStore = InMemoryPreferencesDataStore()
+        val repo = SettingsRepository(dataStore)
+        val t0 = 1_760_000_000_000L
+
+        repo.setAutoCheckUpdates(false)
+        assertFalse(repo.getUpdateSettings().autoCheckUpdates)
+
+        repo.updateLastCheckTimestamp(t0)
+        assertEquals(t0, repo.getUpdateSettings().lastUpdateCheckEpochMs)
+
+        val v130 = SemanticVersion(1, 3, 0)
+        repo.skipUpdateVersion(v130)
+        assertEquals("1.3.0", repo.getUpdateSettings().skippedUpdateVersion)
+
+        repo.snoozeUpdateVersion(SemanticVersion(1, 4, 0), t0)
+        val snoozed = repo.getUpdateSettings()
+        assertEquals("1.4.0", snoozed.snoozedUpdateVersion)
+        assertEquals(t0 + UpdatePolicy.SNOOZE_DURATION_MS, snoozed.snoozedUntilEpochMs)
+        // 先前欄位不可互相覆蓋遺失
+        assertFalse(snoozed.autoCheckUpdates)
+        assertEquals(t0, snoozed.lastUpdateCheckEpochMs)
+        assertEquals("1.3.0", snoozed.skippedUpdateVersion)
+
+        // 寫入損壞值驗證讀取淨化
+        dataStore.edit { prefs ->
+            prefs[SettingsRepository.KEY_UPDATE_LAST_CHECK_EPOCH_MS] = -99L
+            prefs[SettingsRepository.KEY_UPDATE_SKIPPED_VERSION] = "android-v1.5.0"
+            prefs[SettingsRepository.KEY_UPDATE_SNOOZED_VERSION] = "1.5.0"
+            prefs[SettingsRepository.KEY_UPDATE_SNOOZED_UNTIL_EPOCH_MS] = 0L
+        }
+        val clean = repo.getUpdateSettings()
+        assertEquals(0L, clean.lastUpdateCheckEpochMs)
+        assertEquals("", clean.skippedUpdateVersion)
+        assertEquals("", clean.snoozedUpdateVersion)
+        assertEquals(0L, clean.snoozedUntilEpochMs)
+    }
+
+    @Test
+    fun ioExceptionDuringUpdateSettingsReadSafelyFallsBackToDefaults() = runTest {
+        val failingDataStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> = flow {
+                throw IOException("Simulated update settings read failure")
+            }
+
+            override suspend fun updateData(
+                transform: suspend (t: Preferences) -> Preferences
+            ): Preferences {
+                throw IOException("Simulated update settings write failure")
+            }
+        }
+
+        val repo = SettingsRepository(failingDataStore)
+        assertEquals(UpdateSettings(), repo.getUpdateSettings())
     }
 }

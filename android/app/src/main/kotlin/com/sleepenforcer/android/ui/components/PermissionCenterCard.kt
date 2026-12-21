@@ -107,7 +107,7 @@ fun PermissionCenterCard(
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "從系統設定頁返回後會自動刷新狀態・完全離線運作不申請網路權限",
+                text = "從系統設定頁返回後會自動刷新狀態・核心守護離線運作，僅在檢查更新時單向連線 GitHub",
                 style = MaterialTheme.typography.bodySmall,
                 color = SleepColors.TextSecondary
             )

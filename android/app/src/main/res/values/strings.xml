@@ -8,4 +8,6 @@
     <string name="notification_channel_pre_warning_desc">於進入強制睡眠鎖定前發送收尾預警與最後 1 分鐘提醒。</string>
     <string name="notification_channel_lock_guard_name">強制睡眠守護狀態</string>
     <string name="notification_channel_lock_guard_desc">鎖定時段內於通知列顯示目前剩餘倒數（靜音不擾眠）。</string>
+    <string name="notification_channel_update_name">版本更新提醒</string>
+    <string name="notification_channel_update_desc">發現 SleepEnforcer 新版本時發送低打擾靜音提醒（鎖定期間絕不打擾）。</string>
 </resources>

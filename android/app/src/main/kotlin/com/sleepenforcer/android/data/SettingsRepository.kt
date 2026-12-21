@@ -12,8 +12,12 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.sleepenforcer.android.audio.MuteRecoverySnapshot
 import com.sleepenforcer.android.audio.MuteRecoveryStore
+import com.sleepenforcer.android.update.UpdateSettingsStore
 import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepSettings
+import com.sleepenforcer.domain.update.SemanticVersion
+import com.sleepenforcer.domain.update.UpdatePolicy
+import com.sleepenforcer.domain.update.UpdateSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -32,7 +36,7 @@ private val Context.sleepEnforcerDataStore: DataStore<Preferences> by preference
  */
 class SettingsRepository(
     private val dataStore: DataStore<Preferences>
-) : MuteRecoveryStore {
+) : MuteRecoveryStore, UpdateSettingsStore {
     constructor(context: Context) : this(context.applicationContext.sleepEnforcerDataStore)
 
     val settingsFlow: Flow<SleepSettings> = dataStore.data
@@ -115,6 +119,90 @@ class SettingsRepository(
         }
     }
 
+    override val updateSettingsFlow: Flow<UpdateSettings> = dataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs -> mapPreferencesToUpdateSettings(prefs) }
+
+    override suspend fun getUpdateSettings(): UpdateSettings = updateSettingsFlow.first()
+
+    override suspend fun saveUpdateSettings(settings: UpdateSettings): UpdateSettings {
+        val clean = settings.sanitized()
+        dataStore.edit { prefs ->
+            writeUpdateSettings(prefs, clean)
+        }
+        return clean
+    }
+
+    override suspend fun setAutoCheckUpdates(enabled: Boolean): UpdateSettings {
+        var result = UpdateSettings(autoCheckUpdates = enabled)
+        dataStore.edit { prefs ->
+            val current = mapPreferencesToUpdateSettings(prefs)
+            result = current.copy(autoCheckUpdates = enabled).sanitized()
+            writeUpdateSettings(prefs, result)
+        }
+        return result
+    }
+
+    override suspend fun updateLastCheckTimestamp(epochMs: Long): UpdateSettings {
+        var result = UpdateSettings(lastUpdateCheckEpochMs = epochMs.coerceAtLeast(0L))
+        dataStore.edit { prefs ->
+            val current = mapPreferencesToUpdateSettings(prefs)
+            result = current.copy(lastUpdateCheckEpochMs = epochMs.coerceAtLeast(0L)).sanitized()
+            writeUpdateSettings(prefs, result)
+        }
+        return result
+    }
+
+    override suspend fun skipUpdateVersion(version: SemanticVersion): UpdateSettings {
+        var result = UpdateSettings(skippedUpdateVersion = version.toPlainString())
+        dataStore.edit { prefs ->
+            val current = mapPreferencesToUpdateSettings(prefs)
+            result = UpdatePolicy.withSkip(current, version)
+            writeUpdateSettings(prefs, result)
+        }
+        return result
+    }
+
+    override suspend fun snoozeUpdateVersion(
+        version: SemanticVersion,
+        nowEpochMs: Long
+    ): UpdateSettings {
+        var result = UpdatePolicy.withSnooze(UpdateSettings(), version, nowEpochMs)
+        dataStore.edit { prefs ->
+            val current = mapPreferencesToUpdateSettings(prefs)
+            result = UpdatePolicy.withSnooze(current, version, nowEpochMs)
+            writeUpdateSettings(prefs, result)
+        }
+        return result
+    }
+
+    private fun mapPreferencesToUpdateSettings(prefs: Preferences): UpdateSettings {
+        return UpdateSettings(
+            autoCheckUpdates = prefs[KEY_UPDATE_AUTO_CHECK_ENABLED] ?: true,
+            lastUpdateCheckEpochMs = prefs[KEY_UPDATE_LAST_CHECK_EPOCH_MS] ?: 0L,
+            skippedUpdateVersion = prefs[KEY_UPDATE_SKIPPED_VERSION] ?: "",
+            snoozedUpdateVersion = prefs[KEY_UPDATE_SNOOZED_VERSION] ?: "",
+            snoozedUntilEpochMs = prefs[KEY_UPDATE_SNOOZED_UNTIL_EPOCH_MS] ?: 0L
+        ).sanitized()
+    }
+
+    private fun writeUpdateSettings(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        clean: UpdateSettings
+    ) {
+        prefs[KEY_UPDATE_AUTO_CHECK_ENABLED] = clean.autoCheckUpdates
+        prefs[KEY_UPDATE_LAST_CHECK_EPOCH_MS] = clean.lastUpdateCheckEpochMs
+        prefs[KEY_UPDATE_SKIPPED_VERSION] = clean.skippedUpdateVersion
+        prefs[KEY_UPDATE_SNOOZED_VERSION] = clean.snoozedUpdateVersion
+        prefs[KEY_UPDATE_SNOOZED_UNTIL_EPOCH_MS] = clean.snoozedUntilEpochMs
+    }
+
     private fun mapPreferencesToSettings(prefs: Preferences): SleepSettings {
         val scheduleEnabled = prefs[KEY_SCHEDULE_ENABLED] ?: true
         val startHour = prefs[KEY_START_HOUR] ?: SleepSettings.DEFAULT_START_HOUR
@@ -160,6 +248,12 @@ class SettingsRepository(
         internal val KEY_MUTE_PRIOR_MUSIC_MUTED = booleanPreferencesKey("mute_prior_music_muted")
         internal val KEY_MUTE_LOCK_END_EPOCH_MS = longPreferencesKey("mute_lock_end_epoch_ms")
         internal val KEY_MUTE_IS_TEST_MODE = booleanPreferencesKey("mute_is_test_mode")
+
+        internal val KEY_UPDATE_AUTO_CHECK_ENABLED = booleanPreferencesKey("update_auto_check_enabled")
+        internal val KEY_UPDATE_LAST_CHECK_EPOCH_MS = longPreferencesKey("update_last_check_epoch_ms")
+        internal val KEY_UPDATE_SKIPPED_VERSION = stringPreferencesKey("update_skipped_version")
+        internal val KEY_UPDATE_SNOOZED_VERSION = stringPreferencesKey("update_snoozed_version")
+        internal val KEY_UPDATE_SNOOZED_UNTIL_EPOCH_MS = longPreferencesKey("update_snoozed_until_epoch_ms")
 
         internal fun encodeEnabledDays(days: Set<DayOfWeek>): String {
             if (days.isEmpty()) {

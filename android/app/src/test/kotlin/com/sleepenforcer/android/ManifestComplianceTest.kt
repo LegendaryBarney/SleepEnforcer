@@ -30,7 +30,7 @@ class ManifestComplianceTest {
     }
 
     @Test
-    fun manifestStrictlyForbidsInternetAndDeclaresRequiredPermissionsOnly() {
+    fun manifestDeclaresExact11MinimalPermissionsAndPrivateFileProvider() {
         val appDir = resolveAppModuleDir()
         val manifestFile = File(appDir, "src/main/AndroidManifest.xml")
         assertTrue("AndroidManifest.xml must exist", manifestFile.exists())
@@ -50,33 +50,7 @@ class ManifestComplianceTest {
             }
         }
 
-        // 100% 離線紅線：INTERNET 與 ACCESS_NETWORK_STATE 絕不可有效請求，且須明確以 tools:node="remove" 阻擋 AAR 合併
-        assertFalse("INTERNET permission is strictly forbidden", "android.permission.INTERNET" in declaredPermissions)
-        assertFalse(
-            "ACCESS_NETWORK_STATE permission is strictly forbidden",
-            "android.permission.ACCESS_NETWORK_STATE" in declaredPermissions
-        )
-        assertTrue(
-            "INTERNET must be explicitly stripped with tools:node=\"remove\"",
-            "android.permission.INTERNET" in removedPermissions
-        )
-        assertTrue(
-            "ACCESS_NETWORK_STATE must be explicitly stripped with tools:node=\"remove\"",
-            "android.permission.ACCESS_NETWORK_STATE" in removedPermissions
-        )
-        assertFalse(
-            "READ_PHONE_STATE must not be requested",
-            "android.permission.READ_PHONE_STATE" in declaredPermissions
-        )
-        assertFalse(
-            "QUERY_ALL_PACKAGES must not be requested",
-            "android.permission.QUERY_ALL_PACKAGES" in declaredPermissions
-        )
-        assertFalse(
-            "ACCESS_NOTIFICATION_POLICY (DND privilege) must not be requested",
-            "android.permission.ACCESS_NOTIFICATION_POLICY" in declaredPermissions
-        )
-
+        // 精確最小 11 項權限（既有 8 項 ＋ 更新最小 3 項）
         val expectedPermissions = setOf(
             "android.permission.SYSTEM_ALERT_WINDOW",
             "android.permission.POST_NOTIFICATIONS",
@@ -85,11 +59,55 @@ class ManifestComplianceTest {
             "android.permission.RECEIVE_BOOT_COMPLETED",
             "android.permission.SCHEDULE_EXACT_ALARM",
             "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-            "android.permission.WAKE_LOCK"
+            "android.permission.WAKE_LOCK",
+            "android.permission.INTERNET",
+            "android.permission.ACCESS_NETWORK_STATE",
+            "android.permission.REQUEST_INSTALL_PACKAGES"
         )
-        for (perm in expectedPermissions) {
-            assertTrue("Missing required permission: $perm", perm in declaredPermissions)
+        assertTrue("No unexpected tools:node=\"remove\" entries should remain", removedPermissions.isEmpty())
+        assertEquals(
+            "Manifest must declare exact 11 minimal permissions",
+            expectedPermissions,
+            declaredPermissions
+        )
+
+        val forbiddenPermissions = setOf(
+            "android.permission.WRITE_EXTERNAL_STORAGE",
+            "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.READ_PHONE_STATE",
+            "android.permission.QUERY_ALL_PACKAGES",
+            "android.permission.ACCESS_NOTIFICATION_POLICY"
+        )
+        for (forbidden in forbiddenPermissions) {
+            assertFalse("Forbidden permission declared: $forbidden", forbidden in declaredPermissions)
         }
+
+        // 驗證私有 FileProvider 與 file_paths.xml 僅暴露 cacheDir/updates/
+        val providerNodes = doc.getElementsByTagName("provider")
+        assertEquals("Manifest must declare exactly 1 FileProvider", 1, providerNodes.length)
+        val provider = providerNodes.item(0) as Element
+        assertEquals("androidx.core.content.FileProvider", provider.getAttributeNS(ANDROID_NS, "name"))
+        assertEquals("\${applicationId}.fileprovider", provider.getAttributeNS(ANDROID_NS, "authorities"))
+        assertEquals("false", provider.getAttributeNS(ANDROID_NS, "exported"))
+        assertEquals("true", provider.getAttributeNS(ANDROID_NS, "grantUriPermissions"))
+
+        val providerMeta = provider.getElementsByTagName("meta-data")
+        assertEquals(1, providerMeta.length)
+        val metaElem = providerMeta.item(0) as Element
+        assertEquals("android.support.FILE_PROVIDER_PATHS", metaElem.getAttributeNS(ANDROID_NS, "name"))
+        assertEquals("@xml/file_paths", metaElem.getAttributeNS(ANDROID_NS, "resource"))
+
+        val filePathsFile = File(appDir, "src/main/res/xml/file_paths.xml")
+        assertTrue("file_paths.xml must exist", filePathsFile.exists())
+        val pathsDoc = parseXml(filePathsFile)
+        val rootChildren = (0 until pathsDoc.documentElement.childNodes.length)
+            .map { pathsDoc.documentElement.childNodes.item(it) }
+            .filterIsInstance<Element>()
+        assertEquals("file_paths.xml must expose exactly 1 path entry", 1, rootChildren.size)
+        val onlyEntry = rootChildren.single()
+        assertEquals("cache-path", onlyEntry.tagName)
+        assertEquals("updates", onlyEntry.getAttribute("name"))
+        assertEquals("updates/", onlyEntry.getAttribute("path"))
     }
 
     @Test
@@ -232,7 +250,7 @@ class ManifestComplianceTest {
     }
 
     @Test
-    fun buildGradleLocksApplicationIdVersionCode3AndVersionName110() {
+    fun buildGradleLocksApplicationIdVersionCode4AndVersionName120() {
         val appDir = resolveAppModuleDir()
         val gradleText = File(appDir, "build.gradle.kts").readText()
 
@@ -241,12 +259,12 @@ class ManifestComplianceTest {
             Regex("""applicationId\s*=\s*"com\.sleepenforcer\.android"""").containsMatchIn(gradleText)
         )
         assertTrue(
-            "versionCode must be 3 for android-v1.1.0 in-place upgrade",
-            Regex("""versionCode\s*=\s*3\b""").containsMatchIn(gradleText)
+            "versionCode must be 4 for android-v1.2.0 in-place upgrade",
+            Regex("""versionCode\s*=\s*4\b""").containsMatchIn(gradleText)
         )
         assertTrue(
-            "versionName must be 1.1.0",
-            Regex("""versionName\s*=\s*"1\.1\.0"""").containsMatchIn(gradleText)
+            "versionName must be 1.2.0",
+            Regex("""versionName\s*=\s*"1\.2\.0"""").containsMatchIn(gradleText)
         )
     }
 
