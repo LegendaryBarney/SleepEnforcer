@@ -228,6 +228,8 @@ namespace SleepEnforcer.UpdateTests
                 "ftp://github.com/file",
                 "file:///C:/Windows/System32/cmd.exe",
                 "https://api.github.com@evil.com/payload.exe",
+                "https://@api.github.com/foo",
+                "https://api.github.com\\@evil.com/foo",
                 "https://user:pass@github.com/payload.exe",
                 "https://api.github.com:8443/repos/test",
                 "https://api.github.com.evil.com/repos/test",

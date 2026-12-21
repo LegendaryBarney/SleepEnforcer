@@ -17,7 +17,19 @@ namespace SleepEnforcer
             // GetSystemMetrics virtual screen coordinates match physical pixels across all monitors.
             NativeMethods.EnablePerMonitorDpiAwareness();
 
+            // Branch --apply-update BEFORE acquiring SingleInstanceMutex so the helper updater
+            // process never deadlocks against the exiting instance.
+            if (UpdateApplier.IsApplyUpdateInvocation(args))
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                RunApplyUpdateMode(args);
+                return;
+            }
+
             bool isAutoStart = HasArg(args, "--autostart");
+            string updatedFromVersion;
+            bool hasUpdatedFrom = UpdateApplier.TryParseUpdatedFromArg(args, out updatedFromVersion);
 
             Mutex instanceMutex = TryAcquireSingleInstanceMutex();
             if (instanceMutex == null)
@@ -58,7 +70,8 @@ namespace SleepEnforcer
                     settings,
                     settingsPath,
                     openSettingsOnLaunch,
-                    showSettingsSignal))
+                    showSettingsSignal,
+                    hasUpdatedFrom ? updatedFromVersion : ""))
                 {
                     Application.Run(context);
                 }
@@ -77,6 +90,39 @@ namespace SleepEnforcer
                 {
                 }
                 instanceMutex.Dispose();
+            }
+        }
+
+        private static void RunApplyUpdateMode(string[] args)
+        {
+            UpdateApplyOptions options;
+            string parseError;
+            if (!UpdateApplier.TryParseApplyUpdateArgs(args, out options, out parseError))
+            {
+                MessageBox.Show(
+                    "更新參數無效，已取消套用更新並保留原本版本。\n\n" +
+                    "原因：" + parseError + "\n" +
+                    "下載資料夾：" + UpdateApplier.GetDefaultUpdatesDirectory(),
+                    "SleepEnforcer 更新失敗",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            options.AllowedSourceDirectory = UpdateApplier.GetDefaultUpdatesDirectory();
+            options.RelaunchAfterApply = true;
+
+            UpdateApplyResult result = UpdateApplier.ExecuteApply(options);
+            if (!result.Success)
+            {
+                string detail = result.RolledBack
+                    ? "\n\n已自動還原原本的 SleepEnforcer.exe。"
+                    : "";
+                MessageBox.Show(
+                    result.Message + detail + "\n\n下載資料夾：" + UpdateApplier.GetDefaultUpdatesDirectory(),
+                    "SleepEnforcer 更新失敗",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
             }
         }
 

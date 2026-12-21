@@ -1,5 +1,8 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
+using System.Reflection;
 using System.Windows.Forms;
 
 namespace SleepEnforcer
@@ -25,6 +28,8 @@ namespace SleepEnforcer
         private static readonly Color WarnRed = Color.FromArgb(248, 113, 113);
         private static readonly Color WarnYellow = Color.FromArgb(251, 191, 36);
         private static readonly Color TabBorderColor = Color.FromArgb(56, 66, 86);
+        private static readonly Color UpdateBannerBgColor = Color.FromArgb(26, 44, 72);
+        private static readonly Color UpdateBannerTitleColor = Color.FromArgb(147, 197, 253);
 
         private readonly Action<AppSettings> _onSaveSettings;
         private readonly Action<int, AppSettings> _onRequestTestLock;
@@ -32,14 +37,57 @@ namespace SleepEnforcer
         private readonly Action _onRequestPreviewEyeCare;
         private readonly Action<int> _onRequestTestSedentaryBreak;
         private readonly Func<string> _getWorkStatusSummary;
+        private readonly Func<UpdateStatusSnapshot> _getUpdateSnapshot;
+        private readonly Action _onRequestCheckUpdate;
+        private readonly Action _onRequestStartOrApplyUpdate;
+        private readonly Action _onRequestCancelUpdate;
+        private readonly Action _onRequestSnoozeUpdate;
+        private readonly Action _onRequestSkipUpdate;
+
+        // Scrollable body + fixed footer shell (avoids WinForms AutoScroll displacement)
+        private Panel _scrollHost;
+        private Panel _contentRoot;
+        private Panel _footerBar;
+        private float _dpiScale = 1.0f;
 
         // Shared header & tabs
+        private Label _lblCurrentVersion;
         private Label _statusBanner;
         private Button _btnTabNight;
         private Button _btnTabWork;
         private Panel _panelNightTab;
         private Panel _panelWorkTab;
         private bool _isWorkTabActive;
+
+        // Dynamic update banner (hidden unless UpdateAvailable / ReadyToInstall)
+        private Panel _updateBannerPanel;
+        private Label _lblUpdateBannerTitle;
+        private Label _lblUpdateBannerSummary;
+        private Button _btnViewReleaseNotes;
+        private Button _btnBannerUpdateNow;
+        private Button _btnBannerSnooze;
+        private Button _btnBannerSkip;
+        private ToolTip _updateToolTip;
+
+        // Shared App Update card (below tabs)
+        private Panel _cardAppUpdate;
+        private Label _lblAppVersionTag;
+        private CheckBox _chkAutoCheckUpdates;
+        private Button _btnCheckUpdate;
+        private Panel _panelUpdateStatusRow;
+        private Label _lblUpdateStatus;
+        private Button _btnUpdateAction;
+        private Panel _panelUpdateProgressRow;
+        private Panel _progressTrack;
+        private Panel _progressFill;
+        private Label _lblDownloadProgress;
+        private Button _btnCancelUpdate;
+
+        // Update state cache
+        private UpdateStatusSnapshot _lastUpdateSnapshot;
+        private string _hiddenBannerVersion = "";
+        private string _currentVersionText = "v2.3.0";
+        private bool _isActionButtonWebFallback;
 
         // Night tab controls (100% preserved)
         private CheckBox _chkScheduleEnabled;
@@ -104,6 +152,39 @@ namespace SleepEnforcer
             Action onRequestPreviewEyeCare,
             Action<int> onRequestTestSedentaryBreak,
             Func<string> getWorkStatusSummary)
+            : this(
+                initialSettings,
+                windowIcon,
+                onSaveSettings,
+                onRequestTestLock,
+                melodyPlayer,
+                onRequestPreviewEyeCare,
+                onRequestTestSedentaryBreak,
+                getWorkStatusSummary,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null)
+        {
+        }
+
+        public SettingsForm(
+            AppSettings initialSettings,
+            Icon windowIcon,
+            Action<AppSettings> onSaveSettings,
+            Action<int, AppSettings> onRequestTestLock,
+            ISleepMelodyPlayer melodyPlayer,
+            Action onRequestPreviewEyeCare,
+            Action<int> onRequestTestSedentaryBreak,
+            Func<string> getWorkStatusSummary,
+            Func<UpdateStatusSnapshot> getUpdateSnapshot,
+            Action onRequestCheckUpdate,
+            Action onRequestStartOrApplyUpdate,
+            Action onRequestCancelUpdate,
+            Action onRequestSnoozeUpdate,
+            Action onRequestSkipUpdate)
         {
             _onSaveSettings = onSaveSettings;
             _onRequestTestLock = onRequestTestLock;
@@ -111,6 +192,13 @@ namespace SleepEnforcer
             _onRequestPreviewEyeCare = onRequestPreviewEyeCare;
             _onRequestTestSedentaryBreak = onRequestTestSedentaryBreak;
             _getWorkStatusSummary = getWorkStatusSummary;
+            _getUpdateSnapshot = getUpdateSnapshot;
+            _onRequestCheckUpdate = onRequestCheckUpdate;
+            _onRequestStartOrApplyUpdate = onRequestStartOrApplyUpdate;
+            _onRequestCancelUpdate = onRequestCancelUpdate;
+            _onRequestSnoozeUpdate = onRequestSnoozeUpdate;
+            _onRequestSkipUpdate = onRequestSkipUpdate;
+            _currentVersionText = ResolveDisplayVersion();
 
             SuspendLayout();
 
@@ -125,16 +213,30 @@ namespace SleepEnforcer
             Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(560, 812);
+            ClientSize = new Size(560, 902);
 
             _tabFontActive = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
             _tabFontInactive = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
+            _updateToolTip = new ToolTip();
 
             BuildLayout();
             ResumeLayout(true);
 
+            _dpiScale = CurrentAutoScaleDimensions.Width / 96f;
+            if (_dpiScale <= 0f) _dpiScale = 1.0f;
+
             LoadFromSettings(initialSettings);
             SelectTab(false);
+            ReflowVerticalLayout();
+
+            if (_getUpdateSnapshot != null)
+            {
+                ApplyUpdateSnapshot(_getUpdateSnapshot());
+            }
+            else
+            {
+                ApplyUpdateSnapshot(null);
+            }
 
             if (_melodyPlayer != null)
             {
@@ -150,6 +252,27 @@ namespace SleepEnforcer
             _statusRefreshTimer.Interval = 1000;
             _statusRefreshTimer.Tick += delegate { UpdateWindowPreview(); };
             _statusRefreshTimer.Start();
+        }
+
+        private static string ResolveDisplayVersion()
+        {
+            try
+            {
+                Version v = Assembly.GetExecutingAssembly().GetName().Version;
+                if (v != null)
+                {
+                    return string.Format(
+                        CultureInfo.InvariantCulture,
+                        "v{0}.{1}.{2}",
+                        Math.Max(0, v.Major),
+                        Math.Max(0, v.Minor),
+                        Math.Max(0, v.Build));
+                }
+            }
+            catch
+            {
+            }
+            return "v2.3.0";
         }
 
         public void SelectTab(bool workTab)
@@ -184,7 +307,27 @@ namespace SleepEnforcer
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            UpdateDpiScaleFromDevice();
+            ReflowVerticalLayout();
             EnsureFitsWithinWorkingArea();
+        }
+
+        private void UpdateDpiScaleFromDevice()
+        {
+            try
+            {
+                using (Graphics g = CreateGraphics())
+                {
+                    if (g.DpiX > 0f)
+                    {
+                        _dpiScale = g.DpiX / 96f;
+                    }
+                }
+            }
+            catch
+            {
+                _dpiScale = 1.0f;
+            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -233,33 +376,117 @@ namespace SleepEnforcer
                     _tabFontInactive.Dispose();
                     _tabFontInactive = null;
                 }
+                if (_updateToolTip != null)
+                {
+                    _updateToolTip.Dispose();
+                    _updateToolTip = null;
+                }
             }
         }
 
         private void EnsureFitsWithinWorkingArea()
         {
             Rectangle workingArea = Screen.FromControl(this).WorkingArea;
-            int maxAllowedHeight = (int)(workingArea.Height * 0.92);
-            if (Height > maxAllowedHeight)
+            ApplyWorkingAreaConstraint(workingArea);
+        }
+
+        public void ApplyWorkingAreaConstraint(Rectangle workingArea)
+        {
+            int idealHeight = _contentRoot.Height + _footerBar.Height + (Height - ClientSize.Height);
+            int maxAllowedHeight = Math.Max(420, (int)Math.Floor(workingArea.Height * 0.90));
+            int nonClientWidth = Math.Max(0, Width - ClientSize.Width);
+            int scrollBarWidth = SystemInformation.VerticalScrollBarWidth + 4;
+            bool needsScroll = idealHeight > maxAllowedHeight;
+
+            int targetHeight = needsScroll ? maxAllowedHeight : idealHeight;
+            int desiredWidth = _contentRoot.Width + nonClientWidth + (needsScroll ? scrollBarWidth : 0);
+            int targetWidth = Math.Min(Math.Max(320, workingArea.Width - 24), desiredWidth);
+
+            Size = new Size(targetWidth, targetHeight);
+            CenterContentRootHorizontally();
+
+            int left = workingArea.Left + Math.Max(0, (workingArea.Width - Width) / 2);
+            int top = workingArea.Top + Math.Max(0, (workingArea.Height - Height) / 2);
+            Location = new Point(left, top);
+        }
+
+        private void CenterContentRootHorizontally()
+        {
+            if (_scrollHost == null || _contentRoot == null)
             {
-                AutoScroll = true;
-                AutoScrollMargin = new Size(0, 14);
-
-                int targetHeight = Math.Max(420, (int)(workingArea.Height * 0.90));
-                int scrollBarWidth = SystemInformation.VerticalScrollBarWidth + 4;
-                int targetWidth = Math.Min(workingArea.Width - 24, Width + scrollBarWidth);
-
-                Size = new Size(targetWidth, targetHeight);
-                int left = workingArea.Left + Math.Max(0, (workingArea.Width - Width) / 2);
-                int top = workingArea.Top + Math.Max(0, (workingArea.Height - Height) / 2);
-                Location = new Point(left, top);
+                return;
             }
+            int centeredX = Math.Max(0, (_scrollHost.ClientSize.Width - _contentRoot.Width) / 2);
+            if (_contentRoot.Left != centeredX)
+            {
+                _contentRoot.Left = centeredX;
+            }
+        }
+
+        private void ReflowVerticalLayout()
+        {
+            if (_scrollHost == null || _contentRoot == null || _btnTabNight == null || _panelNightTab == null || _panelWorkTab == null || _cardAppUpdate == null)
+            {
+                return;
+            }
+
+            // Always reset scroll offset before shifting child Tops to avoid WinForms AutoScroll displacement.
+            _scrollHost.AutoScrollPosition = Point.Empty;
+
+            int gap = Math.Max(4, (int)Math.Round(8.0 * _dpiScale));
+            int y = _btnTabNight.Bottom + gap;
+
+            if (_updateBannerPanel != null && _updateBannerPanel.Visible)
+            {
+                _updateBannerPanel.Top = y;
+                y = _updateBannerPanel.Bottom + gap;
+            }
+
+            _panelNightTab.Top = y;
+            _panelWorkTab.Top = y;
+            y = _panelNightTab.Bottom + gap;
+
+            _cardAppUpdate.Top = y;
+            y = _cardAppUpdate.Bottom + gap;
+
+            _contentRoot.Height = y;
+            CenterContentRootHorizontally();
         }
 
         private void BuildLayout()
         {
             int margin = 18;
-            int cardWidth = ClientSize.Width - (margin * 2); // 524
+            int rootWidth = 560;
+            int cardWidth = rootWidth - (margin * 2); // 524
+
+            // Scrollable body host + fixed bottom footer bar
+            _scrollHost = new Panel();
+            _scrollHost.Dock = DockStyle.Fill;
+            _scrollHost.AutoScroll = true;
+            _scrollHost.AutoScrollMargin = new Size(0, 6);
+            _scrollHost.BackColor = BgColor;
+            _scrollHost.Resize += delegate { CenterContentRootHorizontally(); };
+
+            _contentRoot = new Panel();
+            _contentRoot.BackColor = BgColor;
+            _contentRoot.Location = new Point(0, 0);
+            _contentRoot.Size = new Size(rootWidth, 854);
+            _scrollHost.Controls.Add(_contentRoot);
+
+            _footerBar = new Panel();
+            _footerBar.Dock = DockStyle.Bottom;
+            _footerBar.Height = 48;
+            _footerBar.BackColor = BgColor;
+
+            Panel footerDivider = new Panel();
+            footerDivider.Dock = DockStyle.Top;
+            footerDivider.Height = 1;
+            footerDivider.BackColor = TabBorderColor;
+            _footerBar.Controls.Add(footerDivider);
+
+            // Add Fill host FIRST and Bottom footer SECOND so Bottom docks first along window edge.
+            Controls.Add(_scrollHost);
+            Controls.Add(_footerBar);
 
             // Header (y = 12..62)
             Label lblTitle = new Label();
@@ -268,7 +495,17 @@ namespace SleepEnforcer
             lblTitle.ForeColor = TextPrimary;
             lblTitle.AutoSize = true;
             lblTitle.Location = new Point(margin, 12);
-            Controls.Add(lblTitle);
+            _contentRoot.Controls.Add(lblTitle);
+
+            _lblCurrentVersion = new Label();
+            _lblCurrentVersion.Text = _currentVersionText;
+            _lblCurrentVersion.Font = new Font("Consolas", 9.5f, FontStyle.Regular);
+            _lblCurrentVersion.ForeColor = TextSecondary;
+            _lblCurrentVersion.AutoSize = false;
+            _lblCurrentVersion.Size = new Size(74, 22);
+            _lblCurrentVersion.TextAlign = ContentAlignment.MiddleRight;
+            _lblCurrentVersion.Location = new Point(margin + cardWidth - 74, 16);
+            _contentRoot.Controls.Add(_lblCurrentVersion);
 
             _statusBanner = new Label();
             _statusBanner.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
@@ -276,43 +513,51 @@ namespace SleepEnforcer
             _statusBanner.AutoSize = false;
             _statusBanner.Size = new Size(cardWidth, 22);
             _statusBanner.Location = new Point(margin, 42);
-            Controls.Add(_statusBanner);
+            _contentRoot.Controls.Add(_statusBanner);
 
             // Segmented Dark Tab Bar (y = 68..106)
             _btnTabNight = CreateTabButton("☾ 夜間睡眠守護", margin, 68, 260, 38);
             _btnTabNight.Click += delegate { SelectTab(false); };
-            Controls.Add(_btnTabNight);
+            _contentRoot.Controls.Add(_btnTabNight);
 
             _btnTabWork = CreateTabButton("☀ 工作久坐護眼", margin + 264, 68, 260, 38);
             _btnTabWork.Click += delegate { SelectTab(true); };
-            Controls.Add(_btnTabWork);
+            _contentRoot.Controls.Add(_btnTabWork);
 
-            // Content Containers (y = 114..750, height = 636)
+            // Dynamic Update Banner (y = 114, h = 74; hidden when no update available)
+            BuildUpdateBanner(margin, 114, cardWidth);
+            _contentRoot.Controls.Add(_updateBannerPanel);
+
+            // Content Containers (height = 636; Top positioned dynamically by ReflowVerticalLayout)
             _panelNightTab = new Panel();
             _panelNightTab.BackColor = BgColor;
             _panelNightTab.Location = new Point(margin, 114);
             _panelNightTab.Size = new Size(cardWidth, 636);
-            Controls.Add(_panelNightTab);
+            _contentRoot.Controls.Add(_panelNightTab);
 
             _panelWorkTab = new Panel();
             _panelWorkTab.BackColor = BgColor;
             _panelWorkTab.Location = new Point(margin, 114);
             _panelWorkTab.Size = new Size(cardWidth, 636);
             _panelWorkTab.Visible = false;
-            Controls.Add(_panelWorkTab);
+            _contentRoot.Controls.Add(_panelWorkTab);
 
             BuildNightTabContent(_panelNightTab, cardWidth);
             BuildWorkTabContent(_panelWorkTab, cardWidth);
 
-            // Shared Footer (y = 758..800)
+            // Shared App Update Card (height = 82; positioned below active tab by ReflowVerticalLayout)
+            BuildAppUpdateCard(margin, 758, cardWidth);
+            _contentRoot.Controls.Add(_cardAppUpdate);
+
+            // Fixed Bottom Footer Bar (always visible without scrolling)
             _lblSaveFeedback = new Label();
             _lblSaveFeedback.Text = "關閉視窗將縮小至右下角系統匣背景守護";
             _lblSaveFeedback.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
             _lblSaveFeedback.ForeColor = TextSecondary;
             _lblSaveFeedback.AutoSize = false;
-            _lblSaveFeedback.Size = new Size(276, 34);
-            _lblSaveFeedback.Location = new Point(margin, 762);
-            Controls.Add(_lblSaveFeedback);
+            _lblSaveFeedback.Size = new Size(276, 32);
+            _lblSaveFeedback.Location = new Point(margin, 10);
+            _footerBar.Controls.Add(_lblSaveFeedback);
 
             _btnSave = new Button();
             _btnSave.Text = "儲存設定";
@@ -322,10 +567,10 @@ namespace SleepEnforcer
             _btnSave.FlatAppearance.BorderSize = 0;
             _btnSave.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
             _btnSave.Size = new Size(112, 34);
-            _btnSave.Location = new Point(304, 760);
+            _btnSave.Location = new Point(304, 8);
             _btnSave.Cursor = Cursors.Hand;
             _btnSave.Click += OnSaveClick;
-            Controls.Add(_btnSave);
+            _footerBar.Controls.Add(_btnSave);
 
             Button btnMinimize = new Button();
             btnMinimize.Text = "縮小至系統匣";
@@ -334,14 +579,187 @@ namespace SleepEnforcer
             btnMinimize.FlatStyle = FlatStyle.Flat;
             btnMinimize.FlatAppearance.BorderSize = 0;
             btnMinimize.Size = new Size(118, 34);
-            btnMinimize.Location = new Point(424, 760);
+            btnMinimize.Location = new Point(424, 8);
             btnMinimize.Cursor = Cursors.Hand;
             btnMinimize.Click += delegate
             {
                 StopMelodyPreview();
                 Hide();
             };
-            Controls.Add(btnMinimize);
+            _footerBar.Controls.Add(btnMinimize);
+        }
+
+        private void BuildUpdateBanner(int x, int y, int cardWidth)
+        {
+            _updateBannerPanel = new Panel();
+            _updateBannerPanel.BackColor = UpdateBannerBgColor;
+            _updateBannerPanel.Location = new Point(x, y);
+            _updateBannerPanel.Size = new Size(cardWidth, 74);
+            _updateBannerPanel.Visible = false;
+            _updateBannerPanel.Paint += delegate(object sender, PaintEventArgs pe)
+            {
+                using (Pen borderPen = new Pen(AccentBlue, 1))
+                {
+                    pe.Graphics.DrawRectangle(
+                        borderPen,
+                        0,
+                        0,
+                        _updateBannerPanel.Width - 1,
+                        _updateBannerPanel.Height - 1);
+                }
+            };
+
+            _lblUpdateBannerTitle = new Label();
+            _lblUpdateBannerTitle.Text = "★ 發現新版本";
+            _lblUpdateBannerTitle.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
+            _lblUpdateBannerTitle.ForeColor = UpdateBannerTitleColor;
+            _lblUpdateBannerTitle.AutoSize = false;
+            _lblUpdateBannerTitle.Size = new Size(388, 22);
+            _lblUpdateBannerTitle.Location = new Point(12, 7);
+            _updateBannerPanel.Controls.Add(_lblUpdateBannerTitle);
+
+            _btnViewReleaseNotes = new Button();
+            _btnViewReleaseNotes.Text = "更新說明";
+            _btnViewReleaseNotes.BackColor = UpdateBannerBgColor;
+            _btnViewReleaseNotes.ForeColor = UpdateBannerTitleColor;
+            _btnViewReleaseNotes.FlatStyle = FlatStyle.Flat;
+            _btnViewReleaseNotes.FlatAppearance.BorderSize = 0;
+            _btnViewReleaseNotes.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 58, 94);
+            _btnViewReleaseNotes.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Underline);
+            _btnViewReleaseNotes.Size = new Size(86, 22);
+            _btnViewReleaseNotes.Location = new Point(cardWidth - 98, 6);
+            _btnViewReleaseNotes.Cursor = Cursors.Hand;
+            _btnViewReleaseNotes.Click += OnViewReleaseNotesClick;
+            _updateBannerPanel.Controls.Add(_btnViewReleaseNotes);
+
+            _lblUpdateBannerSummary = new Label();
+            _lblUpdateBannerSummary.Text = "";
+            _lblUpdateBannerSummary.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
+            _lblUpdateBannerSummary.ForeColor = TextSecondary;
+            _lblUpdateBannerSummary.AutoSize = false;
+            _lblUpdateBannerSummary.AutoEllipsis = true;
+            _lblUpdateBannerSummary.Size = new Size(254, 36);
+            _lblUpdateBannerSummary.Location = new Point(12, 31);
+            _updateBannerPanel.Controls.Add(_lblUpdateBannerSummary);
+
+            _btnBannerUpdateNow = new Button();
+            _btnBannerUpdateNow.Text = "立即更新";
+            _btnBannerUpdateNow.BackColor = AccentBlue;
+            _btnBannerUpdateNow.ForeColor = Color.White;
+            _btnBannerUpdateNow.FlatStyle = FlatStyle.Flat;
+            _btnBannerUpdateNow.FlatAppearance.BorderSize = 0;
+            _btnBannerUpdateNow.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Bold);
+            _btnBannerUpdateNow.Size = new Size(82, 28);
+            _btnBannerUpdateNow.Location = new Point(274, 34);
+            _btnBannerUpdateNow.Cursor = Cursors.Hand;
+            _btnBannerUpdateNow.Click += OnBannerUpdateNowClick;
+            _updateBannerPanel.Controls.Add(_btnBannerUpdateNow);
+
+            _btnBannerSnooze = CreateSmallButton("稍後提醒", 362, 34, 76, 28);
+            _btnBannerSnooze.Click += OnBannerSnoozeClick;
+            _updateBannerPanel.Controls.Add(_btnBannerSnooze);
+
+            _btnBannerSkip = CreateSmallButton("略過此版", 444, 34, 68, 28);
+            _btnBannerSkip.Click += OnBannerSkipClick;
+            _updateBannerPanel.Controls.Add(_btnBannerSkip);
+        }
+
+        private void BuildAppUpdateCard(int x, int y, int cardWidth)
+        {
+            _cardAppUpdate = CreateCard(x, y, cardWidth, 88);
+
+            Label lblTitle = CreateSectionTitle("版本與更新", 14, 12);
+            _cardAppUpdate.Controls.Add(lblTitle);
+
+            _lblAppVersionTag = new Label();
+            _lblAppVersionTag.Text = _currentVersionText;
+            _lblAppVersionTag.Font = new Font("Consolas", 9.5f, FontStyle.Regular);
+            _lblAppVersionTag.ForeColor = TextSecondary;
+            _lblAppVersionTag.AutoSize = true;
+            _lblAppVersionTag.Location = new Point(108, 14);
+            _cardAppUpdate.Controls.Add(_lblAppVersionTag);
+
+            _chkAutoCheckUpdates = new CheckBox();
+            _chkAutoCheckUpdates.Text = "自動檢查更新";
+            _chkAutoCheckUpdates.AutoSize = true;
+            _chkAutoCheckUpdates.ForeColor = TextPrimary;
+            _chkAutoCheckUpdates.Location = new Point(196, 12);
+            _chkAutoCheckUpdates.CheckedChanged += delegate { ClearSaveFeedback(); };
+            _cardAppUpdate.Controls.Add(_chkAutoCheckUpdates);
+
+            _btnCheckUpdate = CreateSmallButton("↻ 檢查更新", 384, 9, 126, 28);
+            _btnCheckUpdate.Font = new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold);
+            _btnCheckUpdate.Click += OnCheckUpdateClick;
+            _cardAppUpdate.Controls.Add(_btnCheckUpdate);
+
+            int rowWidth = cardWidth - 28; // 496
+
+            // Row 2A: Status (allows 2 lines so long security messages never clip) + optional contextual button
+            _panelUpdateStatusRow = new Panel();
+            _panelUpdateStatusRow.BackColor = CardColor;
+            _panelUpdateStatusRow.Location = new Point(14, 44);
+            _panelUpdateStatusRow.Size = new Size(rowWidth, 36);
+            _cardAppUpdate.Controls.Add(_panelUpdateStatusRow);
+
+            _lblUpdateStatus = new Label();
+            _lblUpdateStatus.Text = "目前版本：" + _currentVersionText;
+            _lblUpdateStatus.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
+            _lblUpdateStatus.ForeColor = TextSecondary;
+            _lblUpdateStatus.AutoSize = false;
+            _lblUpdateStatus.AutoEllipsis = true;
+            _lblUpdateStatus.Size = new Size(rowWidth, 34);
+            _lblUpdateStatus.Location = new Point(0, 1);
+            _lblUpdateStatus.TextAlign = ContentAlignment.MiddleLeft;
+            _panelUpdateStatusRow.Controls.Add(_lblUpdateStatus);
+
+            _btnUpdateAction = new Button();
+            _btnUpdateAction.Text = "網頁查看";
+            _btnUpdateAction.BackColor = InputBgColor;
+            _btnUpdateAction.ForeColor = TextPrimary;
+            _btnUpdateAction.FlatStyle = FlatStyle.Flat;
+            _btnUpdateAction.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
+            _btnUpdateAction.FlatAppearance.BorderSize = 1;
+            _btnUpdateAction.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Bold);
+            _btnUpdateAction.Size = new Size(118, 28);
+            _btnUpdateAction.Location = new Point(rowWidth - 118, 4);
+            _btnUpdateAction.Cursor = Cursors.Hand;
+            _btnUpdateAction.Visible = false;
+            _btnUpdateAction.Click += OnUpdateActionClick;
+            _panelUpdateStatusRow.Controls.Add(_btnUpdateAction);
+
+            // Row 2B: Custom dark flat progress bar (zero white system border) + MB text + cancel button
+            _panelUpdateProgressRow = new Panel();
+            _panelUpdateProgressRow.BackColor = CardColor;
+            _panelUpdateProgressRow.Location = new Point(14, 48);
+            _panelUpdateProgressRow.Size = new Size(rowWidth, 28);
+            _panelUpdateProgressRow.Visible = false;
+            _cardAppUpdate.Controls.Add(_panelUpdateProgressRow);
+
+            _progressTrack = new Panel();
+            _progressTrack.BackColor = InputBgColor;
+            _progressTrack.Location = new Point(0, 7);
+            _progressTrack.Size = new Size(274, 14);
+            _panelUpdateProgressRow.Controls.Add(_progressTrack);
+
+            _progressFill = new Panel();
+            _progressFill.BackColor = AccentBlue;
+            _progressFill.Location = new Point(0, 0);
+            _progressFill.Size = new Size(0, 14);
+            _progressTrack.Controls.Add(_progressFill);
+
+            _lblDownloadProgress = new Label();
+            _lblDownloadProgress.Text = "0% (0.00/0.00 MB)";
+            _lblDownloadProgress.Font = new Font("Consolas", 8.5f, FontStyle.Regular);
+            _lblDownloadProgress.ForeColor = TextPrimary;
+            _lblDownloadProgress.AutoSize = false;
+            _lblDownloadProgress.Size = new Size(134, 22);
+            _lblDownloadProgress.Location = new Point(282, 3);
+            _lblDownloadProgress.TextAlign = ContentAlignment.MiddleLeft;
+            _panelUpdateProgressRow.Controls.Add(_lblDownloadProgress);
+
+            _btnCancelUpdate = CreateSmallButton("取消", rowWidth - 74, 1, 74, 26);
+            _btnCancelUpdate.Click += OnCancelUpdateClick;
+            _panelUpdateProgressRow.Controls.Add(_btnCancelUpdate);
         }
 
         private void BuildNightTabContent(Panel container, int cardWidth)
@@ -1104,6 +1522,9 @@ namespace SleepEnforcer
                 _nudEyeDuration.Value = s.EyeCareDurationSeconds;
                 _nudSedentaryMultiplier.Value = s.SedentaryMultiplier;
                 _nudSedentaryBreakMinutes.Value = s.SedentaryBreakMinutes;
+
+                // App updates
+                _chkAutoCheckUpdates.Checked = s.AutoCheckUpdates;
             }
             finally
             {
@@ -1159,6 +1580,9 @@ namespace SleepEnforcer
             s.EyeCareDurationSeconds = (int)_nudEyeDuration.Value;
             s.SedentaryMultiplier = (int)_nudSedentaryMultiplier.Value;
             s.SedentaryBreakMinutes = (int)_nudSedentaryBreakMinutes.Value;
+
+            // App updates (background metadata fields are merged safely in AppContext)
+            s.AutoCheckUpdates = _chkAutoCheckUpdates.Checked;
 
             return s.Sanitize();
         }
@@ -1463,6 +1887,323 @@ namespace SleepEnforcer
             {
                 _onRequestTestSedentaryBreak(SedentaryBreakStateMachine.DefaultSedentaryTestSeconds);
             }
+        }
+
+        public void ApplyUpdateSnapshot(UpdateStatusSnapshot snapshot)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action<UpdateStatusSnapshot>(ApplyUpdateSnapshotUi), snapshot);
+                    }
+                    catch
+                    {
+                    }
+                }
+                return;
+            }
+
+            ApplyUpdateSnapshotUi(snapshot);
+        }
+
+        private void ApplyUpdateSnapshotUi(UpdateStatusSnapshot snapshot)
+        {
+            if (IsDisposed || _cardAppUpdate == null)
+            {
+                return;
+            }
+
+            _lastUpdateSnapshot = snapshot;
+
+            if (snapshot == null)
+            {
+                SetUpdateBannerVisible(false);
+                _panelUpdateProgressRow.Visible = false;
+                _panelUpdateStatusRow.Visible = true;
+                _btnCheckUpdate.Enabled = true;
+                _btnUpdateAction.Visible = false;
+                _lblUpdateStatus.Width = _panelUpdateStatusRow.Width;
+                _lblUpdateStatus.ForeColor = TextSecondary;
+                _lblUpdateStatus.Text = "目前版本：" + _currentVersionText;
+                return;
+            }
+
+            UpdateCandidate candidate = snapshot.Candidate;
+            bool isProgressState = snapshot.State == UpdateState.Downloading ||
+                                   snapshot.State == UpdateState.Verifying ||
+                                   snapshot.State == UpdateState.Applying;
+            bool isBusy = isProgressState || snapshot.State == UpdateState.Checking;
+
+            _btnCheckUpdate.Enabled = !isBusy;
+
+            bool bannerCandidateEligible = candidate != null &&
+                (snapshot.State == UpdateState.UpdateAvailable || snapshot.State == UpdateState.ReadyToInstall) &&
+                !string.Equals(candidate.Version.ToString(), _hiddenBannerVersion, StringComparison.Ordinal);
+
+            if (bannerCandidateEligible)
+            {
+                string verText = "v" + candidate.Version.ToString();
+                _lblUpdateBannerTitle.Text = "★ 發現新版本 " + verText;
+                string singleLineSummary = string.IsNullOrEmpty(candidate.ReleaseSummary)
+                    ? "包含穩定性改善與功能更新。"
+                    : candidate.ReleaseSummary.Replace('\n', ' ');
+                _lblUpdateBannerSummary.Text = singleLineSummary;
+                if (_updateToolTip != null)
+                {
+                    _updateToolTip.SetToolTip(_lblUpdateBannerSummary, candidate.ReleaseSummary);
+                }
+
+                _btnBannerUpdateNow.Text = snapshot.State == UpdateState.ReadyToInstall ? "立即套用" : "立即更新";
+                _btnBannerUpdateNow.Enabled = true;
+                _btnBannerSnooze.Enabled = true;
+                _btnBannerSkip.Enabled = true;
+            }
+            SetUpdateBannerVisible(bannerCandidateEligible);
+
+            if (isProgressState)
+            {
+                _panelUpdateStatusRow.Visible = false;
+                _panelUpdateProgressRow.Visible = true;
+
+                int pct = Math.Max(0, Math.Min(100, snapshot.ProgressPercent));
+                _progressFill.Width = (int)Math.Round(_progressTrack.Width * (pct / 100.0));
+
+                if (snapshot.State == UpdateState.Downloading)
+                {
+                    _lblDownloadProgress.Text = FormatProgressLabel(pct, snapshot.BytesReceived, snapshot.TotalBytes);
+                    _btnCancelUpdate.Enabled = true;
+                }
+                else if (snapshot.State == UpdateState.Verifying)
+                {
+                    _lblDownloadProgress.Text = "校驗 SHA-256...";
+                    _btnCancelUpdate.Enabled = false;
+                }
+                else
+                {
+                    _lblDownloadProgress.Text = "套用更新中...";
+                    _btnCancelUpdate.Enabled = false;
+                }
+                return;
+            }
+
+            _panelUpdateProgressRow.Visible = false;
+            _panelUpdateStatusRow.Visible = true;
+            _btnUpdateAction.Visible = false;
+            _isActionButtonWebFallback = false;
+
+            switch (snapshot.State)
+            {
+                case UpdateState.Checking:
+                    _lblUpdateStatus.ForeColor = UpdateBannerTitleColor;
+                    _lblUpdateStatus.Text = "● 正在檢查更新...";
+                    break;
+                case UpdateState.UpToDate:
+                    _lblUpdateStatus.ForeColor = AccentGreen;
+                    _lblUpdateStatus.Text = "✓ " + (string.IsNullOrEmpty(snapshot.StatusMessage) ? "目前已是最新版本" : snapshot.StatusMessage);
+                    break;
+                case UpdateState.UpdateAvailable:
+                    _lblUpdateStatus.ForeColor = UpdateBannerTitleColor;
+                    _lblUpdateStatus.Text = "● " + (string.IsNullOrEmpty(snapshot.StatusMessage) ? "發現新版本，可點上方「立即更新」" : snapshot.StatusMessage);
+                    break;
+                case UpdateState.ReadyToInstall:
+                    _lblUpdateStatus.ForeColor = AccentGreen;
+                    _lblUpdateStatus.Text = "✓ 檔案已通過 SHA-256 校驗，準備套用更新";
+                    _btnUpdateAction.Text = "立即套用更新";
+                    _btnUpdateAction.BackColor = AccentBlue;
+                    _btnUpdateAction.ForeColor = Color.White;
+                    _btnUpdateAction.FlatAppearance.BorderSize = 0;
+                    _btnUpdateAction.Visible = true;
+                    break;
+                case UpdateState.Error:
+                    _lblUpdateStatus.ForeColor = WarnRed;
+                    _lblUpdateStatus.Text = string.IsNullOrEmpty(snapshot.ErrorMessage)
+                        ? UpdatePolicy.GetFriendlyErrorMessage(snapshot.ErrorKind)
+                        : snapshot.ErrorMessage;
+                    if (_updateToolTip != null)
+                    {
+                        _updateToolTip.SetToolTip(_lblUpdateStatus, _lblUpdateStatus.Text);
+                    }
+                    if (UpdatePolicy.ShouldShowWebFallbackButton(snapshot.ErrorKind))
+                    {
+                        _isActionButtonWebFallback = true;
+                        _btnUpdateAction.Text = "網頁查看";
+                        _btnUpdateAction.BackColor = InputBgColor;
+                        _btnUpdateAction.ForeColor = TextPrimary;
+                        _btnUpdateAction.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
+                        _btnUpdateAction.FlatAppearance.BorderSize = 1;
+                        _btnUpdateAction.Visible = true;
+                    }
+                    break;
+                case UpdateState.Idle:
+                default:
+                    _lblUpdateStatus.ForeColor = TextSecondary;
+                    _lblUpdateStatus.Text = string.IsNullOrEmpty(snapshot.StatusMessage)
+                        ? "目前版本：" + _currentVersionText
+                        : snapshot.StatusMessage;
+                    break;
+            }
+
+            _lblUpdateStatus.Width = _btnUpdateAction.Visible
+                ? Math.Max(120, _panelUpdateStatusRow.Width - _btnUpdateAction.Width - 6)
+                : _panelUpdateStatusRow.Width;
+        }
+
+        private void SetUpdateBannerVisible(bool visible)
+        {
+            if (_updateBannerPanel == null || _updateBannerPanel.Visible == visible)
+            {
+                return;
+            }
+
+            _updateBannerPanel.Visible = visible;
+            ReflowVerticalLayout();
+        }
+
+        private static string FormatProgressLabel(int percent, long receivedBytes, long totalBytes)
+        {
+            double receivedMb = receivedBytes / 1048576.0;
+            double totalMb = totalBytes > 0 ? totalBytes / 1048576.0 : receivedMb;
+            string format = totalMb >= 1.0 ? "0.0" : "0.00";
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}% ({1}/{2} MB)",
+                percent,
+                receivedMb.ToString(format, CultureInfo.InvariantCulture),
+                totalMb.ToString(format, CultureInfo.InvariantCulture));
+        }
+
+        private void OnCheckUpdateClick(object sender, EventArgs e)
+        {
+            _hiddenBannerVersion = "";
+            if (_onRequestCheckUpdate != null)
+            {
+                _onRequestCheckUpdate();
+            }
+        }
+
+        private void OnBannerUpdateNowClick(object sender, EventArgs e)
+        {
+            if (_onRequestStartOrApplyUpdate != null)
+            {
+                _onRequestStartOrApplyUpdate();
+            }
+        }
+
+        private void OnBannerSnoozeClick(object sender, EventArgs e)
+        {
+            if (_onRequestSnoozeUpdate != null)
+            {
+                _onRequestSnoozeUpdate();
+            }
+            _lblUpdateStatus.ForeColor = TextSecondary;
+            _lblUpdateStatus.Text = "已設為 24 小時內不主動提醒，您仍可隨時點擊上方更新。";
+        }
+
+        private void OnBannerSkipClick(object sender, EventArgs e)
+        {
+            if (_lastUpdateSnapshot != null && _lastUpdateSnapshot.Candidate != null)
+            {
+                _hiddenBannerVersion = _lastUpdateSnapshot.Candidate.Version.ToString();
+            }
+            SetUpdateBannerVisible(false);
+            if (_onRequestSkipUpdate != null)
+            {
+                _onRequestSkipUpdate();
+            }
+            _lblUpdateStatus.ForeColor = TextSecondary;
+            _lblUpdateStatus.Text = "已略過此版本提醒；之後按「檢查更新」仍可安裝。";
+        }
+
+        private void OnCancelUpdateClick(object sender, EventArgs e)
+        {
+            if (_onRequestCancelUpdate != null)
+            {
+                _onRequestCancelUpdate();
+            }
+        }
+
+        private void OnUpdateActionClick(object sender, EventArgs e)
+        {
+            if (_isActionButtonWebFallback)
+            {
+                string targetUrl = (_lastUpdateSnapshot != null && !string.IsNullOrEmpty(_lastUpdateSnapshot.FallbackReleaseUrl))
+                    ? _lastUpdateSnapshot.FallbackReleaseUrl
+                    : UpdatePolicy.ReleasesPageUrl;
+                Uri validated;
+                if (!UpdatePolicy.ValidateHttpsWhitelistUri(targetUrl, out validated))
+                {
+                    targetUrl = UpdatePolicy.ReleasesPageUrl;
+                }
+                else
+                {
+                    targetUrl = validated.AbsoluteUri;
+                }
+
+                try
+                {
+                    Process.Start(new ProcessStartInfo(targetUrl) { UseShellExecute = true });
+                }
+                catch
+                {
+                }
+                return;
+            }
+
+            if (_onRequestStartOrApplyUpdate != null)
+            {
+                _onRequestStartOrApplyUpdate();
+            }
+        }
+
+        private void OnViewReleaseNotesClick(object sender, EventArgs e)
+        {
+            if (_lastUpdateSnapshot == null || _lastUpdateSnapshot.Candidate == null)
+            {
+                return;
+            }
+
+            UpdateCandidate c = _lastUpdateSnapshot.Candidate;
+            string notes = string.IsNullOrWhiteSpace(c.ReleaseSummary)
+                ? "包含穩定性改善與功能更新。"
+                : c.ReleaseSummary;
+            string detail = string.Format(
+                "版本：{0}\n" +
+                "檔案：{1}（{2}）\n" +
+                "校驗來源：{3}\n\n" +
+                "更新重點：\n{4}",
+                c.TagName,
+                c.AssetName,
+                FormatBytesCompact(c.ExpectedSize),
+                string.IsNullOrEmpty(c.ChecksumSource) ? "SHA-256" : c.ChecksumSource,
+                notes);
+
+            MessageBox.Show(
+                this,
+                detail,
+                "SleepEnforcer " + c.TagName + " 更新說明",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+
+        private static string FormatBytesCompact(long bytes)
+        {
+            if (bytes >= 1048576L)
+            {
+                return (bytes / 1048576.0).ToString("0.00", CultureInfo.InvariantCulture) + " MB";
+            }
+            if (bytes >= 1024L)
+            {
+                return (bytes / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " KB";
+            }
+            return bytes.ToString(CultureInfo.InvariantCulture) + " B";
         }
     }
 }

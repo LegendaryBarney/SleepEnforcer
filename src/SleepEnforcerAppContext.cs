@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Drawing;
+using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -17,6 +18,7 @@ namespace SleepEnforcer
     public sealed class SleepEnforcerAppContext : ApplicationContext
     {
         private readonly string _settingsPath;
+        private readonly object _settingsSync = new object();
         private AppSettings _settings;
         private SchedulePolicy _schedulePolicy;
         private readonly LockSessionController _lockController;
@@ -24,9 +26,13 @@ namespace SleepEnforcer
         private readonly SedentaryBreakController _sedentaryController;
         private readonly ISleepMelodyPlayer _melodyPlayer;
         private readonly WindowsMuteGuard _muteGuard;
+        private readonly SemanticVersion _currentVersion;
+        private readonly UpdateCoordinator _updateCoordinator;
+        private readonly string _updatedFromVersion;
         private readonly NotifyIcon _notifyIcon;
         private readonly ContextMenuStrip _trayMenu;
         private readonly ToolStripMenuItem _openSettingsMenuItem;
+        private readonly ToolStripMenuItem _checkUpdateMenuItem;
         private readonly ToolStripMenuItem _scheduleMenuItem;
         private readonly ToolStripMenuItem _statusMenuItem;
         private readonly ToolStripMenuItem _workGuardStatusMenuItem;
@@ -37,12 +43,17 @@ namespace SleepEnforcer
         private readonly SynchronizationContext _uiContext;
         private readonly EventWaitHandle _showSettingsSignal;
         private readonly RegisteredWaitHandle _signalRegistration;
+        private System.Threading.Timer _residualCleanupTimer;
 
         private SettingsForm _settingsForm;
         private SedentaryTickSnapshot _lastSedentarySnapshot;
         private DateTime? _testLockEndUtc;
         private DateTime _lastPrimaryWarningForStart = DateTime.MinValue;
         private DateTime _lastOneMinuteWarningForStart = DateTime.MinValue;
+        private bool _wasGuardBusy;
+        private bool _autoApplyAfterDownload;
+        private bool _pendingUpdatedNotice;
+        private bool _exitingForUpdate;
         private bool _disposed;
 
         public SleepEnforcerAppContext(
@@ -50,6 +61,16 @@ namespace SleepEnforcer
             string settingsPath,
             bool openSettingsOnLaunch,
             EventWaitHandle showSettingsSignal)
+            : this(initialSettings, settingsPath, openSettingsOnLaunch, showSettingsSignal, "")
+        {
+        }
+
+        public SleepEnforcerAppContext(
+            AppSettings initialSettings,
+            string settingsPath,
+            bool openSettingsOnLaunch,
+            EventWaitHandle showSettingsSignal,
+            string updatedFromVersion)
         {
             _settingsPath = settingsPath;
             _settings = initialSettings.Clone();
@@ -63,6 +84,26 @@ namespace SleepEnforcer
             _muteGuard = new WindowsMuteGuard();
             _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             _showSettingsSignal = showSettingsSignal;
+            _currentVersion = ResolveCurrentSemanticVersion();
+            _updatedFromVersion = updatedFromVersion ?? "";
+            _pendingUpdatedNotice = !string.IsNullOrEmpty(_updatedFromVersion);
+
+            IUpdateHttpClient updateHttp = new UpdateHttpClient(_currentVersion.ToString());
+            IUpdateSettingsStore updateStore = new AppSettingsUpdateStore(
+                GetCurrentSettingsSnapshot,
+                SaveUpdateMetadataFields);
+            IUpdateApplier updateApplier = new WindowsUpdateApplier();
+            _updateCoordinator = new UpdateCoordinator(
+                _currentVersion,
+                updateHttp,
+                updateStore,
+                updateApplier,
+                IsGuardBusy,
+                null,
+                Application.ExecutablePath,
+                true);
+            _updateCoordinator.StatusChanged += OnUpdateStatusChanged;
+            _updateCoordinator.ReminderRequested += OnUpdateReminderRequested;
 
             _standbyIcon = TrayIconFactory.CreateStatusIcon(false);
             _lockedIcon = TrayIconFactory.CreateStatusIcon(true);
@@ -80,6 +121,9 @@ namespace SleepEnforcer
             _openSettingsMenuItem.Font = new Font(_openSettingsMenuItem.Font, FontStyle.Bold);
             _openSettingsMenuItem.Click += delegate { ShowSettingsWindow(); };
 
+            _checkUpdateMenuItem = new ToolStripMenuItem("檢查更新...");
+            _checkUpdateMenuItem.Click += delegate { OnCheckUpdateMenuClick(); };
+
             _scheduleMenuItem = new ToolStripMenuItem();
             _scheduleMenuItem.Enabled = false;
 
@@ -95,6 +139,7 @@ namespace SleepEnforcer
 
             _trayMenu.Items.Add(headerItem);
             _trayMenu.Items.Add(_openSettingsMenuItem);
+            _trayMenu.Items.Add(_checkUpdateMenuItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_scheduleMenuItem);
             _trayMenu.Items.Add(_statusMenuItem);
@@ -106,6 +151,7 @@ namespace SleepEnforcer
             _notifyIcon.Icon = _standbyIcon;
             _notifyIcon.ContextMenuStrip = _trayMenu;
             _notifyIcon.DoubleClick += delegate { ShowSettingsWindow(); };
+            _notifyIcon.BalloonTipClicked += OnNotifyBalloonClicked;
             _notifyIcon.Visible = true;
 
             UpdateTrayVisuals(false);
@@ -132,7 +178,7 @@ namespace SleepEnforcer
             // Immediately check schedule on startup (cross-reboot protection during active window).
             EvaluateState();
 
-            if (openSettingsOnLaunch && !_lockController.IsLocked && !_sedentaryController.IsOverlayActive)
+            if (openSettingsOnLaunch && !IsGuardBusy())
             {
                 ShowSettingsWindow();
             }
@@ -141,6 +187,16 @@ namespace SleepEnforcer
             _pollTimer.Interval = 250;
             _pollTimer.Tick += delegate { EvaluateState(); };
             _pollTimer.Start();
+
+            // Clean up .bak/.new/temp update residuals shortly after startup.
+            _residualCleanupTimer = new System.Threading.Timer(
+                OnResidualCleanupTick,
+                null,
+                2000,
+                Timeout.Infinite);
+
+            TryShowPendingUpdatedNotice();
+            _updateCoordinator.StartBackgroundSchedule();
         }
 
         private void OnExternalShowSettingsSignal(object state, bool timedOut)
@@ -164,9 +220,325 @@ namespace SleepEnforcer
             ShowSettingsWindow(false);
         }
 
+        private static SemanticVersion ResolveCurrentSemanticVersion()
+        {
+            try
+            {
+                Version v = Assembly.GetExecutingAssembly().GetName().Version;
+                if (v != null)
+                {
+                    return new SemanticVersion(
+                        Math.Max(0, v.Major),
+                        Math.Max(0, v.Minor),
+                        Math.Max(0, v.Build));
+                }
+            }
+            catch
+            {
+            }
+            return new SemanticVersion(2, 3, 0);
+        }
+
+        private bool IsGuardBusy()
+        {
+            return _lockController.IsLocked || _testLockEndUtc.HasValue || _sedentaryController.IsOverlayActive;
+        }
+
+        private AppSettings GetCurrentSettingsSnapshot()
+        {
+            lock (_settingsSync)
+            {
+                return _settings.Clone();
+            }
+        }
+
+        private void SaveUpdateMetadataFields(AppSettings updated)
+        {
+            if (updated == null)
+            {
+                return;
+            }
+
+            lock (_settingsSync)
+            {
+                AppSettings merged = _settings.Clone();
+                merged.LastUpdateCheckUtc = updated.LastUpdateCheckUtc;
+                merged.SkippedUpdateVersion = updated.SkippedUpdateVersion;
+                merged.SnoozedUpdateVersion = updated.SnoozedUpdateVersion;
+                merged.SnoozedUntilUtc = updated.SnoozedUntilUtc;
+                _settings = merged.Sanitize();
+                AppSettings.Save(_settings, _settingsPath);
+            }
+        }
+
+        private void OnResidualCleanupTick(object state)
+        {
+            if (_disposed || _exitingForUpdate)
+            {
+                return;
+            }
+
+            try
+            {
+                UpdateApplier.CleanupResidualFiles(
+                    Application.ExecutablePath,
+                    UpdateApplier.GetDefaultUpdatesDirectory());
+            }
+            catch
+            {
+            }
+        }
+
+        private void OnNotifyBalloonClicked(object sender, EventArgs e)
+        {
+            if (_disposed || IsGuardBusy())
+            {
+                return;
+            }
+            ShowSettingsWindow();
+        }
+
+        private void OnCheckUpdateMenuClick()
+        {
+            if (_disposed || IsGuardBusy())
+            {
+                return;
+            }
+
+            ShowSettingsWindow();
+            UpdateStatusSnapshot snapshot = _updateCoordinator.GetSnapshot();
+            if (snapshot.Candidate == null &&
+                snapshot.State != UpdateState.Checking &&
+                snapshot.State != UpdateState.Downloading &&
+                snapshot.State != UpdateState.Verifying &&
+                snapshot.State != UpdateState.Applying)
+            {
+                _updateCoordinator.CheckForUpdatesAsync(true);
+            }
+        }
+
+        private void OnUpdateStatusChanged(object sender, UpdateStatusSnapshot snapshot)
+        {
+            if (_disposed || snapshot == null)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                UpdateCheckUpdateMenuLabel(snapshot);
+
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    _settingsForm.ApplyUpdateSnapshot(snapshot);
+                }
+
+                if (_autoApplyAfterDownload)
+                {
+                    if (snapshot.State == UpdateState.ReadyToInstall)
+                    {
+                        _autoApplyAfterDownload = false;
+                        if (!IsGuardBusy())
+                        {
+                            TryPerformApplyUpdate();
+                        }
+                    }
+                    else if (snapshot.State == UpdateState.Error || snapshot.State == UpdateState.UpdateAvailable)
+                    {
+                        _autoApplyAfterDownload = false;
+                    }
+                }
+            }, null);
+        }
+
+        private void OnUpdateReminderRequested(object sender, UpdateCandidate candidate)
+        {
+            if (_disposed || candidate == null)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed || _exitingForUpdate || IsGuardBusy())
+                {
+                    return;
+                }
+
+                _notifyIcon.ShowBalloonTip(
+                    7000,
+                    "SleepEnforcer 發現新版本 v" + candidate.Version.ToString(),
+                    "點擊此通知開啟設定視窗檢視更新說明並一鍵升級（不會自動重啟）。",
+                    ToolTipIcon.Info);
+            }, null);
+        }
+
+        private void TryShowPendingUpdatedNotice()
+        {
+            if (!_pendingUpdatedNotice || _disposed || _exitingForUpdate || IsGuardBusy())
+            {
+                return;
+            }
+
+            _pendingUpdatedNotice = false;
+            _notifyIcon.ShowBalloonTip(
+                7000,
+                "SleepEnforcer 已更新至 v" + _currentVersion.ToString(),
+                "既有設定與開機自啟已完整保留。",
+                ToolTipIcon.Info);
+        }
+
+        private void UpdateCheckUpdateMenuLabel(UpdateStatusSnapshot snapshot)
+        {
+            if (_checkUpdateMenuItem == null)
+            {
+                return;
+            }
+
+            bool hasNewVersion = snapshot != null &&
+                snapshot.Candidate != null &&
+                (snapshot.State == UpdateState.UpdateAvailable || snapshot.State == UpdateState.ReadyToInstall);
+
+            _checkUpdateMenuItem.Text = hasNewVersion
+                ? "有新版本 v" + snapshot.Candidate.Version.ToString() + " 可更新..."
+                : "檢查更新...";
+        }
+
+        private void OnRequestStartOrApplyUpdate()
+        {
+            if (_disposed || _exitingForUpdate)
+            {
+                return;
+            }
+
+            UpdateStatusSnapshot snapshot = _updateCoordinator.GetSnapshot();
+            if (snapshot.State == UpdateState.ReadyToInstall)
+            {
+                TryPerformApplyUpdate();
+                return;
+            }
+
+            if (snapshot.State == UpdateState.UpdateAvailable || snapshot.State == UpdateState.Error)
+            {
+                if (snapshot.Candidate != null)
+                {
+                    _autoApplyAfterDownload = true;
+                    if (!_updateCoordinator.StartDownloadAndVerifyAsync())
+                    {
+                        _autoApplyAfterDownload = false;
+                    }
+                }
+            }
+        }
+
+        private void TryPerformApplyUpdate()
+        {
+            if (_disposed || _exitingForUpdate)
+            {
+                return;
+            }
+
+            if (IsGuardBusy())
+            {
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    _settingsForm.ApplyUpdateSnapshot(_updateCoordinator.GetSnapshot());
+                }
+                return;
+            }
+
+            string errorMessage;
+            if (_updateCoordinator.TryLaunchVerifiedUpdate(out errorMessage))
+            {
+                ExitForUpdate();
+            }
+        }
+
+        private void ExitForUpdate()
+        {
+            if (_exitingForUpdate)
+            {
+                return;
+            }
+            _exitingForUpdate = true;
+
+            try
+            {
+                if (_pollTimer != null)
+                {
+                    _pollTimer.Stop();
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (_residualCleanupTimer != null)
+                {
+                    _residualCleanupTimer.Dispose();
+                    _residualCleanupTimer = null;
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _melodyPlayer.Stop();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _sedentaryController.ForceReleaseAll();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _muteGuard.RestoreOnProcessExit(false);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    _settingsForm.ForceClose();
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _notifyIcon.Visible = false;
+            }
+            catch
+            {
+            }
+
+            ExitThread();
+        }
+
         private void ShowSettingsWindow(bool selectWorkTab)
         {
-            if (_lockController.IsLocked || _sedentaryController.IsOverlayActive)
+            if (IsGuardBusy())
             {
                 return;
             }
@@ -174,18 +546,25 @@ namespace SleepEnforcer
             if (_settingsForm == null || _settingsForm.IsDisposed)
             {
                 _settingsForm = new SettingsForm(
-                    _settings,
+                    GetCurrentSettingsSnapshot(),
                     _standbyIcon,
                     OnSettingsSaved,
                     OnRequestTestLock,
                     _melodyPlayer,
                     delegate { RequestEyeCarePreview(SedentaryBreakStateMachine.DefaultEyeCarePreviewSeconds); },
                     RequestSedentaryBreakTest,
-                    GetCurrentWorkGuardStatusSummary);
+                    GetCurrentWorkGuardStatusSummary,
+                    delegate { return _updateCoordinator.GetSnapshot(); },
+                    delegate { _updateCoordinator.CheckForUpdatesAsync(true); },
+                    OnRequestStartOrApplyUpdate,
+                    delegate { _autoApplyAfterDownload = false; _updateCoordinator.CancelActiveOperation(); },
+                    delegate { _updateCoordinator.SnoozeCurrentCandidate(); },
+                    delegate { _updateCoordinator.SkipCurrentCandidate(); });
             }
             else
             {
-                _settingsForm.RefreshFromSettings(_settings);
+                _settingsForm.RefreshFromSettings(GetCurrentSettingsSnapshot());
+                _settingsForm.ApplyUpdateSnapshot(_updateCoordinator.GetSnapshot());
             }
 
             if (selectWorkTab)
@@ -214,12 +593,24 @@ namespace SleepEnforcer
 
         private void OnSettingsSaved(AppSettings updated)
         {
-            _settings = updated.Clone();
-            _schedulePolicy = _settings.ToSchedulePolicy();
-            _sedentaryStateMachine.UpdateSettings(_settings, DateTime.Now, DateTime.UtcNow);
-            AppSettings.Save(_settings, _settingsPath);
+            AppSettings savedSnapshot;
+            lock (_settingsSync)
+            {
+                AppSettings merged = updated.Clone();
+                // Preserve background-managed update metadata while keeping user's AutoCheckUpdates toggle.
+                merged.LastUpdateCheckUtc = _settings.LastUpdateCheckUtc;
+                merged.SkippedUpdateVersion = _settings.SkippedUpdateVersion;
+                merged.SnoozedUpdateVersion = _settings.SnoozedUpdateVersion;
+                merged.SnoozedUntilUtc = _settings.SnoozedUntilUtc;
+                _settings = merged.Sanitize();
+                savedSnapshot = _settings.Clone();
+                AppSettings.Save(_settings, _settingsPath);
+            }
 
-            bool autoStartOk = AutoStartManager.SetEnabled(_settings.AutoStartEnabled);
+            _schedulePolicy = savedSnapshot.ToSchedulePolicy();
+            _sedentaryStateMachine.UpdateSettings(savedSnapshot, DateTime.Now, DateTime.UtcNow);
+
+            bool autoStartOk = AutoStartManager.SetEnabled(savedSnapshot.AutoStartEnabled);
             UpdateAutoStartMenuLabel(autoStartOk);
             UpdateTrayVisuals(_lockController.IsLocked);
 
@@ -372,7 +763,10 @@ namespace SleepEnforcer
 
         private void OnTrayMenuOpening(object sender, CancelEventArgs e)
         {
-            _openSettingsMenuItem.Enabled = !_lockController.IsLocked && !_sedentaryController.IsOverlayActive;
+            bool busy = IsGuardBusy();
+            _openSettingsMenuItem.Enabled = !busy;
+            _checkUpdateMenuItem.Enabled = !busy;
+            UpdateCheckUpdateMenuLabel(_updateCoordinator.GetSnapshot());
             _scheduleMenuItem.Text = _settings.ScheduleEnabled
                 ? "排程：" + _settings.FormatWindowRange() + "（" + _settings.DurationMinutes + " 分鐘）"
                 : "排程：已暫停";
@@ -465,6 +859,7 @@ namespace SleepEnforcer
             // 1. Night sleep lock ALWAYS takes highest priority over workday sedentary/eye-care.
             if (isNightLockActive)
             {
+                _wasGuardBusy = true;
                 _lastSedentarySnapshot = _sedentaryStateMachine.Tick(now, utcNow, TimeSpan.Zero, true);
                 _sedentaryController.ForceReleaseAll();
 
@@ -546,6 +941,18 @@ namespace SleepEnforcer
 
             _sedentaryController.ApplySnapshot(snap);
             UpdateTrayVisuals(false);
+
+            bool nowGuardBusy = IsGuardBusy();
+            if (_wasGuardBusy && !nowGuardBusy)
+            {
+                _wasGuardBusy = false;
+                _updateCoordinator.OnGuardStateChanged();
+                TryShowPendingUpdatedNotice();
+            }
+            else
+            {
+                _wasGuardBusy = nowGuardBusy;
+            }
 
             if (testJustEnded)
             {
@@ -735,6 +1142,11 @@ namespace SleepEnforcer
 
         private void OnProcessExit(object sender, EventArgs e)
         {
+            if (_exitingForUpdate)
+            {
+                return;
+            }
+
             try
             {
                 _sedentaryController.ForceReleaseAll();
@@ -783,6 +1195,19 @@ namespace SleepEnforcer
                         _pollTimer.Dispose();
                     }
 
+                    if (_residualCleanupTimer != null)
+                    {
+                        _residualCleanupTimer.Dispose();
+                        _residualCleanupTimer = null;
+                    }
+
+                    if (_updateCoordinator != null)
+                    {
+                        _updateCoordinator.StatusChanged -= OnUpdateStatusChanged;
+                        _updateCoordinator.ReminderRequested -= OnUpdateReminderRequested;
+                        _updateCoordinator.Dispose();
+                    }
+
                     _sedentaryController.BannerDismissRequested -= OnSedentaryBannerDismissed;
                     _sedentaryController.EmergencyUnlockCompleted -= HandleSedentaryEmergencyUnlock;
                     _sedentaryController.ForceReleaseAll();
@@ -792,7 +1217,10 @@ namespace SleepEnforcer
                     _melodyPlayer.Dispose();
 
                     _lockController.Dispose();
-                    _muteGuard.RestoreOnProcessExit(IsCurrentlyInScheduledLock());
+                    if (!_exitingForUpdate)
+                    {
+                        _muteGuard.RestoreOnProcessExit(IsCurrentlyInScheduledLock());
+                    }
 
                     if (_settingsForm != null && !_settingsForm.IsDisposed)
                     {

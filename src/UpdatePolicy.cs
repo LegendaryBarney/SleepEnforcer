@@ -107,6 +107,11 @@ namespace SleepEnforcer
             }
 
             string trimmed = url.Trim();
+            if (RawAuthorityContainsDisallowedChars(trimmed))
+            {
+                return false;
+            }
+
             Uri parsed;
             if (!Uri.TryCreate(trimmed, UriKind.Absolute, out parsed))
             {
@@ -125,6 +130,11 @@ namespace SleepEnforcer
             }
 
             string trimmed = location.Trim();
+            if (RawAuthorityContainsDisallowedChars(trimmed))
+            {
+                return false;
+            }
+
             Uri resolved;
             if (!Uri.TryCreate(baseUri, trimmed, out resolved))
             {
@@ -132,6 +142,41 @@ namespace SleepEnforcer
             }
 
             return ValidateParsedWhitelistUri(resolved, out validatedUri);
+        }
+
+        private static bool RawAuthorityContainsDisallowedChars(string rawUrl)
+        {
+            int schemeIdx = rawUrl.IndexOf("://", StringComparison.Ordinal);
+            int authorityStart;
+            if (schemeIdx >= 0)
+            {
+                authorityStart = schemeIdx + 3;
+            }
+            else if (rawUrl.StartsWith("//", StringComparison.Ordinal))
+            {
+                authorityStart = 2;
+            }
+            else
+            {
+                return false;
+            }
+
+            int authorityEnd = rawUrl.Length;
+            for (int i = authorityStart; i < rawUrl.Length; i++)
+            {
+                char c = rawUrl[i];
+                if (c == '/' || c == '?' || c == '#')
+                {
+                    authorityEnd = i;
+                    break;
+                }
+                if (c == '@' || c == '\\')
+                {
+                    return true;
+                }
+            }
+
+            return authorityEnd <= authorityStart;
         }
 
         private static bool ValidateParsedWhitelistUri(Uri uri, out Uri validatedUri)
@@ -148,6 +193,12 @@ namespace SleepEnforcer
             }
 
             if (!string.IsNullOrEmpty(uri.UserInfo))
+            {
+                return false;
+            }
+
+            string authority = uri.GetLeftPart(UriPartial.Authority);
+            if (authority.IndexOf('@') >= 0 || authority.IndexOf('\\') >= 0)
             {
                 return false;
             }
