@@ -7,8 +7,19 @@ using System.Text;
 namespace SleepEnforcer
 {
     /// <summary>
+    /// Built-in workday sedentary and eye-care rhythm presets.
+    /// </summary>
+    public enum SedentaryPreset
+    {
+        FlowBalanced = 0,
+        StrictHealth = 1,
+        DeepFlow = 2
+    }
+
+    /// <summary>
     /// Persistent user settings stored in %AppData%\SleepEnforcer\settings.json.
-    /// Designed to stay concise, practical, and aligned with bedtime self-control.
+    /// Designed to stay concise, practical, and aligned with bedtime self-control
+    /// and workday sedentary/eye-care protection.
     /// </summary>
     [DataContract]
     public sealed class AppSettings
@@ -18,6 +29,30 @@ namespace SleepEnforcer
         public const int MinMusicVolumePercent = 10;
         public const int MaxMusicVolumePercent = 100;
         public const int DefaultMusicVolumePercent = 60;
+
+        public const int DefaultWorkStartHour = 9;
+        public const int DefaultWorkStartMinute = 0;
+        public const int DefaultWorkEndHour = 18;
+        public const int DefaultWorkEndMinute = 0;
+
+        public const int MinEyeCareIntervalMinutes = 10;
+        public const int MaxEyeCareIntervalMinutes = 120;
+        public const int DefaultEyeCareIntervalMinutes = 25;
+
+        public const int MinEyeCareDurationSeconds = 15;
+        public const int MaxEyeCareDurationSeconds = 180;
+        public const int DefaultEyeCareDurationSeconds = 40;
+
+        public const int MinSedentaryMultiplier = 1;
+        public const int MaxSedentaryMultiplier = 6;
+        public const int DefaultSedentaryMultiplier = 2;
+
+        public const int MinSedentaryBreakMinutes = 1;
+        public const int MaxSedentaryBreakMinutes = 30;
+        public const int DefaultSedentaryBreakMinutes = 5;
+
+        public const int PreBreakWarningSeconds = 30;
+        public const int EmergencyHoldUnlockSeconds = 3;
 
         [DataMember]
         public bool ScheduleEnabled { get; set; }
@@ -62,6 +97,39 @@ namespace SleepEnforcer
         [DataMember]
         public bool AutoMuteOnLock { get; set; }
 
+        [DataMember]
+        public bool SedentaryGuardEnabled { get; set; }
+
+        [DataMember]
+        public int WorkStartHour { get; set; }
+
+        [DataMember]
+        public int WorkStartMinute { get; set; }
+
+        [DataMember]
+        public int WorkEndHour { get; set; }
+
+        [DataMember]
+        public int WorkEndMinute { get; set; }
+
+        /// <summary>
+        /// Enabled workdays indexed by DayOfWeek: 0=Sunday, 1=Monday, ..., 6=Saturday.
+        /// </summary>
+        [DataMember]
+        public bool[] WorkEnabledDays { get; set; }
+
+        [DataMember]
+        public int EyeCareIntervalMinutes { get; set; }
+
+        [DataMember]
+        public int EyeCareDurationSeconds { get; set; }
+
+        [DataMember]
+        public int SedentaryMultiplier { get; set; }
+
+        [DataMember]
+        public int SedentaryBreakMinutes { get; set; }
+
         public AppSettings()
         {
             ApplyDefaults();
@@ -87,6 +155,29 @@ namespace SleepEnforcer
             ReminderMode = ReminderModePolicy.AudioOnlyName;
             MusicVolumePercent = DefaultMusicVolumePercent;
             AutoMuteOnLock = true;
+
+            SedentaryGuardEnabled = false;
+            WorkStartHour = DefaultWorkStartHour;
+            WorkStartMinute = DefaultWorkStartMinute;
+            WorkEndHour = DefaultWorkEndHour;
+            WorkEndMinute = DefaultWorkEndMinute;
+            WorkEnabledDays = CreateDefaultWorkDays();
+            EyeCareIntervalMinutes = DefaultEyeCareIntervalMinutes;
+            EyeCareDurationSeconds = DefaultEyeCareDurationSeconds;
+            SedentaryMultiplier = DefaultSedentaryMultiplier;
+            SedentaryBreakMinutes = DefaultSedentaryBreakMinutes;
+        }
+
+        private static bool[] CreateDefaultWorkDays()
+        {
+            return new bool[] { false, true, true, true, true, true, false };
+        }
+
+        private static int ClampInt(int value, int min, int max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
         }
 
         public SleepEnforcer.ReminderMode GetReminderMode()
@@ -97,6 +188,72 @@ namespace SleepEnforcer
         public void SetReminderMode(SleepEnforcer.ReminderMode mode)
         {
             ReminderMode = ReminderModePolicy.ToStorageName(mode);
+        }
+
+        public void ApplySedentaryPreset(SedentaryPreset preset)
+        {
+            switch (preset)
+            {
+                case SedentaryPreset.StrictHealth:
+                    EyeCareIntervalMinutes = 20;
+                    EyeCareDurationSeconds = 40;
+                    SedentaryMultiplier = 3;
+                    SedentaryBreakMinutes = 5;
+                    break;
+                case SedentaryPreset.DeepFlow:
+                    EyeCareIntervalMinutes = 50;
+                    EyeCareDurationSeconds = 40;
+                    SedentaryMultiplier = 1;
+                    SedentaryBreakMinutes = 5;
+                    break;
+                case SedentaryPreset.FlowBalanced:
+                default:
+                    EyeCareIntervalMinutes = DefaultEyeCareIntervalMinutes;
+                    EyeCareDurationSeconds = DefaultEyeCareDurationSeconds;
+                    SedentaryMultiplier = DefaultSedentaryMultiplier;
+                    SedentaryBreakMinutes = DefaultSedentaryBreakMinutes;
+                    break;
+            }
+        }
+
+        public int GetSedentaryIntervalMinutes()
+        {
+            int interval = ClampInt(EyeCareIntervalMinutes, MinEyeCareIntervalMinutes, MaxEyeCareIntervalMinutes);
+            int multiplier = ClampInt(SedentaryMultiplier, MinSedentaryMultiplier, MaxSedentaryMultiplier);
+            return interval * multiplier;
+        }
+
+        public string FormatWorkWindowRange()
+        {
+            int startH = (WorkStartHour >= 0 && WorkStartHour <= 23) ? WorkStartHour : DefaultWorkStartHour;
+            int startM = (WorkStartMinute >= 0 && WorkStartMinute <= 59) ? WorkStartMinute : DefaultWorkStartMinute;
+            int endH = (WorkEndHour >= 0 && WorkEndHour <= 23) ? WorkEndHour : DefaultWorkEndHour;
+            int endM = (WorkEndMinute >= 0 && WorkEndMinute <= 59) ? WorkEndMinute : DefaultWorkEndMinute;
+            return string.Format("{0:D2}:{1:D2} – {2:D2}:{3:D2}", startH, startM, endH, endM);
+        }
+
+        public string FormatSedentaryRhythmSummary()
+        {
+            int interval = ClampInt(EyeCareIntervalMinutes, MinEyeCareIntervalMinutes, MaxEyeCareIntervalMinutes);
+            int duration = ClampInt(EyeCareDurationSeconds, MinEyeCareDurationSeconds, MaxEyeCareDurationSeconds);
+            int multiplier = ClampInt(SedentaryMultiplier, MinSedentaryMultiplier, MaxSedentaryMultiplier);
+            int breakMinutes = ClampInt(SedentaryBreakMinutes, MinSedentaryBreakMinutes, MaxSedentaryBreakMinutes);
+
+            if (multiplier == 1)
+            {
+                return string.Format(
+                    "不插播短護眼；每 {0} 分鐘直接強制久坐＋護眼大休息 {1} 分鐘",
+                    interval,
+                    breakMinutes);
+            }
+
+            return string.Format(
+                "每 {0} 分鐘護眼提示 {1} 秒；每 {2} 分鐘（×{3}）強制久坐休息 {4} 分鐘",
+                interval,
+                duration,
+                interval * multiplier,
+                multiplier,
+                breakMinutes);
         }
 
         public AppSettings Clone()
@@ -122,6 +279,26 @@ namespace SleepEnforcer
             copy.ReminderMode = ReminderMode;
             copy.MusicVolumePercent = MusicVolumePercent;
             copy.AutoMuteOnLock = AutoMuteOnLock;
+
+            copy.SedentaryGuardEnabled = SedentaryGuardEnabled;
+            copy.WorkStartHour = WorkStartHour;
+            copy.WorkStartMinute = WorkStartMinute;
+            copy.WorkEndHour = WorkEndHour;
+            copy.WorkEndMinute = WorkEndMinute;
+            copy.WorkEnabledDays = new bool[7];
+            if (WorkEnabledDays != null && WorkEnabledDays.Length == 7)
+            {
+                Array.Copy(WorkEnabledDays, copy.WorkEnabledDays, 7);
+            }
+            else
+            {
+                copy.WorkEnabledDays = CreateDefaultWorkDays();
+            }
+            copy.EyeCareIntervalMinutes = EyeCareIntervalMinutes;
+            copy.EyeCareDurationSeconds = EyeCareDurationSeconds;
+            copy.SedentaryMultiplier = SedentaryMultiplier;
+            copy.SedentaryBreakMinutes = SedentaryBreakMinutes;
+
             return copy.Sanitize();
         }
 
@@ -162,6 +339,21 @@ namespace SleepEnforcer
                 MusicVolumePercent = DefaultMusicVolumePercent;
             }
 
+            if (WorkStartHour < 0 || WorkStartHour > 23) WorkStartHour = DefaultWorkStartHour;
+            if (WorkStartMinute < 0 || WorkStartMinute > 59) WorkStartMinute = DefaultWorkStartMinute;
+            if (WorkEndHour < 0 || WorkEndHour > 23) WorkEndHour = DefaultWorkEndHour;
+            if (WorkEndMinute < 0 || WorkEndMinute > 59) WorkEndMinute = DefaultWorkEndMinute;
+
+            if (WorkEnabledDays == null || WorkEnabledDays.Length != 7)
+            {
+                WorkEnabledDays = CreateDefaultWorkDays();
+            }
+
+            EyeCareIntervalMinutes = ClampInt(EyeCareIntervalMinutes, MinEyeCareIntervalMinutes, MaxEyeCareIntervalMinutes);
+            EyeCareDurationSeconds = ClampInt(EyeCareDurationSeconds, MinEyeCareDurationSeconds, MaxEyeCareDurationSeconds);
+            SedentaryMultiplier = ClampInt(SedentaryMultiplier, MinSedentaryMultiplier, MaxSedentaryMultiplier);
+            SedentaryBreakMinutes = ClampInt(SedentaryBreakMinutes, MinSedentaryBreakMinutes, MaxSedentaryBreakMinutes);
+
             return this;
         }
 
@@ -173,6 +365,16 @@ namespace SleepEnforcer
                 TimeSpan.FromMinutes(DurationMinutes),
                 EnabledDays,
                 ScheduleEnabled);
+        }
+
+        public WorkSchedulePolicy ToWorkSchedulePolicy()
+        {
+            Sanitize();
+            return new WorkSchedulePolicy(
+                new TimeSpan(WorkStartHour, WorkStartMinute, 0),
+                new TimeSpan(WorkEndHour, WorkEndMinute, 0),
+                WorkEnabledDays,
+                SedentaryGuardEnabled);
         }
 
         public string FormatWindowRange()

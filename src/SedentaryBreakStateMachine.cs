@@ -1,0 +1,588 @@
+using System;
+
+namespace SleepEnforcer
+{
+    /// <summary>
+    /// States for the workday dual-track sedentary break and eye-care state machine.
+    /// </summary>
+    public enum SedentaryGuardState
+    {
+        Disabled = 0,
+        OutsideWorkHours = 1,
+        Working = 2,
+        EyeCareBanner = 3,
+        PreBreakWarning = 4,
+        SedentaryBreakLock = 5,
+        PreviewEyeCare = 6,
+        TestSedentaryBreak = 7,
+        YieldedToNightLock = 8
+    }
+
+    /// <summary>
+    /// Outcome recorded when a 15-second sedentary break test finishes.
+    /// </summary>
+    public enum SedentaryTestOutcome
+    {
+        None = 0,
+        NaturalTimeout = 1,
+        EmergencyUnlocked = 2
+    }
+
+    /// <summary>
+    /// Immutable tick snapshot emitted by SedentaryBreakStateMachine for UI and controller rendering.
+    /// </summary>
+    public sealed class SedentaryTickSnapshot
+    {
+        public SedentaryGuardState State { get; private set; }
+        public SedentaryGuardState PreviousState { get; private set; }
+        public TimeSpan PhaseRemaining { get; private set; }
+        public TimeSpan TimeUntilNextCycle { get; private set; }
+        public TimeSpan TimeUntilNextSedentaryBreak { get; private set; }
+        public bool IsNextCycleSedentaryBreak { get; private set; }
+        public int CompletedEyeCycles { get; private set; }
+        public int SedentaryMultiplier { get; private set; }
+        public int SedentaryBreakMinutes { get; private set; }
+        public bool IsIdleResting { get; private set; }
+        public bool IsPreBreakBannerDismissed { get; private set; }
+
+        public bool ShouldShowBanner
+        {
+            get
+            {
+                return State == SedentaryGuardState.EyeCareBanner
+                    || State == SedentaryGuardState.PreviewEyeCare
+                    || (State == SedentaryGuardState.PreBreakWarning && !IsPreBreakBannerDismissed);
+            }
+        }
+
+        public bool ShouldShowOverlay
+        {
+            get
+            {
+                return State == SedentaryGuardState.SedentaryBreakLock
+                    || State == SedentaryGuardState.TestSedentaryBreak;
+            }
+        }
+
+        public bool IsTestOrPreview
+        {
+            get
+            {
+                return State == SedentaryGuardState.PreviewEyeCare
+                    || State == SedentaryGuardState.TestSedentaryBreak;
+            }
+        }
+
+        public SedentaryTickSnapshot(
+            SedentaryGuardState state,
+            SedentaryGuardState previousState,
+            TimeSpan phaseRemaining,
+            TimeSpan timeUntilNextCycle,
+            TimeSpan timeUntilNextSedentaryBreak,
+            bool isNextCycleSedentaryBreak,
+            int completedEyeCycles,
+            int sedentaryMultiplier,
+            int sedentaryBreakMinutes,
+            bool isIdleResting,
+            bool isPreBreakBannerDismissed)
+        {
+            State = state;
+            PreviousState = previousState;
+            PhaseRemaining = phaseRemaining;
+            TimeUntilNextCycle = timeUntilNextCycle;
+            TimeUntilNextSedentaryBreak = timeUntilNextSedentaryBreak;
+            IsNextCycleSedentaryBreak = isNextCycleSedentaryBreak;
+            CompletedEyeCycles = completedEyeCycles;
+            SedentaryMultiplier = sedentaryMultiplier;
+            SedentaryBreakMinutes = sedentaryBreakMinutes;
+            IsIdleResting = isIdleResting;
+            IsPreBreakBannerDismissed = isPreBreakBannerDismissed;
+        }
+    }
+
+    /// <summary>
+    /// Pure deterministic state machine governing workday eye-care banners, 30-second pre-break warnings,
+    /// integer-multiple sedentary breaks, idle/session-lock auto-reset, preview/test modes,
+    /// and strict yielding to night sleep lock.
+    /// </summary>
+    public sealed class SedentaryBreakStateMachine
+    {
+        public const int MinPreviewOrTestSeconds = 5;
+        public const int MaxPreviewOrTestSeconds = 60;
+        public const int DefaultEyeCarePreviewSeconds = 10;
+        public const int DefaultSedentaryTestSeconds = 15;
+
+        private AppSettings _settings;
+        private WorkSchedulePolicy _workPolicy;
+        private SedentaryGuardState _state;
+        private DateTime _lastLocalNow;
+        private DateTime _lastTickUtc;
+        private TimeSpan _workElapsed;
+        private int _completedEyeCycles;
+        private DateTime _phaseEndUtc;
+        private bool _isIdleResting;
+        private bool _preBreakBannerDismissed;
+        private SedentaryTestOutcome _lastCompletedTestOutcome;
+
+        public SedentaryGuardState State
+        {
+            get { return _state; }
+        }
+
+        public SedentaryTestOutcome LastCompletedTestOutcome
+        {
+            get { return _lastCompletedTestOutcome; }
+        }
+
+        public WorkSchedulePolicy WorkPolicy
+        {
+            get { return _workPolicy; }
+        }
+
+        public SedentaryBreakStateMachine(AppSettings settings, DateTime localNow, DateTime utcNow)
+        {
+            _settings = settings != null ? settings.Clone() : new AppSettings();
+            _workPolicy = _settings.ToWorkSchedulePolicy();
+            _lastLocalNow = localNow;
+            _lastTickUtc = utcNow;
+            _workElapsed = TimeSpan.Zero;
+            _completedEyeCycles = 0;
+            _phaseEndUtc = DateTime.MinValue;
+            _isIdleResting = false;
+            _preBreakBannerDismissed = false;
+            _lastCompletedTestOutcome = SedentaryTestOutcome.None;
+            _state = DetermineBaseState(localNow);
+        }
+
+        public void UpdateSettings(AppSettings settings, DateTime localNow, DateTime utcNow)
+        {
+            AppSettings next = settings != null ? settings.Clone() : new AppSettings();
+            bool keyParamsChanged =
+                next.EyeCareIntervalMinutes != _settings.EyeCareIntervalMinutes
+                || next.EyeCareDurationSeconds != _settings.EyeCareDurationSeconds
+                || next.SedentaryMultiplier != _settings.SedentaryMultiplier
+                || next.SedentaryBreakMinutes != _settings.SedentaryBreakMinutes;
+
+            _settings = next;
+            _workPolicy = _settings.ToWorkSchedulePolicy();
+            _lastLocalNow = localNow;
+            _lastTickUtc = utcNow;
+
+            if (_state == SedentaryGuardState.YieldedToNightLock)
+            {
+                return;
+            }
+
+            if (_state == SedentaryGuardState.PreviewEyeCare || _state == SedentaryGuardState.TestSedentaryBreak)
+            {
+                if (keyParamsChanged || !_settings.SedentaryGuardEnabled || !_workPolicy.IsWithinWorkWindow(localNow))
+                {
+                    ResetWorkCycleState();
+                }
+                return;
+            }
+
+            if (!_settings.SedentaryGuardEnabled)
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.Disabled;
+                return;
+            }
+
+            if (!_workPolicy.IsWithinWorkWindow(localNow))
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.OutsideWorkHours;
+                return;
+            }
+
+            if (_state == SedentaryGuardState.Disabled
+                || _state == SedentaryGuardState.OutsideWorkHours
+                || keyParamsChanged)
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.Working;
+            }
+        }
+
+        public bool StartEyeCarePreview(DateTime utcNow, int durationSeconds)
+        {
+            if (_state == SedentaryGuardState.YieldedToNightLock
+                || _state == SedentaryGuardState.SedentaryBreakLock
+                || _state == SedentaryGuardState.TestSedentaryBreak)
+            {
+                return false;
+            }
+
+            int clamped = ClampPreviewOrTestSeconds(durationSeconds);
+            _phaseEndUtc = utcNow.AddSeconds(clamped);
+            _lastTickUtc = utcNow;
+            _state = SedentaryGuardState.PreviewEyeCare;
+            return true;
+        }
+
+        public bool StartEyeCarePreview(DateTime utcNow)
+        {
+            return StartEyeCarePreview(utcNow, DefaultEyeCarePreviewSeconds);
+        }
+
+        public bool StartSedentaryBreakTest(DateTime utcNow, int durationSeconds)
+        {
+            if (_state == SedentaryGuardState.YieldedToNightLock
+                || _state == SedentaryGuardState.SedentaryBreakLock)
+            {
+                return false;
+            }
+
+            int clamped = ClampPreviewOrTestSeconds(durationSeconds);
+            _lastCompletedTestOutcome = SedentaryTestOutcome.None;
+            _phaseEndUtc = utcNow.AddSeconds(clamped);
+            _lastTickUtc = utcNow;
+            _state = SedentaryGuardState.TestSedentaryBreak;
+            return true;
+        }
+
+        public bool StartSedentaryBreakTest(DateTime utcNow)
+        {
+            return StartSedentaryBreakTest(utcNow, DefaultSedentaryTestSeconds);
+        }
+
+        public void DismissCurrentBanner(DateTime utcNow)
+        {
+            if (_state == SedentaryGuardState.EyeCareBanner)
+            {
+                _completedEyeCycles++;
+                _workElapsed = TimeSpan.Zero;
+                _preBreakBannerDismissed = false;
+                _state = SedentaryGuardState.Working;
+                _lastTickUtc = utcNow;
+            }
+            else if (_state == SedentaryGuardState.PreviewEyeCare)
+            {
+                _state = DetermineBaseState(_lastLocalNow);
+                _lastTickUtc = utcNow;
+            }
+            else if (_state == SedentaryGuardState.PreBreakWarning)
+            {
+                // Hiding the 30-second warning banner NEVER skips the upcoming sedentary break.
+                _preBreakBannerDismissed = true;
+            }
+        }
+
+        public void DismissCurrentBanner()
+        {
+            DismissCurrentBanner(_lastTickUtc);
+        }
+
+        public void CompleteEmergencyUnlock(DateTime utcNow)
+        {
+            if (_state == SedentaryGuardState.SedentaryBreakLock)
+            {
+                ResetWorkCycleState();
+                _state = DetermineBaseState(_lastLocalNow);
+                _lastTickUtc = utcNow;
+            }
+            else if (_state == SedentaryGuardState.TestSedentaryBreak)
+            {
+                _lastCompletedTestOutcome = SedentaryTestOutcome.EmergencyUnlocked;
+                _state = DetermineBaseState(_lastLocalNow);
+                _lastTickUtc = utcNow;
+            }
+        }
+
+        public void OnSessionLockOrResume(DateTime utcNow)
+        {
+            if (_state == SedentaryGuardState.Working
+                || _state == SedentaryGuardState.EyeCareBanner
+                || _state == SedentaryGuardState.PreBreakWarning)
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.Working;
+                _lastTickUtc = utcNow;
+            }
+            // Note: SedentaryBreakLock intentionally does NOT cancel on session lock/resume
+            // to prevent bypassing a break via Ctrl+Alt+Del -> Lock.
+        }
+
+        public SedentaryTickSnapshot Tick(DateTime localNow, DateTime utcNow, TimeSpan idleDuration, bool isNightLockActive)
+        {
+            SedentaryGuardState previousState = _state;
+            TimeSpan delta = utcNow - _lastTickUtc;
+            if (delta < TimeSpan.Zero)
+            {
+                delta = TimeSpan.Zero;
+            }
+
+            _lastLocalNow = localNow;
+            _lastTickUtc = utcNow;
+
+            TimeSpan idleResetThreshold = TimeSpan.FromMinutes(_settings.SedentaryBreakMinutes);
+
+            // Priority 1: Night sleep lock ALWAYS takes absolute precedence.
+            if (isNightLockActive)
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.YieldedToNightLock;
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Leaving YieldedToNightLock: re-evaluate cleanly from zero.
+            if (_state == SedentaryGuardState.YieldedToNightLock)
+            {
+                ResetWorkCycleState();
+                _state = DetermineBaseState(localNow);
+                if (_state == SedentaryGuardState.Working && idleDuration >= idleResetThreshold)
+                {
+                    _isIdleResting = true;
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Preview and test modes operate independently of work toggle/window (under night-lock priority).
+            if (_state == SedentaryGuardState.PreviewEyeCare)
+            {
+                if (utcNow >= _phaseEndUtc)
+                {
+                    _state = DetermineBaseState(localNow);
+                    if (_state != SedentaryGuardState.Working)
+                    {
+                        ResetWorkCycleState();
+                    }
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            if (_state == SedentaryGuardState.TestSedentaryBreak)
+            {
+                if (utcNow >= _phaseEndUtc)
+                {
+                    _lastCompletedTestOutcome = SedentaryTestOutcome.NaturalTimeout;
+                    _state = DetermineBaseState(localNow);
+                    if (_state != SedentaryGuardState.Working)
+                    {
+                        ResetWorkCycleState();
+                    }
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Master toggle disabled.
+            if (!_settings.SedentaryGuardEnabled)
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.Disabled;
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Outside configured work window (also releases an active sedentary break at end of shift).
+            if (!_workPolicy.IsWithinWorkWindow(localNow))
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.OutsideWorkHours;
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Entering work hours from Disabled or OutsideWorkHours: start fresh from zero.
+            if (_state == SedentaryGuardState.Disabled || _state == SedentaryGuardState.OutsideWorkHours)
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.Working;
+                if (idleDuration >= idleResetThreshold)
+                {
+                    _isIdleResting = true;
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Active sedentary break lock runs strictly against wall-clock _phaseEndUtc.
+            if (_state == SedentaryGuardState.SedentaryBreakLock)
+            {
+                if (utcNow >= _phaseEndUtc)
+                {
+                    ResetWorkCycleState();
+                    _state = SedentaryGuardState.Working;
+                    if (idleDuration >= idleResetThreshold)
+                    {
+                        _isIdleResting = true;
+                    }
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Remaining states: Working, EyeCareBanner, PreBreakWarning.
+            bool isIdleTimeout = idleDuration >= idleResetThreshold;
+            bool isLargeJump = delta >= idleResetThreshold;
+
+            if (isIdleTimeout || isLargeJump)
+            {
+                ResetWorkCycleState();
+                _state = SedentaryGuardState.Working;
+                _isIdleResting = isIdleTimeout;
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // User just returned from idle rest: clear latch and begin fresh from 00:00.
+            if (_isIdleResting)
+            {
+                _isIdleResting = false;
+                _workElapsed = TimeSpan.Zero;
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            if (_state == SedentaryGuardState.EyeCareBanner)
+            {
+                if (utcNow >= _phaseEndUtc)
+                {
+                    _completedEyeCycles++;
+                    _workElapsed = TimeSpan.Zero;
+                    _preBreakBannerDismissed = false;
+                    _state = SedentaryGuardState.Working;
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            TimeSpan cycleDuration = TimeSpan.FromMinutes(_settings.EyeCareIntervalMinutes);
+
+            if (_state == SedentaryGuardState.Working)
+            {
+                _workElapsed = _workElapsed.Add(delta);
+                bool isNextBigBreak = (_completedEyeCycles + 1 >= _settings.SedentaryMultiplier);
+                TimeSpan remainingInCycle = cycleDuration - _workElapsed;
+
+                if (remainingInCycle <= TimeSpan.Zero)
+                {
+                    if (isNextBigBreak)
+                    {
+                        _state = SedentaryGuardState.SedentaryBreakLock;
+                        _phaseEndUtc = utcNow.AddMinutes(_settings.SedentaryBreakMinutes);
+                        _preBreakBannerDismissed = false;
+                    }
+                    else
+                    {
+                        _state = SedentaryGuardState.EyeCareBanner;
+                        _phaseEndUtc = utcNow.AddSeconds(_settings.EyeCareDurationSeconds);
+                        _preBreakBannerDismissed = false;
+                    }
+                }
+                else if (isNextBigBreak && remainingInCycle <= TimeSpan.FromSeconds(AppSettings.PreBreakWarningSeconds))
+                {
+                    _state = SedentaryGuardState.PreBreakWarning;
+                    _preBreakBannerDismissed = false;
+                }
+
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            if (_state == SedentaryGuardState.PreBreakWarning)
+            {
+                _workElapsed = _workElapsed.Add(delta);
+                if (_workElapsed >= cycleDuration)
+                {
+                    _state = SedentaryGuardState.SedentaryBreakLock;
+                    _phaseEndUtc = utcNow.AddMinutes(_settings.SedentaryBreakMinutes);
+                    _preBreakBannerDismissed = false;
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            return BuildSnapshot(previousState, utcNow);
+        }
+
+        private SedentaryGuardState DetermineBaseState(DateTime localNow)
+        {
+            if (!_settings.SedentaryGuardEnabled)
+            {
+                return SedentaryGuardState.Disabled;
+            }
+
+            return _workPolicy.IsWithinWorkWindow(localNow)
+                ? SedentaryGuardState.Working
+                : SedentaryGuardState.OutsideWorkHours;
+        }
+
+        private void ResetWorkCycleState()
+        {
+            _workElapsed = TimeSpan.Zero;
+            _completedEyeCycles = 0;
+            _isIdleResting = false;
+            _preBreakBannerDismissed = false;
+        }
+
+        private static int ClampPreviewOrTestSeconds(int seconds)
+        {
+            if (seconds < MinPreviewOrTestSeconds) return MinPreviewOrTestSeconds;
+            if (seconds > MaxPreviewOrTestSeconds) return MaxPreviewOrTestSeconds;
+            return seconds;
+        }
+
+        private SedentaryTickSnapshot BuildSnapshot(SedentaryGuardState previousState, DateTime utcNow)
+        {
+            TimeSpan cycleDuration = TimeSpan.FromMinutes(_settings.EyeCareIntervalMinutes);
+            bool isNextBigBreak = (_completedEyeCycles + 1 >= _settings.SedentaryMultiplier);
+
+            TimeSpan phaseRemaining = TimeSpan.Zero;
+            TimeSpan timeUntilNextCycle = TimeSpan.Zero;
+            TimeSpan timeUntilNextSedentary = TimeSpan.Zero;
+
+            switch (_state)
+            {
+                case SedentaryGuardState.EyeCareBanner:
+                case SedentaryGuardState.SedentaryBreakLock:
+                case SedentaryGuardState.PreviewEyeCare:
+                case SedentaryGuardState.TestSedentaryBreak:
+                    phaseRemaining = _phaseEndUtc - utcNow;
+                    if (phaseRemaining < TimeSpan.Zero)
+                    {
+                        phaseRemaining = TimeSpan.Zero;
+                    }
+                    break;
+
+                case SedentaryGuardState.PreBreakWarning:
+                    {
+                        TimeSpan rem = cycleDuration - _workElapsed;
+                        if (rem < TimeSpan.Zero)
+                        {
+                            rem = TimeSpan.Zero;
+                        }
+                        phaseRemaining = rem;
+                        timeUntilNextCycle = rem;
+                        timeUntilNextSedentary = rem;
+                    }
+                    break;
+
+                case SedentaryGuardState.Working:
+                    {
+                        TimeSpan rem = cycleDuration - _workElapsed;
+                        if (rem < TimeSpan.Zero)
+                        {
+                            rem = TimeSpan.Zero;
+                        }
+                        timeUntilNextCycle = rem;
+                        int remainingFullCycles = _settings.SedentaryMultiplier - 1 - _completedEyeCycles;
+                        if (remainingFullCycles < 0)
+                        {
+                            remainingFullCycles = 0;
+                        }
+                        timeUntilNextSedentary = rem + TimeSpan.FromTicks(cycleDuration.Ticks * remainingFullCycles);
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+
+            return new SedentaryTickSnapshot(
+                _state,
+                previousState,
+                phaseRemaining,
+                timeUntilNextCycle,
+                timeUntilNextSedentary,
+                isNextBigBreak,
+                _completedEyeCycles,
+                _settings.SedentaryMultiplier,
+                _settings.SedentaryBreakMinutes,
+                _isIdleResting,
+                _preBreakBannerDismissed);
+        }
+    }
+}

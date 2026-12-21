@@ -40,5 +40,33 @@ namespace SleepEnforcer
                 primaryMonitorBounds.Width,
                 primaryMonitorBounds.Height);
         }
+
+        /// <summary>
+        /// Computes the bottom-center screen location inside the primary monitor's working area
+        /// (directly above the Windows taskbar, strictly away from the top-right window controls).
+        /// Cross-platform UI rule: Windows MUST NOT place banners in the top-right corner;
+        /// future macOS builds MUST NOT place banners in the top-left corner.
+        /// </summary>
+        public static Point CalculateBottomCenterBannerLocation(
+            Rectangle primaryWorkingArea,
+            Size bannerSize,
+            int bottomMarginPx)
+        {
+            int safeMargin = bottomMarginPx < 0 ? 0 : bottomMarginPx;
+            int x = primaryWorkingArea.Left + ((primaryWorkingArea.Width - bannerSize.Width) / 2);
+            int y = primaryWorkingArea.Bottom - bannerSize.Height - safeMargin;
+
+            if (x < primaryWorkingArea.Left)
+            {
+                x = primaryWorkingArea.Left;
+            }
+
+            if (y < primaryWorkingArea.Top)
+            {
+                y = primaryWorkingArea.Top;
+            }
+
+            return new Point(x, y);
+        }
     }
 }
