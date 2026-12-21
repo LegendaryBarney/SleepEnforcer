@@ -8,6 +8,7 @@ import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.engine.TriggerSource
 import com.sleepenforcer.android.platform.PermissionItemStatus
 import com.sleepenforcer.android.platform.PermissionSnapshot
+import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepGuardState
 import com.sleepenforcer.domain.SleepSettings
 import kotlinx.coroutines.delay
@@ -27,11 +28,14 @@ import java.time.LocalDateTime
 interface SleepEngineGateway {
     val runtimeSnapshot: StateFlow<LockRuntimeSnapshot>
     val settingsFlow: Flow<SleepSettings>
+    val isMelodyPreviewPlaying: StateFlow<Boolean>
     fun currentPermissionSnapshot(): PermissionSnapshot
     suspend fun saveSettings(settings: SleepSettings): LockRuntimeSnapshot
     suspend fun startTestLock(durationSeconds: Int): Boolean
     suspend fun evaluateNow(triggerSource: TriggerSource = TriggerSource.MANUAL_REFRESH): LockRuntimeSnapshot
     fun consumeTestCompletedEvent(eventId: Long)
+    fun startMelodyPreview(volumePercent: Int): Boolean
+    fun stopMelodyPreview()
 }
 
 /**
@@ -47,6 +51,9 @@ class CoordinatorSleepEngineGateway(
     override val settingsFlow: Flow<SleepSettings>
         get() = coordinator.settingsRepository.settingsFlow
 
+    override val isMelodyPreviewPlaying: StateFlow<Boolean>
+        get() = coordinator.isMelodyPreviewPlaying
+
     override fun currentPermissionSnapshot(): PermissionSnapshot =
         coordinator.currentPermissionSnapshot()
 
@@ -61,6 +68,13 @@ class CoordinatorSleepEngineGateway(
 
     override fun consumeTestCompletedEvent(eventId: Long) {
         coordinator.consumeTestCompletedEvent(eventId)
+    }
+
+    override fun startMelodyPreview(volumePercent: Int): Boolean =
+        coordinator.startMelodyPreview(volumePercent)
+
+    override fun stopMelodyPreview() {
+        coordinator.stopMelodyPreview()
     }
 }
 
@@ -91,7 +105,8 @@ data class MainUiState(
     val pendingTestCompletedEventId: Long = 0L,
     val snackbarMessage: String? = null,
     val nowLocal: LocalDateTime = LocalDateTime.now(),
-    val isSaving: Boolean = false
+    val isSaving: Boolean = false,
+    val isMelodyPreviewPlaying: Boolean = false
 ) {
     /**
      * 當輸入欄空白或數值超出 5～480 分鐘合法範圍時為 true，提供即時友善提示。
@@ -129,7 +144,8 @@ class MainViewModel(
         MainUiState(
             runtimeSnapshot = gateway.runtimeSnapshot.value,
             permissionSnapshot = gateway.currentPermissionSnapshot(),
-            nowLocal = nowProvider()
+            nowLocal = nowProvider(),
+            isMelodyPreviewPlaying = gateway.isMelodyPreviewPlaying.value
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -137,8 +153,19 @@ class MainViewModel(
     init {
         observeSettings()
         observeRuntimeSnapshot()
+        observeMelodyPreview()
         if (startClockTicker) {
             startClockUpdates()
+        }
+    }
+
+    private fun observeMelodyPreview() {
+        viewModelScope.launch {
+            gateway.isMelodyPreviewPlaying.collect { playing ->
+                _uiState.update { current ->
+                    current.copy(isMelodyPreviewPlaying = playing)
+                }
+            }
         }
     }
 
@@ -308,6 +335,43 @@ class MainViewModel(
         updateDraft { it.copy(reminderMessage = singleLine) }
     }
 
+    fun onReminderModeSelected(mode: ReminderMode) {
+        updateDraft { it.copy(reminderMode = mode) }
+    }
+
+    fun onMusicVolumeChanged(volumePercent: Int) {
+        val clamped = volumePercent.coerceIn(
+            SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
+            SleepSettings.MAX_MUSIC_VOLUME_PERCENT
+        )
+        updateDraft { it.copy(musicVolumePercent = clamped) }
+    }
+
+    fun onAutoMuteOnLockChanged(enabled: Boolean) {
+        updateDraft { it.copy(autoMuteOnLock = enabled) }
+    }
+
+    fun onToggleMelodyPreview() {
+        if (_uiState.value.isMelodyPreviewPlaying || gateway.isMelodyPreviewPlaying.value) {
+            gateway.stopMelodyPreview()
+            return
+        }
+        val volume = _uiState.value.draftSettings.musicVolumePercent.coerceIn(
+            SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
+            SleepSettings.MAX_MUSIC_VOLUME_PERCENT
+        )
+        val started = gateway.startMelodyPreview(volume)
+        if (!started) {
+            _uiState.update { current ->
+                current.copy(snackbarMessage = MSG_MELODY_PREVIEW_BLOCKED_IN_CALL)
+            }
+        }
+    }
+
+    fun onStopMelodyPreview() {
+        gateway.stopMelodyPreview()
+    }
+
     fun saveDraftSettings() {
         val snapshotState = _uiState.value
         val candidateDuration = snapshotState.durationInputText.toIntOrNull()
@@ -394,6 +458,8 @@ class MainViewModel(
             return
         }
 
+        gateway.stopMelodyPreview()
+
         val testSeconds = _uiState.value.selectedTestSeconds
         _uiState.update {
             it.copy(
@@ -431,6 +497,11 @@ class MainViewModel(
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    override fun onCleared() {
+        gateway.stopMelodyPreview()
+        super.onCleared()
+    }
+
     private fun updateDraft(transform: (SleepSettings) -> SleepSettings) {
         _uiState.update { current ->
             val updatedDraft = transform(current.draftSettings)
@@ -460,6 +531,8 @@ class MainViewModel(
         const val MSG_SETTINGS_SAVED = "排程已儲存並更新提醒"
         const val MSG_CANNOT_TEST_DURING_SCHEDULED_LOCK =
             "目前正處於正式睡眠鎖定時段中，無法啟動測試模式"
+        const val MSG_MELODY_PREVIEW_BLOCKED_IN_CALL =
+            "目前正在通話或來電中，暫停播放試聽音樂"
 
         fun factory(coordinator: SleepEngineCoordinator): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {

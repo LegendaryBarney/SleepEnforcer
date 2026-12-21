@@ -21,7 +21,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -37,6 +39,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -58,9 +62,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sleepenforcer.android.ui.theme.SleepColors
+import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepSettings
 import java.time.DayOfWeek
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * 睡眠排程設定卡：
@@ -80,6 +86,7 @@ fun ScheduleConfigCard(
     isDurationOutOfRange: Boolean,
     hasUnsavedChanges: Boolean,
     isSaving: Boolean,
+    isMelodyPreviewPlaying: Boolean,
     onScheduleEnabledChanged: (Boolean) -> Unit,
     onStartTimeChanged: (hour: Int, minute: Int) -> Unit,
     onDurationPresetSelected: (Int) -> Unit,
@@ -88,6 +95,10 @@ fun ScheduleConfigCard(
     onSelectEveryDay: () -> Unit,
     onSelectWeekdays: () -> Unit,
     onPreWarningSelected: (Int) -> Unit,
+    onReminderModeSelected: (ReminderMode) -> Unit,
+    onMusicVolumeChanged: (Int) -> Unit,
+    onAutoMuteOnLockChanged: (Boolean) -> Unit,
+    onToggleMelodyPreview: () -> Unit,
     onReminderMessageChanged: (String) -> Unit,
     onSaveClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -366,9 +377,9 @@ fun ScheduleConfigCard(
             HorizontalDivider(color = SleepColors.CardBorder)
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 5. 睡前預警
+            // 5. 睡前預警與音訊體驗
             Text(
-                text = "睡前預警通知",
+                text = "睡前預警時機",
                 style = MaterialTheme.typography.titleMedium,
                 color = SleepColors.TextPrimary
             )
@@ -393,6 +404,195 @@ fun ScheduleConfigCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = SleepColors.TextSecondary
             )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 5b. 提醒方式（僅舒眠音樂 / 音樂＋通知 / 僅畫面通知）
+            Text(
+                text = "睡前提醒方式",
+                style = MaterialTheme.typography.titleMedium,
+                color = SleepColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = draftSettings.reminderMode == ReminderMode.AudioOnly,
+                    onClick = { onReminderModeSelected(ReminderMode.AudioOnly) },
+                    label = { Text("僅舒眠音樂（不彈通知）") },
+                    colors = sleepFilterChipColors()
+                )
+                FilterChip(
+                    selected = draftSettings.reminderMode == ReminderMode.AudioAndNotification,
+                    onClick = { onReminderModeSelected(ReminderMode.AudioAndNotification) },
+                    label = { Text("音樂 ＋ 通知") },
+                    colors = sleepFilterChipColors()
+                )
+                FilterChip(
+                    selected = draftSettings.reminderMode == ReminderMode.NotificationOnly,
+                    onClick = { onReminderModeSelected(ReminderMode.NotificationOnly) },
+                    label = { Text("僅畫面通知") },
+                    colors = sleepFilterChipColors()
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = when {
+                    draftSettings.preWarningMinutes <= 0 ->
+                        "已關閉睡前預警，不會播放旋律或發送通知"
+                    draftSettings.reminderMode == ReminderMode.AudioOnly ->
+                        "不彈畫面通知，以輕柔旋律提醒準備就寢"
+                    draftSettings.reminderMode == ReminderMode.AudioAndNotification ->
+                        "同時播放輕柔舒眠旋律並發送系統畫面通知"
+                    else ->
+                        "僅發送系統畫面通知，完全不出聲"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = SleepColors.TextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 5c. 舒眠音樂音量與即時試聽
+            val clampedVolume = draftSettings.musicVolumePercent.coerceIn(
+                SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
+                SleepSettings.MAX_MUSIC_VOLUME_PERCENT
+            )
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = SleepColors.InputSurface,
+                border = BorderStroke(1.dp, SleepColors.CardBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "舒眠音樂音量",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SleepColors.TextPrimary
+                        )
+                        Text(
+                            text = "$clampedVolume%",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = SleepColors.Indigo
+                        )
+                    }
+                    Slider(
+                        value = clampedVolume.toFloat(),
+                        onValueChange = { rawValue ->
+                            onMusicVolumeChanged(
+                                rawValue.roundToInt().coerceIn(
+                                    SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
+                                    SleepSettings.MAX_MUSIC_VOLUME_PERCENT
+                                )
+                            )
+                        },
+                        valueRange = SleepSettings.MIN_MUSIC_VOLUME_PERCENT.toFloat()..
+                            SleepSettings.MAX_MUSIC_VOLUME_PERCENT.toFloat(),
+                        steps = 17,
+                        colors = SliderDefaults.colors(
+                            thumbColor = SleepColors.Indigo,
+                            activeTrackColor = SleepColors.Indigo,
+                            inactiveTrackColor = SleepColors.CardBorder,
+                            activeTickColor = SleepColors.IndigoContainer,
+                            inactiveTickColor = SleepColors.TextMuted.copy(alpha = 0.4f)
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = onToggleMelodyPreview,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (isMelodyPreviewPlaying) SleepColors.Amber else SleepColors.Indigo
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (isMelodyPreviewPlaying) {
+                                SleepColors.AmberContainer
+                            } else {
+                                SleepColors.IndigoContainer
+                            },
+                            contentColor = if (isMelodyPreviewPlaying) {
+                                SleepColors.Amber
+                            } else {
+                                SleepColors.TextPrimary
+                            }
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (isMelodyPreviewPlaying) {
+                                Icons.Rounded.Close
+                            } else {
+                                Icons.Rounded.PlayArrow
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isMelodyPreviewPlaying) "停止試聽" else "試聽舒眠音樂",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 5d. 鎖定時自動靜音開關
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = SleepColors.InputSurface,
+                border = BorderStroke(1.dp, SleepColors.CardBorder)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "鎖定時自動靜音",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SleepColors.TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "僅靜音媒體聲道，結束後自動恢復原音量；絕不影響來電鈴聲與鬧鐘",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SleepColors.TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Switch(
+                        checked = draftSettings.autoMuteOnLock,
+                        onCheckedChange = onAutoMuteOnLockChanged,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = SleepColors.Background,
+                            checkedTrackColor = SleepColors.Emerald,
+                            uncheckedThumbColor = SleepColors.TextSecondary,
+                            uncheckedTrackColor = SleepColors.CardSurface,
+                            uncheckedBorderColor = SleepColors.CardBorder
+                        )
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(18.dp))
 

@@ -71,7 +71,7 @@ fun SafeTestCard(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "免等半夜，立即驗證黑屏鎖定、防切出與倒數自動歸還（來電與鬧鐘不受影響）",
+                text = "免等半夜，立即驗證黑屏鎖定、防切出與倒數自動歸還（若已開啟鎖屏自動靜音，將一併驗證暫時靜音媒體聲道並於結束後自動恢復原音量，來電與鬧鐘完全不受影響）",
                 style = MaterialTheme.typography.bodyMedium,
                 color = SleepColors.TextSecondary
             )
@@ -237,7 +237,7 @@ fun TestConfirmDialog(
         },
         text = {
             Text(
-                text = "測試期間將進入全螢幕黑屏並攔截切換其他 App，倒數歸零後自動歸還手機控制權；來電、緊急撥號與系統鬧鐘不受影響。",
+                text = "測試期間將進入全螢幕黑屏並攔截切換其他 App，倒數歸零後自動歸還手機控制權（若已開啟鎖屏自動靜音，測試期間將暫時靜音媒體並於結束後自動恢復原音量；來電、緊急撥號與系統鬧鐘完全不受影響）。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = SleepColors.TextSecondary
             )
@@ -291,7 +291,7 @@ fun TestCompletedDialog(
         },
         text = {
             Text(
-                text = "霸屏測試已結束！手機操作控制權已完整歸還，請確認返回、切換與觸控皆恢復正常。",
+                text = "霸屏測試已結束！手機操作控制權已完整歸還（若已開啟自動靜音，媒體音量已自動恢復為原本設定；來電與鬧鐘完全不受影響），請確認返回、切換與觸控皆恢復正常。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = SleepColors.TextSecondary
             )

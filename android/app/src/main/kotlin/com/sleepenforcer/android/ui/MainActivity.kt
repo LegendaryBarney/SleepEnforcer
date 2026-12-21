@@ -47,6 +47,7 @@ import com.sleepenforcer.android.ui.components.TestCompletedDialog
 import com.sleepenforcer.android.ui.components.TestConfirmDialog
 import com.sleepenforcer.android.ui.theme.SleepColors
 import com.sleepenforcer.android.ui.theme.SleepEnforcerTheme
+import com.sleepenforcer.domain.ReminderMode
 
 /**
  * SleepEnforcer Android 主設定與權限檢核畫面。
@@ -93,6 +94,10 @@ class MainActivity : ComponentActivity() {
                     viewModel.refreshPermissionsAndState()
                 }
 
+                LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+                    viewModel.onStopMelodyPreview()
+                }
+
                 MainScreen(
                     uiState = uiState,
                     onRequestPermission = ::handlePermissionRequest,
@@ -104,6 +109,10 @@ class MainActivity : ComponentActivity() {
                     onSelectEveryDay = viewModel::onSelectEveryDay,
                     onSelectWeekdays = viewModel::onSelectWeekdays,
                     onPreWarningSelected = viewModel::onPreWarningSelected,
+                    onReminderModeSelected = viewModel::onReminderModeSelected,
+                    onMusicVolumeChanged = viewModel::onMusicVolumeChanged,
+                    onAutoMuteOnLockChanged = viewModel::onAutoMuteOnLockChanged,
+                    onToggleMelodyPreview = viewModel::onToggleMelodyPreview,
                     onReminderMessageChanged = viewModel::onReminderMessageChanged,
                     onSaveClick = viewModel::saveDraftSettings,
                     onSelectTestSeconds = viewModel::onSelectTestSeconds,
@@ -142,6 +151,10 @@ fun MainScreen(
     onSelectEveryDay: () -> Unit,
     onSelectWeekdays: () -> Unit,
     onPreWarningSelected: (Int) -> Unit,
+    onReminderModeSelected: (ReminderMode) -> Unit,
+    onMusicVolumeChanged: (Int) -> Unit,
+    onAutoMuteOnLockChanged: (Boolean) -> Unit,
+    onToggleMelodyPreview: () -> Unit,
     onReminderMessageChanged: (String) -> Unit,
     onSaveClick: () -> Unit,
     onSelectTestSeconds: (Int) -> Unit,
@@ -206,6 +219,7 @@ fun MainScreen(
                     isDurationOutOfRange = uiState.isDurationInputOutOfRange,
                     hasUnsavedChanges = uiState.hasUnsavedChanges,
                     isSaving = uiState.isSaving,
+                    isMelodyPreviewPlaying = uiState.isMelodyPreviewPlaying,
                     onScheduleEnabledChanged = onScheduleEnabledChanged,
                     onStartTimeChanged = onStartTimeChanged,
                     onDurationPresetSelected = onDurationPresetSelected,
@@ -214,6 +228,10 @@ fun MainScreen(
                     onSelectEveryDay = onSelectEveryDay,
                     onSelectWeekdays = onSelectWeekdays,
                     onPreWarningSelected = onPreWarningSelected,
+                    onReminderModeSelected = onReminderModeSelected,
+                    onMusicVolumeChanged = onMusicVolumeChanged,
+                    onAutoMuteOnLockChanged = onAutoMuteOnLockChanged,
+                    onToggleMelodyPreview = onToggleMelodyPreview,
                     onReminderMessageChanged = onReminderMessageChanged,
                     onSaveClick = onSaveClick
                 )

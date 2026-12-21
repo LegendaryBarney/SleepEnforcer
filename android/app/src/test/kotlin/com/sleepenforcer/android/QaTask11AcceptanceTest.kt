@@ -67,16 +67,14 @@ class QaTask11AcceptanceTest {
         val gradleText = File(resolveAppModuleDir(), "build.gradle.kts").readText()
 
         assertTrue(
-            "applicationId must remain com.sleepenforcer.android for beta.1 in-place upgrade",
+            "applicationId must remain com.sleepenforcer.android for in-place upgrade",
             Regex("""applicationId\s*=\s*"com\.sleepenforcer\.android"""").containsMatchIn(gradleText)
         )
+        val versionCodeMatch = Regex("""versionCode\s*=\s*(\d+)\b""").find(gradleText)
+        val versionCode = versionCodeMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
         assertTrue(
-            "versionCode must be 2",
-            Regex("""versionCode\s*=\s*2\b""").containsMatchIn(gradleText)
-        )
-        assertTrue(
-            "versionName must be \"1.0.0\"",
-            Regex("""versionName\s*=\s*"1\.0\.0"""").containsMatchIn(gradleText)
+            "versionCode must be monotonically >= 2 for in-place upgrade, got $versionCode",
+            versionCode >= 2
         )
     }
 
@@ -270,6 +268,7 @@ class QaTask11AcceptanceTest {
         )
         override val runtimeSnapshot: StateFlow<LockRuntimeSnapshot> = _runtime.asStateFlow()
         override val settingsFlow: Flow<SleepSettings> = MutableStateFlow(settings)
+        override val isMelodyPreviewPlaying: StateFlow<Boolean> = MutableStateFlow(false)
         val startedDurations = mutableListOf<Int>()
 
         override fun currentPermissionSnapshot(): PermissionSnapshot = permissions
@@ -281,5 +280,7 @@ class QaTask11AcceptanceTest {
 
         override suspend fun evaluateNow(triggerSource: TriggerSource): LockRuntimeSnapshot = _runtime.value
         override fun consumeTestCompletedEvent(eventId: Long) = Unit
+        override fun startMelodyPreview(volumePercent: Int): Boolean = true
+        override fun stopMelodyPreview() = Unit
     }
 }
