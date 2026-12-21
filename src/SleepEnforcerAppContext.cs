@@ -20,6 +20,8 @@ namespace SleepEnforcer
         private AppSettings _settings;
         private SchedulePolicy _schedulePolicy;
         private readonly LockSessionController _lockController;
+        private readonly SedentaryBreakStateMachine _sedentaryStateMachine;
+        private readonly SedentaryBreakController _sedentaryController;
         private readonly ISleepMelodyPlayer _melodyPlayer;
         private readonly WindowsMuteGuard _muteGuard;
         private readonly NotifyIcon _notifyIcon;
@@ -27,6 +29,7 @@ namespace SleepEnforcer
         private readonly ToolStripMenuItem _openSettingsMenuItem;
         private readonly ToolStripMenuItem _scheduleMenuItem;
         private readonly ToolStripMenuItem _statusMenuItem;
+        private readonly ToolStripMenuItem _workGuardStatusMenuItem;
         private readonly ToolStripMenuItem _autoStartMenuItem;
         private readonly Icon _standbyIcon;
         private readonly Icon _lockedIcon;
@@ -36,6 +39,7 @@ namespace SleepEnforcer
         private readonly RegisteredWaitHandle _signalRegistration;
 
         private SettingsForm _settingsForm;
+        private SedentaryTickSnapshot _lastSedentarySnapshot;
         private DateTime? _testLockEndUtc;
         private DateTime _lastPrimaryWarningForStart = DateTime.MinValue;
         private DateTime _lastOneMinuteWarningForStart = DateTime.MinValue;
@@ -51,6 +55,10 @@ namespace SleepEnforcer
             _settings = initialSettings.Clone();
             _schedulePolicy = _settings.ToSchedulePolicy();
             _lockController = new LockSessionController();
+            _sedentaryStateMachine = new SedentaryBreakStateMachine(_settings, DateTime.Now, DateTime.UtcNow);
+            _sedentaryController = new SedentaryBreakController();
+            _sedentaryController.BannerDismissRequested += OnSedentaryBannerDismissed;
+            _sedentaryController.EmergencyUnlockCompleted += HandleSedentaryEmergencyUnlock;
             _melodyPlayer = new WindowsSleepMelodyPlayer();
             _muteGuard = new WindowsMuteGuard();
             _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
@@ -78,6 +86,9 @@ namespace SleepEnforcer
             _statusMenuItem = new ToolStripMenuItem("狀態：初始化中...");
             _statusMenuItem.Enabled = false;
 
+            _workGuardStatusMenuItem = new ToolStripMenuItem("工作護眼：初始化中...");
+            _workGuardStatusMenuItem.Enabled = false;
+
             _autoStartMenuItem = new ToolStripMenuItem();
             _autoStartMenuItem.Enabled = false;
             UpdateAutoStartMenuLabel(autoStartOk);
@@ -87,6 +98,7 @@ namespace SleepEnforcer
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_scheduleMenuItem);
             _trayMenu.Items.Add(_statusMenuItem);
+            _trayMenu.Items.Add(_workGuardStatusMenuItem);
             _trayMenu.Items.Add(_autoStartMenuItem);
             _trayMenu.Opening += OnTrayMenuOpening;
 
@@ -120,7 +132,7 @@ namespace SleepEnforcer
             // Immediately check schedule on startup (cross-reboot protection during active window).
             EvaluateState();
 
-            if (openSettingsOnLaunch && !_lockController.IsLocked)
+            if (openSettingsOnLaunch && !_lockController.IsLocked && !_sedentaryController.IsOverlayActive)
             {
                 ShowSettingsWindow();
             }
@@ -149,7 +161,7 @@ namespace SleepEnforcer
 
         private void ShowSettingsWindow()
         {
-            if (_lockController.IsLocked)
+            if (_lockController.IsLocked || _sedentaryController.IsOverlayActive)
             {
                 return;
             }
@@ -186,6 +198,7 @@ namespace SleepEnforcer
         {
             _settings = updated.Clone();
             _schedulePolicy = _settings.ToSchedulePolicy();
+            _sedentaryStateMachine.UpdateSettings(_settings, DateTime.Now, DateTime.UtcNow);
             AppSettings.Save(_settings, _settingsPath);
 
             bool autoStartOk = AutoStartManager.SetEnabled(_settings.AutoStartEnabled);
@@ -199,12 +212,93 @@ namespace SleepEnforcer
             EvaluateState();
         }
 
+        internal void RequestEyeCarePreview(int durationSeconds)
+        {
+            if (_disposed || _lockController.IsLocked || _sedentaryController.IsOverlayActive)
+            {
+                return;
+            }
+
+            if (_sedentaryStateMachine.StartEyeCarePreview(DateTime.UtcNow, durationSeconds))
+            {
+                EvaluateState();
+            }
+        }
+
+        internal void RequestSedentaryBreakTest(int durationSeconds)
+        {
+            if (_disposed || _lockController.IsLocked || _sedentaryController.IsOverlayActive)
+            {
+                return;
+            }
+
+            if (_settingsForm != null && !_settingsForm.IsDisposed && _settingsForm.Visible)
+            {
+                _settingsForm.Hide();
+            }
+
+            _melodyPlayer.Stop();
+
+            if (_sedentaryStateMachine.StartSedentaryBreakTest(DateTime.UtcNow, durationSeconds))
+            {
+                EvaluateState();
+            }
+        }
+
+        private void OnSedentaryBannerDismissed()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _sedentaryStateMachine.DismissCurrentBanner(DateTime.UtcNow);
+            EvaluateState();
+        }
+
+        private void HandleSedentaryEmergencyUnlock()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            bool wasTest = (_sedentaryStateMachine.State == SedentaryGuardState.TestSedentaryBreak);
+            _sedentaryStateMachine.CompleteEmergencyUnlock(DateTime.UtcNow);
+            _sedentaryController.ForceReleaseAll();
+            EvaluateState();
+
+            if (wasTest)
+            {
+                ShowSedentaryTestCompletedFeedback(SedentaryTestOutcome.EmergencyUnlocked);
+            }
+        }
+
+        private void ShowSedentaryTestCompletedFeedback(SedentaryTestOutcome outcome)
+        {
+            ShowSettingsWindow();
+            string message = (outcome == SedentaryTestOutcome.EmergencyUnlocked)
+                ? "已透過長按 3 秒緊急解鎖結束久坐霸屏測試！\n\n背景運行中的程式與系統音量皆未被更動，鍵盤與桌面控制權已完整歸還。"
+                : "15 秒久坐霸屏測試已自然倒數結束！\n\n背景運行中的程式與系統音量皆未被更動，鍵盤與桌面控制權已自動完整歸還。";
+
+            MessageBox.Show(
+                _settingsForm,
+                message,
+                "SleepEnforcer 久坐霸屏測試完成",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+
         private void OnRequestTestLock(int durationSeconds, AppSettings previewSettings)
         {
             if (_lockController.IsLocked)
             {
                 return;
             }
+
+            // Night sleep lock ALWAYS preempts any active workday banner/overlay/hook first.
+            _lastSedentarySnapshot = _sedentaryStateMachine.Tick(DateTime.Now, DateTime.UtcNow, TimeSpan.Zero, true);
+            _sedentaryController.ForceReleaseAll();
 
             if (_settingsForm != null && !_settingsForm.IsDisposed && _settingsForm.Visible)
             {
@@ -237,28 +331,35 @@ namespace SleepEnforcer
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
+            if (e.Reason == SessionSwitchReason.SessionLock || e.Reason == SessionSwitchReason.SessionUnlock)
+            {
+                _sedentaryStateMachine.OnSessionLockOrResume(DateTime.UtcNow);
+            }
             EvaluateState();
         }
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode == PowerModes.Resume)
+            if (e.Mode == PowerModes.Suspend || e.Mode == PowerModes.Resume)
             {
+                _sedentaryStateMachine.OnSessionLockOrResume(DateTime.UtcNow);
                 EvaluateState();
             }
         }
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
         {
+            _sedentaryController.RefreshGeometry();
             EvaluateState();
         }
 
         private void OnTrayMenuOpening(object sender, CancelEventArgs e)
         {
-            _openSettingsMenuItem.Enabled = !_lockController.IsLocked;
+            _openSettingsMenuItem.Enabled = !_lockController.IsLocked && !_sedentaryController.IsOverlayActive;
             _scheduleMenuItem.Text = _settings.ScheduleEnabled
                 ? "排程：" + _settings.FormatWindowRange() + "（" + _settings.DurationMinutes + " 分鐘）"
                 : "排程：已暫停";
+            _workGuardStatusMenuItem.Text = FormatWorkGuardStatusLabel(_lastSedentarySnapshot);
 
             if (_testLockEndUtc.HasValue)
             {
@@ -294,40 +395,68 @@ namespace SleepEnforcer
             }
         }
 
+        private string FormatWorkGuardStatusLabel(SedentaryTickSnapshot snapshot)
+        {
+            if (snapshot == null)
+            {
+                return _settings.SedentaryGuardEnabled ? "工作護眼：待命中" : "工作護眼：已停用";
+            }
+
+            switch (snapshot.State)
+            {
+                case SedentaryGuardState.Disabled:
+                    return "工作護眼：已停用";
+                case SedentaryGuardState.OutsideWorkHours:
+                    return "工作護眼：非工作時段（" + _settings.FormatWorkWindowRange() + "）";
+                case SedentaryGuardState.YieldedToNightLock:
+                    return "工作護眼：夜間睡眠鎖優先中";
+                case SedentaryGuardState.Working:
+                    if (snapshot.IsIdleResting)
+                    {
+                        return "工作護眼：離座重置待命中";
+                    }
+                    if (snapshot.SedentaryMultiplier <= 1)
+                    {
+                        return "工作護眼：距久坐大休息 " + SchedulePolicy.FormatCountdown(snapshot.TimeUntilNextSedentaryBreak);
+                    }
+                    return string.Format(
+                        "工作護眼：距護眼 {0} ／ 久坐 {1}",
+                        SchedulePolicy.FormatCountdown(snapshot.TimeUntilNextCycle),
+                        SchedulePolicy.FormatCountdown(snapshot.TimeUntilNextSedentaryBreak));
+                case SedentaryGuardState.EyeCareBanner:
+                case SedentaryGuardState.PreviewEyeCare:
+                    return "工作護眼：護眼懸浮提示中（剩 " + SchedulePolicy.FormatCountdown(snapshot.PhaseRemaining) + "）";
+                case SedentaryGuardState.PreBreakWarning:
+                    return "工作護眼：久坐休息 30 秒預告中（剩 " + SchedulePolicy.FormatCountdown(snapshot.PhaseRemaining) + "）";
+                case SedentaryGuardState.SedentaryBreakLock:
+                case SedentaryGuardState.TestSedentaryBreak:
+                    return "工作護眼：久坐大休息中（剩 " + SchedulePolicy.FormatCountdown(snapshot.PhaseRemaining) + "）";
+                default:
+                    return "工作護眼：待命中";
+            }
+        }
+
         private void EvaluateState()
         {
-            // 1. Handle active short-duration Test Lock first
-            if (_testLockEndUtc.HasValue)
+            DateTime now = DateTime.Now;
+            DateTime utcNow = DateTime.UtcNow;
+
+            bool isNightTestActive = _testLockEndUtc.HasValue && (_testLockEndUtc.Value - utcNow) > TimeSpan.Zero;
+            TimeSpan nightRemaining = _schedulePolicy.GetRemainingLockDuration(now);
+            bool isNightLockActive = isNightTestActive || nightRemaining > TimeSpan.Zero;
+
+            // 1. Night sleep lock ALWAYS takes highest priority over workday sedentary/eye-care.
+            if (isNightLockActive)
             {
-                TimeSpan testRemaining = _testLockEndUtc.Value - DateTime.UtcNow;
-                if (testRemaining > TimeSpan.Zero)
+                _lastSedentarySnapshot = _sedentaryStateMachine.Tick(now, utcNow, TimeSpan.Zero, true);
+                _sedentaryController.ForceReleaseAll();
+
+                if (isNightTestActive)
                 {
-                    _lockController.TickWhileLocked(testRemaining);
+                    _lockController.TickWhileLocked(_testLockEndUtc.Value - utcNow);
                     return;
                 }
 
-                // Test lock finished -> release completely and notify user!
-                _testLockEndUtc = null;
-                _lockController.ExitLockMode();
-                _muteGuard.OnExitLock();
-                UpdateTrayVisuals(false);
-
-                ShowSettingsWindow();
-                MessageBox.Show(
-                    _settingsForm,
-                    "霸屏測試已結束！\n\n滑鼠游標、低階鍵盤與多螢幕控制權皆已完整歸還；若已開啟鎖屏自動靜音，系統音量亦已自動恢復原狀態，請確認操作是否一切正常。",
-                    "SleepEnforcer 測試完成",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
-                return;
-            }
-
-            // 2. Evaluate real scheduled lock window
-            DateTime now = DateTime.Now;
-            TimeSpan remaining = _schedulePolicy.GetRemainingLockDuration(now);
-
-            if (remaining > TimeSpan.Zero)
-            {
                 if (!_lockController.IsLocked)
                 {
                     if (_settingsForm != null && !_settingsForm.IsDisposed && _settingsForm.Visible)
@@ -342,31 +471,68 @@ namespace SleepEnforcer
                         _settings.FormatWindowRange());
 
                     _lockController.EnterLockMode(
-                        remaining,
+                        nightRemaining,
                         _settings.ReminderMessage,
                         subtitle,
                         false,
                         _settings.BlockControllerApps);
 
-                    _muteGuard.OnEnterLock(_settings.AutoMuteOnLock, DateTime.UtcNow.Add(remaining), false);
+                    _muteGuard.OnEnterLock(_settings.AutoMuteOnLock, utcNow.Add(nightRemaining), false);
 
                     UpdateTrayVisuals(true);
                 }
                 else
                 {
-                    _lockController.TickWhileLocked(remaining);
+                    _lockController.TickWhileLocked(nightRemaining);
                 }
+                return;
             }
-            else
-            {
-                if (_lockController.IsLocked)
-                {
-                    _lockController.ExitLockMode();
-                    _muteGuard.OnExitLock();
-                    UpdateTrayVisuals(false);
-                }
 
-                CheckPreLockNotifications(now);
+            // 2. Night test lock just finished -> release completely and notify user.
+            if (_testLockEndUtc.HasValue)
+            {
+                _testLockEndUtc = null;
+                _lockController.ExitLockMode();
+                _muteGuard.OnExitLock();
+
+                _lastSedentarySnapshot = _sedentaryStateMachine.Tick(now, utcNow, TimeSpan.Zero, false);
+                _sedentaryController.ApplySnapshot(_lastSedentarySnapshot);
+                UpdateTrayVisuals(false);
+
+                ShowSettingsWindow();
+                MessageBox.Show(
+                    _settingsForm,
+                    "霸屏測試已結束！\n\n滑鼠游標、低階鍵盤與多螢幕控制權皆已完整歸還；若已開啟鎖屏自動靜音，系統音量亦已自動恢復原狀態，請確認操作是否一切正常。",
+                    "SleepEnforcer 測試完成",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            // 3. Scheduled night lock just finished -> exit lock & restore audio.
+            if (_lockController.IsLocked)
+            {
+                _lockController.ExitLockMode();
+                _muteGuard.OnExitLock();
+            }
+
+            // 4. Bedtime pre-lock reminders (audio/notification).
+            CheckPreLockNotifications(now);
+
+            // 5. Evaluate workday sedentary break & eye-care state machine.
+            TimeSpan idleDuration = NativeMethods.GetIdleDuration();
+            SedentaryTickSnapshot snap = _sedentaryStateMachine.Tick(now, utcNow, idleDuration, false);
+            _lastSedentarySnapshot = snap;
+
+            bool testJustEnded = (snap.PreviousState == SedentaryGuardState.TestSedentaryBreak
+                && snap.State != SedentaryGuardState.TestSedentaryBreak);
+
+            _sedentaryController.ApplySnapshot(snap);
+            UpdateTrayVisuals(false);
+
+            if (testJustEnded)
+            {
+                ShowSedentaryTestCompletedFeedback(_sedentaryStateMachine.LastCompletedTestOutcome);
             }
         }
 
@@ -454,7 +620,12 @@ namespace SleepEnforcer
 
         private void UpdateTrayVisuals(bool isLocked)
         {
-            _notifyIcon.Icon = isLocked ? _lockedIcon : _standbyIcon;
+            bool isSedentaryOverlay = !isLocked && _sedentaryController.IsOverlayActive;
+            Icon targetIcon = (isLocked || isSedentaryOverlay) ? _lockedIcon : _standbyIcon;
+            if (_notifyIcon.Icon != targetIcon)
+            {
+                _notifyIcon.Icon = targetIcon;
+            }
 
             string tooltip;
             if (isLocked)
@@ -463,9 +634,21 @@ namespace SleepEnforcer
                     ? "SleepEnforcer — 霸屏測試中"
                     : "SleepEnforcer — 鎖定中 (" + _settings.FormatWindowRange() + ")";
             }
-            else if (!_settings.ScheduleEnabled)
+            else if (isSedentaryOverlay)
+            {
+                tooltip = "SleepEnforcer — 久坐大休息中（長按 3 秒可緊急解鎖）";
+            }
+            else if (!_settings.ScheduleEnabled && !_settings.SedentaryGuardEnabled)
             {
                 tooltip = "SleepEnforcer — 排程已暫停（雙擊開啟設定）";
+            }
+            else if (_settings.SedentaryGuardEnabled && _settings.ScheduleEnabled)
+            {
+                tooltip = "SleepEnforcer — 夜間與工作護眼守護中";
+            }
+            else if (_settings.SedentaryGuardEnabled)
+            {
+                tooltip = "SleepEnforcer — 工作護眼守護中 (" + _settings.FormatWorkWindowRange() + ")";
             }
             else
             {
@@ -477,7 +660,10 @@ namespace SleepEnforcer
             {
                 tooltip = tooltip.Substring(0, 63);
             }
-            _notifyIcon.Text = tooltip;
+            if (!string.Equals(_notifyIcon.Text, tooltip, StringComparison.Ordinal))
+            {
+                _notifyIcon.Text = tooltip;
+            }
         }
 
         private bool IsCurrentlyInScheduledLock()
@@ -494,6 +680,14 @@ namespace SleepEnforcer
 
         private void OnProcessExit(object sender, EventArgs e)
         {
+            try
+            {
+                _sedentaryController.ForceReleaseAll();
+            }
+            catch
+            {
+            }
+
             try
             {
                 _melodyPlayer.Stop();
@@ -533,6 +727,11 @@ namespace SleepEnforcer
                         _pollTimer.Stop();
                         _pollTimer.Dispose();
                     }
+
+                    _sedentaryController.BannerDismissRequested -= OnSedentaryBannerDismissed;
+                    _sedentaryController.EmergencyUnlockCompleted -= HandleSedentaryEmergencyUnlock;
+                    _sedentaryController.ForceReleaseAll();
+                    _sedentaryController.Dispose();
 
                     _melodyPlayer.Stop();
                     _melodyPlayer.Dispose();

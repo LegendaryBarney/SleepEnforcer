@@ -16,13 +16,19 @@ namespace SleepEnforcer
         public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_APPWINDOW = 0x00040000;
+        public const int WS_EX_NOACTIVATE = 0x08000000;
 
         // Window messages
+        public const int WM_MOUSEACTIVATE = 0x0021;
         public const int WM_GETMINMAXINFO = 0x0024;
         public const int WM_KEYDOWN = 0x0100;
         public const int WM_KEYUP = 0x0101;
         public const int WM_SYSKEYDOWN = 0x0104;
         public const int WM_SYSKEYUP = 0x0105;
+
+        // Mouse activation and ShowWindow commands
+        public const int MA_NOACTIVATE = 3;
+        public const int SW_SHOWNOACTIVATE = 4;
 
         // SetWindowPos constants
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
@@ -105,6 +111,13 @@ namespace SleepEnforcer
             public UIntPtr dwExtraInfo;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
         [DllImport("user32.dll")]
         public static extern int GetSystemMetrics(int nIndex);
 
@@ -174,6 +187,14 @@ namespace SleepEnforcer
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
         [DllImport("winmm.dll")]
         public static extern uint timeBeginPeriod(uint uPeriod);
 
@@ -230,6 +251,47 @@ namespace SleepEnforcer
 
             // Fallback to primary virtual origin
             return System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+        }
+
+        public static Rectangle GetPrimaryMonitorWorkArea()
+        {
+            IntPtr hMonitor = MonitorFromPoint(new POINT(0, 0), MONITOR_DEFAULTTOPRIMARY);
+            if (hMonitor != IntPtr.Zero)
+            {
+                MONITORINFO info = new MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (GetMonitorInfo(hMonitor, ref info))
+                {
+                    return info.rcWork.ToRectangle();
+                }
+            }
+
+            return System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
+        }
+
+        /// <summary>
+        /// Returns elapsed time since the last keyboard or mouse input using unsigned 32-bit wrap-safe math
+        /// (preventing signed int overflow after 24.9 days of system uptime).
+        /// </summary>
+        public static TimeSpan GetIdleDuration()
+        {
+            try
+            {
+                LASTINPUTINFO info = new LASTINPUTINFO();
+                info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+                if (!GetLastInputInfo(ref info))
+                {
+                    return TimeSpan.Zero;
+                }
+
+                uint nowTicks = unchecked((uint)Environment.TickCount);
+                uint elapsedMs = unchecked(nowTicks - info.dwTime);
+                return TimeSpan.FromMilliseconds(elapsedMs);
+            }
+            catch
+            {
+                return TimeSpan.Zero;
+            }
         }
     }
 }
