@@ -55,6 +55,12 @@ namespace SleepEnforcer.Tests
             RunTest("MuteGuard: FileMuteStateStore disk JSON save/load/corrupt/clear round-trip", TestFileMuteStateStoreRoundTrip);
             RunTest("MuteGuard: Missing audio device degrades safely without throwing or persisting", TestMuteGuardNoAudioDeviceDegradesSafely);
 
+            RunTest("QA: Melody adjacent sample delta anti-click & duration bounds across 10/60/100%", TestQaMelodyAdjacentDeltaAndBounds);
+            RunTest("QA: MuteGuard multi-round OnEnterLock/OnExitLock leaves zero stale state", TestQaMuteGuardMultiRoundCleanLifecycle);
+            RunTest("QA: MuteGuard recovers safely from corrupt/empty/truncated disk mute-state.json", TestQaMuteGuardCorruptDiskRecovery);
+            RunTest("QA: AppSettings.LoadOrDefault upgrades physical legacy v2.0.0 file losslessly", TestQaPhysicalLegacyV2FileUpgrade);
+            RunTest("QA: WindowsSleepMelodyPlayer stop/dispose/post-dispose idempotency", TestQaMelodyPlayerSafeLifecycle);
+
             Console.WriteLine();
             Console.WriteLine("Results: {0} passed, {1} failed", _passed, _failed);
             return _failed == 0 ? 0 : 1;
@@ -957,6 +963,219 @@ namespace SleepEnforcer.Tests
 
             guard.OnExitLock();
             guard.RestoreOnProcessExit(false);
+        }
+
+        private static void TestQaMelodyAdjacentDeltaAndBounds()
+        {
+            MelodyKind[] kinds = new MelodyKind[] { MelodyKind.Primary, MelodyKind.FinalOneMinute };
+            int[] volumes = new int[] { 10, 60, 100 };
+
+            for (int k = 0; k < kinds.Length; k++)
+            {
+                MelodyKind kind = kinds[k];
+                double minSec = kind == MelodyKind.Primary ? 10.0 : 5.0;
+                double maxSec = kind == MelodyKind.Primary ? 12.0 : 6.0;
+
+                for (int v = 0; v < volumes.Length; v++)
+                {
+                    int vol = volumes[v];
+                    short[] pcm = SleepMelodySynthesizer.SynthesizePcm(kind, vol);
+                    double sec = (double)pcm.Length / SleepMelodySynthesizer.SampleRateHz;
+                    AssertTrue(sec >= minSec && sec <= maxSec,
+                        string.Format("{0}@{1}% duration {2:F2}s out of [{3:F1},{4:F1}]", kind, vol, sec, minSec, maxSec));
+                    AssertEqual((short)0, pcm[0], kind + "@" + vol + "% start must be 0");
+                    AssertEqual((short)0, pcm[pcm.Length - 1], kind + "@" + vol + "% end must be 0");
+
+                    int maxAbs = 0;
+                    int maxDelta = 0;
+                    for (int i = 0; i < pcm.Length; i++)
+                    {
+                        int cur = pcm[i];
+                        int absVal = Math.Abs(cur);
+                        if (absVal > maxAbs)
+                        {
+                            maxAbs = absVal;
+                        }
+                        if (i > 0)
+                        {
+                            int delta = Math.Abs(cur - (int)pcm[i - 1]);
+                            if (delta > maxDelta)
+                            {
+                                maxDelta = delta;
+                            }
+                        }
+                    }
+
+                    AssertTrue(maxAbs <= 25000, kind + "@" + vol + "% clipping detected: " + maxAbs);
+                    AssertTrue(maxDelta < 8000, kind + "@" + vol + "% click/pop step jump detected: " + maxDelta);
+                }
+            }
+        }
+
+        private static void TestQaMuteGuardMultiRoundCleanLifecycle()
+        {
+            FakeSystemAudioMuteBackend backend = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore store = new InMemoryMuteStateStore();
+            WindowsMuteGuard guard = new WindowsMuteGuard(backend, store);
+
+            DateTime t1 = new DateTime(2026, 12, 21, 18, 0, 0, DateTimeKind.Utc);
+            // Round 1: unmuted -> scheduled lock -> unlock
+            guard.OnEnterLock(true, t1.AddMinutes(60), false);
+            AssertEqual(true, backend.CurrentMuted, "Round 1 muted");
+            AssertEqual(true, guard.HasActiveMuteState, "Round 1 active state");
+            guard.OnExitLock();
+            AssertEqual(false, backend.CurrentMuted, "Round 1 restored unmuted");
+            AssertEqual(false, guard.HasActiveMuteState, "Round 1 cleared active state");
+            AssertTrue(store.Stored == null, "Round 1 cleared store");
+
+            // Round 2: user manually muted before test lock -> stays muted on exit
+            backend.CurrentMuted = true;
+            guard.OnEnterLock(true, t1.AddSeconds(15), true);
+            guard.OnExitLock();
+            AssertEqual(true, backend.CurrentMuted, "Round 2 must remain muted");
+            AssertEqual(false, guard.HasActiveMuteState, "Round 2 cleared active state");
+            AssertTrue(store.Stored == null, "Round 2 cleared store");
+
+            // Round 3: user unmuted again -> AutoMuteOnLock=false -> backend untouched
+            backend.CurrentMuted = false;
+            int prevGet = backend.GetCallCount;
+            int prevSet = backend.SetCallCount;
+            guard.OnEnterLock(false, t1.AddMinutes(30), false);
+            guard.OnExitLock();
+            AssertEqual(prevGet, backend.GetCallCount, "Round 3 disabled Get count unchanged");
+            AssertEqual(prevSet, backend.SetCallCount, "Round 3 disabled Set count unchanged");
+            AssertEqual(false, backend.CurrentMuted, "Round 3 remains unmuted");
+
+            // Round 4: unmuted -> test lock -> unlock -> clean restore
+            guard.OnEnterLock(true, t1.AddSeconds(10), true);
+            AssertEqual(true, backend.CurrentMuted, "Round 4 muted");
+            guard.OnExitLock();
+            AssertEqual(false, backend.CurrentMuted, "Round 4 restored unmuted");
+            AssertEqual(false, guard.HasActiveMuteState, "Round 4 cleared active state");
+            AssertTrue(store.Stored == null, "Round 4 cleared store");
+        }
+
+        private static void TestQaMuteGuardCorruptDiskRecovery()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "SleepEnforcerQaCorruptMute_" + Guid.NewGuid().ToString("N"));
+            string statePath = Path.Combine(tempDir, "mute-state.json");
+
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                string[] badPayloads = new string[] { "", "   ", "{", "{\"MutedByApp\":", "NOT_JSON_AT_ALL" };
+                for (int i = 0; i < badPayloads.Length; i++)
+                {
+                    File.WriteAllText(statePath, badPayloads[i], Encoding.UTF8);
+                    FakeSystemAudioMuteBackend backend = new FakeSystemAudioMuteBackend(false);
+                    FileMuteStateStore store = new FileMuteStateStore(statePath);
+                    WindowsMuteGuard guard = new WindowsMuteGuard(backend, store);
+
+                    guard.RecoverOnStartup(DateTime.UtcNow, false);
+                    AssertEqual(false, backend.CurrentMuted, "Corrupt payload must not mutate audio state");
+                    AssertEqual(0, backend.SetCallCount, "Corrupt payload must not call SetMute");
+                    AssertEqual(false, guard.HasActiveMuteState, "Corrupt payload leaves no active mute state");
+
+                    // Subsequent valid lock/unlock overwrites corrupt file and cleans up
+                    guard.OnEnterLock(true, DateTime.UtcNow.AddMinutes(10), false);
+                    AssertEqual(true, backend.CurrentMuted, "Valid lock after corrupt file mutes cleanly");
+                    guard.OnExitLock();
+                    AssertEqual(false, backend.CurrentMuted, "Valid unlock after corrupt file restores cleanly");
+                    AssertTrue(!File.Exists(statePath), "Clean exit deletes state file");
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void TestQaPhysicalLegacyV2FileUpgrade()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "SleepEnforcerQaLegacyV2_" + Guid.NewGuid().ToString("N"));
+            string settingsPath = Path.Combine(tempDir, "settings.json");
+
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                string legacyV2Json =
+                    "{" +
+                    "\"AutoStartEnabled\":false," +
+                    "\"BlockControllerApps\":false," +
+                    "\"DurationMinutes\":90," +
+                    "\"EnabledDays\":[false,true,true,true,true,true,false]," +
+                    "\"PreWarningMinutes\":15," +
+                    "\"ReminderMessage\":\"舊版 2.0 實體設定檔\"," +
+                    "\"ScheduleEnabled\":true," +
+                    "\"StartHour\":23," +
+                    "\"StartMinute\":30" +
+                    "}";
+                File.WriteAllText(settingsPath, legacyV2Json, Encoding.UTF8);
+
+                AppSettings loaded = AppSettings.LoadOrDefault(settingsPath);
+                AssertEqual(true, loaded.ScheduleEnabled, "Physical v2.0 ScheduleEnabled");
+                AssertEqual(23, loaded.StartHour, "Physical v2.0 StartHour");
+                AssertEqual(30, loaded.StartMinute, "Physical v2.0 StartMinute");
+                AssertEqual(90, loaded.DurationMinutes, "Physical v2.0 DurationMinutes");
+                AssertEqual(15, loaded.PreWarningMinutes, "Physical v2.0 PreWarningMinutes");
+                AssertEqual("舊版 2.0 實體設定檔", loaded.ReminderMessage, "Physical v2.0 ReminderMessage");
+                AssertEqual(false, loaded.AutoStartEnabled, "Physical v2.0 AutoStartEnabled");
+                AssertEqual(false, loaded.BlockControllerApps, "Physical v2.0 BlockControllerApps");
+                AssertEqual(false, loaded.EnabledDays[0], "Physical v2.0 Sunday");
+                AssertEqual(true, loaded.EnabledDays[1], "Physical v2.0 Monday");
+
+                AssertEqual(ReminderMode.AudioOnly, loaded.GetReminderMode(), "Physical v2.0 default ReminderMode");
+                AssertEqual(60, loaded.MusicVolumePercent, "Physical v2.0 default MusicVolumePercent");
+                AssertEqual(true, loaded.AutoMuteOnLock, "Physical v2.0 default AutoMuteOnLock");
+
+                // Corrupted physical file falls back safely to defaults without throwing
+                File.WriteAllText(settingsPath, "{broken-json", Encoding.UTF8);
+                AppSettings corruptFallback = AppSettings.LoadOrDefault(settingsPath);
+                AssertEqual(ReminderMode.AudioOnly, corruptFallback.GetReminderMode(), "Corrupt settings fallback ReminderMode");
+                AssertEqual(60, corruptFallback.MusicVolumePercent, "Corrupt settings fallback Volume");
+                AssertEqual(true, corruptFallback.AutoMuteOnLock, "Corrupt settings fallback AutoMuteOnLock");
+
+                // Missing file returns clean defaults
+                AppSettings missingFallback = AppSettings.LoadOrDefault(Path.Combine(tempDir, "does-not-exist.json"));
+                AssertEqual(ReminderMode.AudioOnly, missingFallback.GetReminderMode(), "Missing file fallback ReminderMode");
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void TestQaMelodyPlayerSafeLifecycle()
+        {
+            WindowsSleepMelodyPlayer player = new WindowsSleepMelodyPlayer();
+            AssertEqual(false, player.IsPlaying, "New player must not be playing");
+            player.Stop();
+            player.Stop();
+            AssertEqual(false, player.IsPlaying, "Stop on idle must stay not playing");
+
+            player.Dispose();
+            player.Dispose();
+            // Post-dispose Play must be a silent no-op and never set IsPlaying=true
+            player.Play(MelodyKind.Primary, 60);
+            AssertEqual(false, player.IsPlaying, "Play after Dispose must be ignored");
         }
     }
 }

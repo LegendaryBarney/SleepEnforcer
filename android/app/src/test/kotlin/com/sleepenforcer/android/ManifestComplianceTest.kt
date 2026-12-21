@@ -72,6 +72,10 @@ class ManifestComplianceTest {
             "QUERY_ALL_PACKAGES must not be requested",
             "android.permission.QUERY_ALL_PACKAGES" in declaredPermissions
         )
+        assertFalse(
+            "ACCESS_NOTIFICATION_POLICY (DND privilege) must not be requested",
+            "android.permission.ACCESS_NOTIFICATION_POLICY" in declaredPermissions
+        )
 
         val expectedPermissions = setOf(
             "android.permission.SYSTEM_ALERT_WINDOW",
@@ -225,6 +229,25 @@ class ManifestComplianceTest {
         assertTrue("compileSdk must be 36", Regex("""compileSdk\s*=\s*36""").containsMatchIn(gradleText))
         assertTrue("minSdk must be 36", Regex("""minSdk\s*=\s*36""").containsMatchIn(gradleText))
         assertTrue("targetSdk must be 36", Regex("""targetSdk\s*=\s*36""").containsMatchIn(gradleText))
+    }
+
+    @Test
+    fun buildGradleLocksApplicationIdVersionCode3AndVersionName110() {
+        val appDir = resolveAppModuleDir()
+        val gradleText = File(appDir, "build.gradle.kts").readText()
+
+        assertTrue(
+            "applicationId must be com.sleepenforcer.android",
+            Regex("""applicationId\s*=\s*"com\.sleepenforcer\.android"""").containsMatchIn(gradleText)
+        )
+        assertTrue(
+            "versionCode must be 3 for android-v1.1.0 in-place upgrade",
+            Regex("""versionCode\s*=\s*3\b""").containsMatchIn(gradleText)
+        )
+        assertTrue(
+            "versionName must be 1.1.0",
+            Regex("""versionName\s*=\s*"1\.1\.0"""").containsMatchIn(gradleText)
+        )
     }
 
     @Test
