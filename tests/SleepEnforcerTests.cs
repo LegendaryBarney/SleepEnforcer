@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.IO;
 using System.Text;
 
 namespace SleepEnforcer.Tests
@@ -43,6 +44,16 @@ namespace SleepEnforcer.Tests
             RunTest("Melody: Primary (11.0s) and FinalOneMinute (5.5s) durations and RIFF/WAVE header", TestMelodySynthesizerDurationsAndWavHeader);
             RunTest("Melody: Zero-endpoint anti-click, no clipping (<=25000), and fade-in/out RMS envelope", TestMelodySynthesizerAntiClickAndEnvelope);
             RunTest("Melody: Volume RMS monotonicity (0 < 10% < 60% < 100%) and out-of-range fallback to 60%", TestMelodySynthesizerVolumeMonotonicityAndNormalization);
+
+            RunTest("MuteGuard: Unmuted -> lock mutes & persists -> unlock restores & clears", TestMuteGuardUnmutedEnterAndExit);
+            RunTest("MuteGuard: Already muted -> lock & unlock never unmutes and clears", TestMuteGuardAlreadyMutedNeverUnmutes);
+            RunTest("MuteGuard: AutoMuteOnLock disabled never touches audio backend", TestMuteGuardDisabledDoesNotTouchBackend);
+            RunTest("MuteGuard: Mid-lock reboot inside active window preserves original PriorMuted", TestMuteGuardRebootStillInLockPreservesPrior);
+            RunTest("MuteGuard: Mid-lock reboot after window expired restores immediately & clears", TestMuteGuardRebootExpiredRestoresImmediately);
+            RunTest("MuteGuard: Test mode crash reboot restores immediately regardless of active window", TestMuteGuardTestModeCrashAlwaysRestores);
+            RunTest("MuteGuard: RestoreOnProcessExit preserves file in scheduled lock, restores otherwise", TestMuteGuardRestoreOnProcessExit);
+            RunTest("MuteGuard: FileMuteStateStore disk JSON save/load/corrupt/clear round-trip", TestFileMuteStateStoreRoundTrip);
+            RunTest("MuteGuard: Missing audio device degrades safely without throwing or persisting", TestMuteGuardNoAudioDeviceDegradesSafely);
 
             Console.WriteLine();
             Console.WriteLine("Results: {0} passed, {1} failed", _passed, _failed);
@@ -626,6 +637,326 @@ namespace SleepEnforcer.Tests
                 | (buffer[offset + 1] << 8)
                 | (buffer[offset + 2] << 16)
                 | (buffer[offset + 3] << 24);
+        }
+
+        private sealed class FakeSystemAudioMuteBackend : ISystemAudioMuteBackend
+        {
+            public bool CurrentMuted;
+            public bool Available = true;
+            public bool SetShouldSucceed = true;
+            public int GetCallCount;
+            public int SetCallCount;
+            public int SetTrueCount;
+            public int SetFalseCount;
+
+            public FakeSystemAudioMuteBackend(bool initialMuted)
+            {
+                CurrentMuted = initialMuted;
+            }
+
+            public bool TryGetMasterMute(out bool isMuted)
+            {
+                GetCallCount++;
+                if (!Available)
+                {
+                    isMuted = false;
+                    return false;
+                }
+
+                isMuted = CurrentMuted;
+                return true;
+            }
+
+            public bool TrySetMasterMute(bool mute)
+            {
+                SetCallCount++;
+                if (!Available || !SetShouldSucceed)
+                {
+                    return false;
+                }
+
+                CurrentMuted = mute;
+                if (mute)
+                {
+                    SetTrueCount++;
+                }
+                else
+                {
+                    SetFalseCount++;
+                }
+                return true;
+            }
+        }
+
+        private sealed class InMemoryMuteStateStore : IMuteStateStore
+        {
+            public MuteRecoveryState Stored;
+            public int SaveCount;
+            public int ClearCount;
+
+            public MuteRecoveryState Load()
+            {
+                return Stored != null ? Stored.Clone() : null;
+            }
+
+            public bool Save(MuteRecoveryState state)
+            {
+                SaveCount++;
+                Stored = state != null ? state.Clone() : null;
+                return true;
+            }
+
+            public void Clear()
+            {
+                ClearCount++;
+                Stored = null;
+            }
+        }
+
+        private static void TestMuteGuardUnmutedEnterAndExit()
+        {
+            FakeSystemAudioMuteBackend backend = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore store = new InMemoryMuteStateStore();
+            WindowsMuteGuard guard = new WindowsMuteGuard(backend, store);
+
+            DateTime endUtc = new DateTime(2026, 12, 21, 18, 30, 0, DateTimeKind.Utc);
+            guard.OnEnterLock(true, endUtc, false);
+
+            AssertEqual(true, backend.CurrentMuted, "System must be muted on lock entry");
+            AssertEqual(1, backend.SetTrueCount, "Should call SetMute(true) once");
+            AssertTrue(store.Stored != null && store.Stored.MutedByApp, "Recovery state must be persisted");
+            AssertEqual(false, store.Stored.PriorMuted, "PriorMuted must be recorded as false");
+            AssertEqual(endUtc.Ticks, store.Stored.LockEndUtcTicks, "LockEndUtcTicks mismatch");
+            AssertEqual(false, store.Stored.IsTestMode, "IsTestMode must be false");
+
+            guard.OnExitLock();
+
+            AssertEqual(false, backend.CurrentMuted, "System must be unmuted on lock exit");
+            AssertEqual(1, backend.SetFalseCount, "Should call SetMute(false) once");
+            AssertTrue(store.Stored == null, "Recovery state must be cleared on exit");
+            AssertEqual(false, guard.HasActiveMuteState, "Active mute state must be cleared");
+        }
+
+        private static void TestMuteGuardAlreadyMutedNeverUnmutes()
+        {
+            FakeSystemAudioMuteBackend backend = new FakeSystemAudioMuteBackend(true);
+            InMemoryMuteStateStore store = new InMemoryMuteStateStore();
+            WindowsMuteGuard guard = new WindowsMuteGuard(backend, store);
+
+            DateTime endUtc = new DateTime(2026, 12, 21, 18, 30, 0, DateTimeKind.Utc);
+            guard.OnEnterLock(true, endUtc, false);
+
+            AssertEqual(true, backend.CurrentMuted, "System remains muted");
+            AssertEqual(0, backend.SetFalseCount, "Must never call SetMute(false)");
+            AssertTrue(store.Stored != null && store.Stored.MutedByApp && store.Stored.PriorMuted,
+                "Persisted state must capture PriorMuted=true");
+
+            guard.OnExitLock();
+
+            AssertEqual(true, backend.CurrentMuted, "System must stay muted after unlock");
+            AssertEqual(0, backend.SetFalseCount, "Must NEVER unmute a previously muted system");
+            AssertTrue(store.Stored == null, "Recovery state must still be cleared on exit");
+        }
+
+        private static void TestMuteGuardDisabledDoesNotTouchBackend()
+        {
+            FakeSystemAudioMuteBackend backend = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore store = new InMemoryMuteStateStore();
+            WindowsMuteGuard guard = new WindowsMuteGuard(backend, store);
+
+            guard.OnEnterLock(false, DateTime.UtcNow.AddMinutes(30), false);
+            guard.OnExitLock();
+
+            AssertEqual(0, backend.GetCallCount, "Backend Get must not be called when AutoMuteOnLock=false");
+            AssertEqual(0, backend.SetCallCount, "Backend Set must not be called when AutoMuteOnLock=false");
+            AssertEqual(0, store.SaveCount, "Store Save must not be called when AutoMuteOnLock=false");
+            AssertEqual(false, backend.CurrentMuted, "Mute state remains unchanged");
+        }
+
+        private static void TestMuteGuardRebootStillInLockPreservesPrior()
+        {
+            // Process 1: user had sound ON -> enters scheduled lock -> muted & persisted -> hard reboot!
+            FakeSystemAudioMuteBackend backend = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore sharedStore = new InMemoryMuteStateStore();
+            WindowsMuteGuard beforeReboot = new WindowsMuteGuard(backend, sharedStore);
+
+            DateTime endUtc = new DateTime(2026, 12, 21, 18, 30, 0, DateTimeKind.Utc);
+            beforeReboot.OnEnterLock(true, endUtc, false);
+            AssertEqual(true, backend.CurrentMuted, "Muted before reboot");
+
+            // Process 2 starts after reboot while STILL inside scheduled lock window
+            WindowsMuteGuard afterReboot = new WindowsMuteGuard(backend, sharedStore);
+            afterReboot.RecoverOnStartup(endUtc.AddMinutes(-20), true);
+
+            AssertEqual(true, backend.CurrentMuted, "Must remain muted during active lock after reboot");
+            AssertTrue(sharedStore.Stored != null && !sharedStore.Stored.PriorMuted,
+                "Original PriorMuted=false must be preserved after startup recovery");
+
+            // EvaluateState calls OnEnterLock again while system is already muted!
+            afterReboot.OnEnterLock(true, endUtc, false);
+            AssertTrue(sharedStore.Stored != null && !sharedStore.Stored.PriorMuted,
+                "OnEnterLock after reboot must NOT overwrite PriorMuted=false with true");
+
+            // Lock ends -> must restore sound!
+            afterReboot.OnExitLock();
+            AssertEqual(false, backend.CurrentMuted, "Sound must be restored once lock ends after reboot");
+            AssertTrue(sharedStore.Stored == null, "Persisted file cleared on unlock");
+        }
+
+        private static void TestMuteGuardRebootExpiredRestoresImmediately()
+        {
+            FakeSystemAudioMuteBackend backend = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore sharedStore = new InMemoryMuteStateStore();
+            WindowsMuteGuard beforeReboot = new WindowsMuteGuard(backend, sharedStore);
+
+            DateTime endUtc = new DateTime(2026, 12, 21, 18, 30, 0, DateTimeKind.Utc);
+            beforeReboot.OnEnterLock(true, endUtc, false);
+            AssertEqual(true, backend.CurrentMuted, "Muted before reboot");
+
+            // Reboot completes AFTER lock window ended
+            WindowsMuteGuard afterReboot = new WindowsMuteGuard(backend, sharedStore);
+            afterReboot.RecoverOnStartup(endUtc.AddMinutes(15), false);
+
+            AssertEqual(false, backend.CurrentMuted, "Expired reboot must restore unmuted state immediately");
+            AssertTrue(sharedStore.Stored == null, "Expired reboot must clear persisted state");
+
+            // Also verify already-muted case does NOT unmute on expired reboot
+            FakeSystemAudioMuteBackend alreadyMutedBackend = new FakeSystemAudioMuteBackend(true);
+            InMemoryMuteStateStore mutedStore = new InMemoryMuteStateStore();
+            new WindowsMuteGuard(alreadyMutedBackend, mutedStore).OnEnterLock(true, endUtc, false);
+            new WindowsMuteGuard(alreadyMutedBackend, mutedStore).RecoverOnStartup(endUtc.AddMinutes(15), false);
+
+            AssertEqual(true, alreadyMutedBackend.CurrentMuted, "Expired reboot must keep prior muted system muted");
+            AssertEqual(0, alreadyMutedBackend.SetFalseCount, "Must never call SetMute(false) when PriorMuted=true");
+            AssertTrue(mutedStore.Stored == null, "Persisted state cleared");
+        }
+
+        private static void TestMuteGuardTestModeCrashAlwaysRestores()
+        {
+            DateTime endUtc = DateTime.UtcNow.AddSeconds(15);
+
+            // Case A: inActiveWindow = false
+            FakeSystemAudioMuteBackend backendA = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore storeA = new InMemoryMuteStateStore();
+            new WindowsMuteGuard(backendA, storeA).OnEnterLock(true, endUtc, true);
+            AssertEqual(true, backendA.CurrentMuted, "Test mode muted system");
+
+            new WindowsMuteGuard(backendA, storeA).RecoverOnStartup(DateTime.UtcNow, false);
+            AssertEqual(false, backendA.CurrentMuted, "Test mode crash (inactive window) must restore immediately");
+            AssertTrue(storeA.Stored == null, "Store A cleared");
+
+            // Case B: inActiveWindow = true (even if scheduled window happened to start, test marker must restore)
+            FakeSystemAudioMuteBackend backendB = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore storeB = new InMemoryMuteStateStore();
+            new WindowsMuteGuard(backendB, storeB).OnEnterLock(true, endUtc, true);
+            AssertEqual(true, backendB.CurrentMuted, "Test mode B muted system");
+
+            new WindowsMuteGuard(backendB, storeB).RecoverOnStartup(DateTime.UtcNow, true);
+            AssertEqual(false, backendB.CurrentMuted, "Test mode crash (active window) must restore immediately");
+            AssertTrue(storeB.Stored == null, "Store B cleared");
+        }
+
+        private static void TestMuteGuardRestoreOnProcessExit()
+        {
+            DateTime endUtc = DateTime.UtcNow.AddMinutes(30);
+
+            // 1. Scheduled lock still active on process exit (e.g. OS reboot) -> preserve file & stay muted
+            FakeSystemAudioMuteBackend backendSched = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore storeSched = new InMemoryMuteStateStore();
+            WindowsMuteGuard guardSched = new WindowsMuteGuard(backendSched, storeSched);
+            guardSched.OnEnterLock(true, endUtc, false);
+            guardSched.RestoreOnProcessExit(true);
+
+            AssertEqual(true, backendSched.CurrentMuted, "Scheduled lock exit during active window keeps mute");
+            AssertTrue(storeSched.Stored != null && storeSched.Stored.MutedByApp,
+                "Scheduled lock exit during active window preserves recovery file for reboot");
+
+            // 2. Scheduled lock no longer active on process exit -> restore & clear
+            guardSched.RestoreOnProcessExit(false);
+            AssertEqual(false, backendSched.CurrentMuted, "Process exit outside scheduled lock restores sound");
+            AssertTrue(storeSched.Stored == null, "Process exit outside scheduled lock clears file");
+
+            // 3. Test mode on process exit -> always restore & clear even if flag says true
+            FakeSystemAudioMuteBackend backendTest = new FakeSystemAudioMuteBackend(false);
+            InMemoryMuteStateStore storeTest = new InMemoryMuteStateStore();
+            WindowsMuteGuard guardTest = new WindowsMuteGuard(backendTest, storeTest);
+            guardTest.OnEnterLock(true, endUtc, true);
+            guardTest.RestoreOnProcessExit(true);
+
+            AssertEqual(false, backendTest.CurrentMuted, "Test mode process exit always restores sound");
+            AssertTrue(storeTest.Stored == null, "Test mode process exit always clears file");
+        }
+
+        private static void TestFileMuteStateStoreRoundTrip()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "SleepEnforcerMuteStoreTest_" + Guid.NewGuid().ToString("N"));
+            string statePath = Path.Combine(tempDir, "mute-state.json");
+
+            try
+            {
+                FileMuteStateStore store = new FileMuteStateStore(statePath);
+                AssertTrue(store.Load() == null, "Missing file must load as null");
+
+                MuteRecoveryState state = new MuteRecoveryState();
+                state.MutedByApp = true;
+                state.PriorMuted = false;
+                state.LockEndUtcTicks = new DateTime(2026, 12, 21, 18, 30, 0, DateTimeKind.Utc).Ticks;
+                state.IsTestMode = true;
+
+                AssertTrue(store.Save(state), "Initial Save must succeed");
+                AssertTrue(File.Exists(statePath), "State file must exist on disk");
+
+                MuteRecoveryState loaded = store.Load();
+                AssertTrue(loaded != null, "Loaded state must not be null");
+                AssertEqual(true, loaded.MutedByApp, "Loaded MutedByApp");
+                AssertEqual(false, loaded.PriorMuted, "Loaded PriorMuted");
+                AssertEqual(state.LockEndUtcTicks, loaded.LockEndUtcTicks, "Loaded LockEndUtcTicks");
+                AssertEqual(true, loaded.IsTestMode, "Loaded IsTestMode");
+
+                // Overwrite existing file cleanly via atomic temp replacement
+                state.PriorMuted = true;
+                state.IsTestMode = false;
+                AssertTrue(store.Save(state), "Overwrite Save must succeed");
+                MuteRecoveryState overwritten = store.Load();
+                AssertTrue(overwritten != null && overwritten.PriorMuted && !overwritten.IsTestMode,
+                    "Overwritten fields must persist cleanly");
+
+                // Corrupt JSON degrades to null safely
+                File.WriteAllText(statePath, "{not-valid-json", Encoding.UTF8);
+                AssertTrue(store.Load() == null, "Corrupt JSON must load safely as null");
+
+                store.Clear();
+                AssertTrue(!File.Exists(statePath), "Clear must delete file");
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void TestMuteGuardNoAudioDeviceDegradesSafely()
+        {
+            FakeSystemAudioMuteBackend unavailable = new FakeSystemAudioMuteBackend(false);
+            unavailable.Available = false;
+            InMemoryMuteStateStore store = new InMemoryMuteStateStore();
+            WindowsMuteGuard guard = new WindowsMuteGuard(unavailable, store);
+
+            guard.OnEnterLock(true, DateTime.UtcNow.AddMinutes(10), false);
+            AssertTrue(store.Stored == null, "Must not persist recovery state when audio endpoint is unavailable");
+            AssertEqual(0, store.SaveCount, "Save must not be called when TryGetMasterMute fails");
+            AssertEqual(false, guard.HasActiveMuteState, "No active mute state");
+
+            guard.OnExitLock();
+            guard.RestoreOnProcessExit(false);
         }
     }
 }

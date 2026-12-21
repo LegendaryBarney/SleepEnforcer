@@ -20,6 +20,8 @@ namespace SleepEnforcer
         private AppSettings _settings;
         private SchedulePolicy _schedulePolicy;
         private readonly LockSessionController _lockController;
+        private readonly ISleepMelodyPlayer _melodyPlayer;
+        private readonly WindowsMuteGuard _muteGuard;
         private readonly NotifyIcon _notifyIcon;
         private readonly ContextMenuStrip _trayMenu;
         private readonly ToolStripMenuItem _openSettingsMenuItem;
@@ -49,6 +51,8 @@ namespace SleepEnforcer
             _settings = initialSettings.Clone();
             _schedulePolicy = _settings.ToSchedulePolicy();
             _lockController = new LockSessionController();
+            _melodyPlayer = new WindowsSleepMelodyPlayer();
+            _muteGuard = new WindowsMuteGuard();
             _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             _showSettingsSignal = showSettingsSignal;
 
@@ -97,6 +101,7 @@ namespace SleepEnforcer
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
             if (_showSettingsSignal != null)
             {
@@ -107,6 +112,10 @@ namespace SleepEnforcer
                     -1,
                     false);
             }
+
+            // Recover persisted auto-mute state before evaluating schedule.
+            bool inActiveWindow = _schedulePolicy.GetRemainingLockDuration(DateTime.Now) > TimeSpan.Zero;
+            _muteGuard.RecoverOnStartup(DateTime.UtcNow, inActiveWindow);
 
             // Immediately check schedule on startup (cross-reboot protection during active window).
             EvaluateState();
@@ -201,12 +210,17 @@ namespace SleepEnforcer
                 _settingsForm.Hide();
             }
 
-            TimeSpan duration = TimeSpan.FromSeconds(Math.Max(5, Math.Min(60, durationSeconds)));
-            _testLockEndUtc = DateTime.UtcNow.Add(duration);
+            _melodyPlayer.Stop();
 
-            string headline = string.IsNullOrWhiteSpace(previewSettings.ReminderMessage)
+            TimeSpan duration = TimeSpan.FromSeconds(Math.Max(5, Math.Min(60, durationSeconds)));
+            DateTime testEndUtc = DateTime.UtcNow.Add(duration);
+            _testLockEndUtc = testEndUtc;
+
+            string headline = (previewSettings == null || string.IsNullOrWhiteSpace(previewSettings.ReminderMessage))
                 ? "該去睡覺了"
                 : previewSettings.ReminderMessage;
+
+            bool autoMute = previewSettings != null ? previewSettings.AutoMuteOnLock : _settings.AutoMuteOnLock;
 
             _lockController.EnterLockMode(
                 duration,
@@ -214,6 +228,8 @@ namespace SleepEnforcer
                 "測試霸屏中 — 倒數結束後將自動完整恢復滑鼠、鍵盤與桌面控制權",
                 true,
                 false); // Do not kill Steam during a short test run
+
+            _muteGuard.OnEnterLock(autoMute, testEndUtc, true);
 
             UpdateTrayVisuals(true);
         }
@@ -292,6 +308,7 @@ namespace SleepEnforcer
                 // Test lock finished -> release completely and notify user!
                 _testLockEndUtc = null;
                 _lockController.ExitLockMode();
+                _muteGuard.OnExitLock();
                 UpdateTrayVisuals(false);
 
                 ShowSettingsWindow();
@@ -317,6 +334,8 @@ namespace SleepEnforcer
                         _settingsForm.Hide();
                     }
 
+                    _melodyPlayer.Stop();
+
                     string subtitle = string.Format(
                         "強制睡眠守護中（{0}）  時間結束後將自動完整恢復系統控制權",
                         _settings.FormatWindowRange());
@@ -327,6 +346,8 @@ namespace SleepEnforcer
                         subtitle,
                         false,
                         _settings.BlockControllerApps);
+
+                    _muteGuard.OnEnterLock(_settings.AutoMuteOnLock, DateTime.UtcNow.Add(remaining), false);
 
                     UpdateTrayVisuals(true);
                 }
@@ -340,6 +361,7 @@ namespace SleepEnforcer
                 if (_lockController.IsLocked)
                 {
                     _lockController.ExitLockMode();
+                    _muteGuard.OnExitLock();
                     UpdateTrayVisuals(false);
                 }
 
@@ -349,7 +371,17 @@ namespace SleepEnforcer
 
         private void CheckPreLockNotifications(DateTime now)
         {
-            if (!_settings.ScheduleEnabled || _settings.PreWarningMinutes <= 0)
+            ReminderMode mode = _settings.GetReminderMode();
+            bool shouldPlayAudio = ReminderModePolicy.ShouldPlayAudio(
+                _settings.ScheduleEnabled,
+                _settings.PreWarningMinutes,
+                mode);
+            bool shouldShowNotification = ReminderModePolicy.ShouldShowNotification(
+                _settings.ScheduleEnabled,
+                _settings.PreWarningMinutes,
+                mode);
+
+            if (!shouldPlayAudio && !shouldShowNotification)
             {
                 return;
             }
@@ -368,12 +400,21 @@ namespace SleepEnforcer
                 _lastPrimaryWarningForStart != nextStart.Value)
             {
                 _lastPrimaryWarningForStart = nextStart.Value;
-                int mins = Math.Max(1, (int)Math.Ceiling(until.TotalMinutes));
-                _notifyIcon.ShowBalloonTip(
-                    6000,
-                    "SleepEnforcer 睡前提醒",
-                    string.Format("距離強制睡眠鎖定還有約 {0} 分鐘，請記得儲存手邊資料並準備就寢。", mins),
-                    ToolTipIcon.Info);
+
+                if (shouldPlayAudio)
+                {
+                    _melodyPlayer.Play(MelodyKind.Primary, _settings.MusicVolumePercent);
+                }
+
+                if (shouldShowNotification)
+                {
+                    int mins = Math.Max(1, (int)Math.Ceiling(until.TotalMinutes));
+                    _notifyIcon.ShowBalloonTip(
+                        6000,
+                        "SleepEnforcer 睡前提醒",
+                        string.Format("距離強制睡眠鎖定還有約 {0} 分鐘，請記得儲存手邊資料並準備就寢。", mins),
+                        ToolTipIcon.Info);
+                }
             }
             // Final 1-minute warning
             else if (until.TotalSeconds <= 60 &&
@@ -381,11 +422,20 @@ namespace SleepEnforcer
                      _lastOneMinuteWarningForStart != nextStart.Value)
             {
                 _lastOneMinuteWarningForStart = nextStart.Value;
-                _notifyIcon.ShowBalloonTip(
-                    6000,
-                    "SleepEnforcer 最後 1 分鐘提醒",
-                    "即將在 1 分鐘內鎖定螢幕與鍵鼠，請立即存檔！",
-                    ToolTipIcon.Warning);
+
+                if (shouldPlayAudio)
+                {
+                    _melodyPlayer.Play(MelodyKind.FinalOneMinute, _settings.MusicVolumePercent);
+                }
+
+                if (shouldShowNotification)
+                {
+                    _notifyIcon.ShowBalloonTip(
+                        6000,
+                        "SleepEnforcer 最後 1 分鐘提醒",
+                        "即將在 1 分鐘內鎖定螢幕與鍵鼠，請立即存檔！",
+                        ToolTipIcon.Warning);
+                }
             }
         }
 
@@ -429,6 +479,37 @@ namespace SleepEnforcer
             _notifyIcon.Text = tooltip;
         }
 
+        private bool IsCurrentlyInScheduledLock()
+        {
+            try
+            {
+                return _schedulePolicy != null && _schedulePolicy.GetRemainingLockDuration(DateTime.Now) > TimeSpan.Zero;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void OnProcessExit(object sender, EventArgs e)
+        {
+            try
+            {
+                _melodyPlayer.Stop();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _muteGuard.RestoreOnProcessExit(IsCurrentlyInScheduledLock());
+            }
+            catch
+            {
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (!_disposed)
@@ -444,6 +525,7 @@ namespace SleepEnforcer
                     SystemEvents.SessionSwitch -= OnSessionSwitch;
                     SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                     SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+                    AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
 
                     if (_pollTimer != null)
                     {
@@ -451,7 +533,11 @@ namespace SleepEnforcer
                         _pollTimer.Dispose();
                     }
 
+                    _melodyPlayer.Stop();
+                    _melodyPlayer.Dispose();
+
                     _lockController.Dispose();
+                    _muteGuard.RestoreOnProcessExit(IsCurrentlyInScheduledLock());
 
                     if (_settingsForm != null && !_settingsForm.IsDisposed)
                     {
