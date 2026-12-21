@@ -183,5 +183,22 @@ namespace SleepEnforcer
             int remSeconds = totalSeconds % 60;
             return string.Format("{0:D2}:{1:D2}", totalMinutes, remSeconds);
         }
+
+        /// <summary>
+        /// Formats remaining lock time strictly as HH:MM:SS (ceiling seconds, zero floor).
+        /// </summary>
+        public static string FormatCountdownHms(TimeSpan remaining)
+        {
+            if (remaining <= TimeSpan.Zero)
+            {
+                return "00:00:00";
+            }
+
+            long totalSeconds = (long)Math.Ceiling(remaining.TotalSeconds);
+            long hours = totalSeconds / 3600L;
+            long minutes = (totalSeconds % 3600L) / 60L;
+            long seconds = totalSeconds % 60L;
+            return string.Format("{0:D2}:{1:D2}:{2:D2}", hours, minutes, seconds);
+        }
     }
 }

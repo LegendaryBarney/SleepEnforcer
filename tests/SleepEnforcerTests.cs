@@ -90,6 +90,10 @@ namespace SleepEnforcer.Tests
             RunTest("QA2: DisplayLayoutHelper bottom-center across 1080p, 1366x768, 125/150/200% DPI & top taskbar", TestQa2BannerGeometryAcrossResolutionsAndDpi);
             RunTest("QA2: Red-line audit - sedentary isolation, night-lock zero backdoor, BMP glyphs, zero TabControl", TestQa2RedLineStructuralAudit);
 
+            RunTest("Schedule: FormatCountdownHms always formats HH:MM:SS cleanly", TestScheduleFormatCountdownHms);
+            RunTest("Sedentary SM: 15s eye-care & 30s sedentary pre-warning balloons fire once per cycle", TestSedentaryPreWarningBalloonsSingleEdge);
+            RunTest("Sedentary SM: Local idle reset event fires once & ApplyRemoteActivityReset respects lock priority", TestSedentaryRemoteAndLocalActivityReset);
+
             Console.WriteLine();
             Console.WriteLine("Results: {0} passed, {1} failed", _passed, _failed);
             return _failed == 0 ? 0 : 1;
@@ -2450,6 +2454,152 @@ namespace SleepEnforcer.Tests
             // 4. SettingsForm must not instantiate WinForms TabControl
             string settingsSrc = File.ReadAllText(Path.Combine(srcDir, "SettingsForm.cs"), Encoding.UTF8);
             AssertEqual(false, settingsSrc.Contains("new TabControl"), "SettingsForm must not instantiate TabControl");
+        }
+
+        private static void TestScheduleFormatCountdownHms()
+        {
+            AssertEqual("00:00:00", SchedulePolicy.FormatCountdownHms(TimeSpan.Zero), "Zero");
+            AssertEqual("00:00:00", SchedulePolicy.FormatCountdownHms(TimeSpan.FromSeconds(-5)), "Negative clamped");
+            AssertEqual("00:00:01", SchedulePolicy.FormatCountdownHms(TimeSpan.FromMilliseconds(100)), "Sub-second rounds up");
+            AssertEqual("00:59:59", SchedulePolicy.FormatCountdownHms(TimeSpan.FromSeconds(3599)), "59m59s");
+            AssertEqual("01:00:00", SchedulePolicy.FormatCountdownHms(TimeSpan.FromSeconds(3600)), "Exact 1h");
+            AssertEqual("01:05:09", SchedulePolicy.FormatCountdownHms(new TimeSpan(1, 5, 9)), "1h05m09s");
+            AssertEqual("12:34:56", SchedulePolicy.FormatCountdownHms(new TimeSpan(12, 34, 56)), "12h34m56s");
+        }
+
+        private static void TestSedentaryPreWarningBalloonsSingleEdge()
+        {
+            AppSettings s = new AppSettings();
+            s.SedentaryGuardEnabled = true;
+            s.WorkStartHour = 9;
+            s.WorkStartMinute = 0;
+            s.WorkEndHour = 18;
+            s.WorkEndMinute = 0;
+            s.EyeCareIntervalMinutes = 10;
+            s.EyeCareDurationSeconds = 40;
+            s.SedentaryMultiplier = 2;
+            s.SedentaryBreakMinutes = 5;
+
+            DateTime localNow = new DateTime(2026, 12, 21, 9, 0, 0); // Monday
+            DateTime utcNow = new DateTime(2026, 12, 21, 1, 0, 0, DateTimeKind.Utc);
+            SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+
+            // Advance to 16s before cycle 1 eye-care banner: no balloon yet
+            SedentaryTickSnapshot snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(584), TimeSpan.FromSeconds(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "Still working at 16s left");
+            AssertEqual(false, snap.ShouldEmitEyeCarePreWarningBalloon, "No eye-care balloon at 16s left");
+            AssertEqual(false, snap.ShouldEmitSedentaryPreBreakBalloon, "No sedentary balloon at 16s left");
+
+            // At 15s left: emits eye-care balloon ONCE
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "State remains Working");
+            AssertEqual(true, snap.ShouldEmitEyeCarePreWarningBalloon, "Eye-care balloon fires at 15s left");
+
+            // At 14s left: must NOT repeat
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(false, snap.ShouldEmitEyeCarePreWarningBalloon, "Eye-care balloon does not repeat at 14s left");
+
+            // Complete eye-care banner into cycle 2 (big break cycle)
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(14), TimeSpan.FromSeconds(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, sm.State, "Entered EyeCareBanner");
+            sm.DismissCurrentBanner(utcNow);
+            AssertEqual(SedentaryGuardState.Working, sm.State, "Entered cycle 2 Working");
+
+            // Advance to 31s before big break: no balloon yet
+            snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(569), TimeSpan.FromSeconds(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "Still Working at 31s before big break");
+            AssertEqual(false, snap.ShouldEmitSedentaryPreBreakBalloon, "No sedentary balloon at 31s left");
+
+            // At 30s left: enters PreBreakWarning & emits sedentary balloon ONCE
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.PreBreakWarning, snap.State, "Entered PreBreakWarning");
+            AssertEqual(true, snap.ShouldEmitSedentaryPreBreakBalloon, "Sedentary balloon fires at 30s left");
+            AssertEqual(false, snap.ShouldEmitEyeCarePreWarningBalloon, "Eye-care balloon never fires on big-break cycle");
+
+            // At 15s left in PreBreakWarning: neither balloon repeats
+            snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.PreBreakWarning, snap.State, "Still in PreBreakWarning at 15s left");
+            AssertEqual(false, snap.ShouldEmitSedentaryPreBreakBalloon, "Sedentary balloon does not repeat");
+            AssertEqual(false, snap.ShouldEmitEyeCarePreWarningBalloon, "Eye-care balloon does not fire in PreBreakWarning");
+        }
+
+        private static void TestSedentaryRemoteAndLocalActivityReset()
+        {
+            AppSettings s = new AppSettings();
+            s.SedentaryGuardEnabled = true;
+            s.WorkStartHour = 9;
+            s.WorkStartMinute = 0;
+            s.WorkEndHour = 18;
+            s.WorkEndMinute = 0;
+            s.EyeCareIntervalMinutes = 10;
+            s.EyeCareDurationSeconds = 40;
+            s.SedentaryMultiplier = 2;
+            s.SedentaryBreakMinutes = 5;
+
+            DateTime localNow = new DateTime(2026, 12, 21, 9, 0, 0);
+            DateTime utcNow = new DateTime(2026, 12, 21, 1, 0, 0, DateTimeKind.Utc);
+            SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+
+            // Local idle reset emits single-edge event
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            SedentaryTickSnapshot snap = sm.Tick(localNow, utcNow, TimeSpan.FromMinutes(5), false);
+            AssertEqual(true, snap.ShouldEmitLocalIdleResetEvent, "Local idle reset emits once");
+
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromMinutes(6), false);
+            AssertEqual(false, snap.ShouldEmitLocalIdleResetEvent, "Local idle reset does not repeat while still idle");
+
+            // Remote reset clears PreBreakWarning and sets 60s indicator
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            sm.Tick(localNow, utcNow, TimeSpan.Zero, false); // clear idle latch
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, sm.State, "Reached EyeCareBanner");
+            AssertEqual(true, sm.ApplyRemoteActivityReset(utcNow), "Remote reset cancels EyeCareBanner");
+            AssertEqual(SedentaryGuardState.Working, sm.State, "Returned to Working from EyeCareBanner");
+
+            sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, sm.State, "Reached EyeCareBanner");
+            sm.DismissCurrentBanner(utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(580), TimeSpan.FromSeconds(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.PreBreakWarning, sm.State, "Reached PreBreakWarning");
+
+            AssertEqual(true, sm.ApplyRemoteActivityReset(utcNow), "Remote reset cancels PreBreakWarning");
+            AssertEqual(SedentaryGuardState.Working, sm.State, "Returned to Working");
+            localNow = localNow.AddSeconds(5); utcNow = utcNow.AddSeconds(5);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(true, snap.IsRecentlyResetByRemote, "Remote reset flag visible within 60s");
+            AssertEqual(0, snap.CompletedEyeCycles, "CompletedEyeCycles reset to 0");
+
+            localNow = localNow.AddSeconds(56); utcNow = utcNow.AddSeconds(56);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            AssertEqual(false, snap.IsRecentlyResetByRemote, "Remote reset flag expires after 60s");
+
+            // Remote reset must NOT cancel TestSedentaryBreak
+            AssertEqual(true, sm.StartSedentaryBreakTest(utcNow, 15), "Start test break");
+            AssertEqual(false, sm.ApplyRemoteActivityReset(utcNow), "Remote reset ignored during TestSedentaryBreak");
+            AssertEqual(SedentaryGuardState.TestSedentaryBreak, sm.State, "TestSedentaryBreak preserved");
+
+            // Remote reset must NOT cancel SedentaryBreakLock
+            localNow = localNow.AddSeconds(16); utcNow = utcNow.AddSeconds(16);
+            sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            sm.DismissCurrentBanner(utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.SedentaryBreakLock, sm.State, "Entered SedentaryBreakLock");
+            AssertEqual(false, sm.ApplyRemoteActivityReset(utcNow), "Remote reset ignored during SedentaryBreakLock");
+            AssertEqual(SedentaryGuardState.SedentaryBreakLock, sm.State, "SedentaryBreakLock preserved");
+
+            // Remote reset must NOT cancel YieldedToNightLock
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            sm.Tick(localNow, utcNow, TimeSpan.Zero, true);
+            AssertEqual(SedentaryGuardState.YieldedToNightLock, sm.State, "Entered YieldedToNightLock");
+            AssertEqual(false, sm.ApplyRemoteActivityReset(utcNow), "Remote reset ignored during YieldedToNightLock");
         }
     }
 }

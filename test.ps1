@@ -9,6 +9,7 @@ if (-not (Test-Path $cscPath)) {
 
 $testExe = Join-Path $projectRoot "tests\SleepEnforcerTests.exe"
 $updateTestExe = Join-Path $projectRoot "tests\UpdateTests.exe"
+$syncTestExe = Join-Path $projectRoot "tests\SyncAndQrTests.exe"
 $sources = @(
     (Join-Path $projectRoot "src\ReminderMode.cs")
     (Join-Path $projectRoot "src\UpdateModels.cs")
@@ -42,6 +43,24 @@ $updateSources = @(
     (Join-Path $projectRoot "tests\UpdateTests.cs")
 )
 
+$syncSources = @(
+    (Join-Path $projectRoot "src\ReminderMode.cs")
+    (Join-Path $projectRoot "src\UpdateModels.cs")
+    (Join-Path $projectRoot "src\UpdatePolicy.cs")
+    (Join-Path $projectRoot "src\SchedulePolicy.cs")
+    (Join-Path $projectRoot "src\WorkSchedulePolicy.cs")
+    (Join-Path $projectRoot "src\AppSettings.cs")
+    (Join-Path $projectRoot "src\SedentaryBreakStateMachine.cs")
+    (Join-Path $projectRoot "src\SyncModels.cs")
+    (Join-Path $projectRoot "src\SyncCrypto.cs")
+    (Join-Path $projectRoot "src\SyncProtocol.cs")
+    (Join-Path $projectRoot "src\SyncConflictResolver.cs")
+    (Join-Path $projectRoot "src\SyncTransport.cs")
+    (Join-Path $projectRoot "src\SyncCoordinator.cs")
+    (Join-Path $projectRoot "src\QrCodeEncoder.cs")
+    (Join-Path $projectRoot "tests\SyncAndQrTests.cs")
+)
+
 $commonArgs = @(
     "/nologo"
     "/utf8output"
@@ -49,13 +68,16 @@ $commonArgs = @(
     "/warn:4"
     "/warnaserror+"
     "/reference:System.dll"
+    "/reference:System.Core.dll"
     "/reference:System.Drawing.dll"
+    "/reference:System.Security.dll"
     "/reference:System.Windows.Forms.dll"
     "/reference:System.Runtime.Serialization.dll"
 )
 
 $argsList = $commonArgs + @("/out:$testExe") + $sources
 $updateArgsList = $commonArgs + @("/out:$updateTestExe") + $updateSources
+$syncArgsList = $commonArgs + @("/out:$syncTestExe") + $syncSources
 
 Write-Host "Compiling unit tests..."
 & $cscPath @argsList
@@ -67,6 +89,12 @@ Write-Host "Compiling update unit tests..."
 & $cscPath @updateArgsList
 if ($LASTEXITCODE -ne 0) {
     throw "Update test compilation failed with exit code $LASTEXITCODE"
+}
+
+Write-Host "Compiling sync and QR unit tests..."
+& $cscPath @syncArgsList
+if ($LASTEXITCODE -ne 0) {
+    throw "Sync and QR test compilation failed with exit code $LASTEXITCODE"
 }
 
 try {
@@ -82,6 +110,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Update unit tests failed with exit code $LASTEXITCODE"
     }
+
+    Write-Host ""
+    Write-Host "Running sync and QR unit tests..."
+    & $syncTestExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "Sync and QR unit tests failed with exit code $LASTEXITCODE"
+    }
 }
 finally {
     if (Test-Path $testExe) {
@@ -89,5 +124,8 @@ finally {
     }
     if (Test-Path $updateTestExe) {
         Remove-Item $updateTestExe -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $syncTestExe) {
+        Remove-Item $syncTestExe -Force -ErrorAction SilentlyContinue
     }
 }

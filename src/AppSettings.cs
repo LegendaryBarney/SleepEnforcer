@@ -1,7 +1,9 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace SleepEnforcer
@@ -53,6 +55,11 @@ namespace SleepEnforcer
 
         public const int PreBreakWarningSeconds = 30;
         public const int EmergencyHoldUnlockSeconds = 3;
+        public const int DefaultSyncListenPort = 47821;
+        public const int MinSyncPort = 1024;
+        public const int MaxSyncPort = 65535;
+        public const int MaxDeviceNameLength = 24;
+        public const int MaxDeferredNightJsonLength = 8192;
 
         [DataMember]
         public bool ScheduleEnabled { get; set; }
@@ -145,6 +152,78 @@ namespace SleepEnforcer
         [DataMember]
         public string SnoozedUntilUtc { get; set; }
 
+        [DataMember]
+        public string DeviceId { get; set; }
+
+        [DataMember]
+        public string DeviceName { get; set; }
+
+        [DataMember]
+        public bool SyncPaired { get; set; }
+
+        [DataMember]
+        public string SyncPeerDeviceId { get; set; }
+
+        [DataMember]
+        public string SyncPeerDeviceName { get; set; }
+
+        [DataMember]
+        public string SyncPeerLastIp { get; set; }
+
+        [DataMember]
+        public int SyncPeerLastPort { get; set; }
+
+        [DataMember]
+        public string SyncPairedKeyProtected { get; set; }
+
+        [DataMember]
+        public int SyncListenPort { get; set; }
+
+        [DataMember]
+        public bool SyncNightScheduleEnabled { get; set; }
+
+        [DataMember]
+        public bool SyncAudioPreferencesEnabled { get; set; }
+
+        [DataMember]
+        public bool SyncWorkGuardEnabled { get; set; }
+
+        [DataMember]
+        public bool SyncActivityResetEnabled { get; set; }
+
+        [DataMember]
+        public string NightScheduleUpdatedAtUtc { get; set; }
+
+        [DataMember]
+        public string NightScheduleSourceDeviceId { get; set; }
+
+        [DataMember]
+        public string AudioPrefsUpdatedAtUtc { get; set; }
+
+        [DataMember]
+        public string AudioPrefsSourceDeviceId { get; set; }
+
+        [DataMember]
+        public string WorkGuardUpdatedAtUtc { get; set; }
+
+        [DataMember]
+        public string WorkGuardSourceDeviceId { get; set; }
+
+        [DataMember]
+        public string LastSyncUtc { get; set; }
+
+        [DataMember]
+        public string AlignedNightLockEndUtc { get; set; }
+
+        [DataMember]
+        public string DeferredNightScheduleJson { get; set; }
+
+        [DataMember]
+        public string DeferredNightUpdatedAtUtc { get; set; }
+
+        [DataMember]
+        public string DeferredNightSourceDeviceId { get; set; }
+
         public AppSettings()
         {
             ApplyDefaults();
@@ -187,6 +266,158 @@ namespace SleepEnforcer
             SkippedUpdateVersion = "";
             SnoozedUpdateVersion = "";
             SnoozedUntilUtc = "";
+
+            DeviceId = GenerateRandomDeviceId();
+            DeviceName = SanitizeDeviceName(GetDefaultDeviceName());
+            SyncPaired = false;
+            SyncPeerDeviceId = "";
+            SyncPeerDeviceName = "";
+            SyncPeerLastIp = "";
+            SyncPeerLastPort = DefaultSyncListenPort;
+            SyncPairedKeyProtected = "";
+            SyncListenPort = DefaultSyncListenPort;
+            SyncNightScheduleEnabled = true;
+            SyncAudioPreferencesEnabled = true;
+            SyncWorkGuardEnabled = true;
+            SyncActivityResetEnabled = true;
+            NightScheduleUpdatedAtUtc = "";
+            NightScheduleSourceDeviceId = "";
+            AudioPrefsUpdatedAtUtc = "";
+            AudioPrefsSourceDeviceId = "";
+            WorkGuardUpdatedAtUtc = "";
+            WorkGuardSourceDeviceId = "";
+            LastSyncUtc = "";
+            AlignedNightLockEndUtc = "";
+            DeferredNightScheduleJson = "";
+            DeferredNightUpdatedAtUtc = "";
+            DeferredNightSourceDeviceId = "";
+        }
+
+        private static string GetDefaultDeviceName()
+        {
+            try
+            {
+                string name = Environment.MachineName;
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    return name;
+                }
+            }
+            catch
+            {
+            }
+            return "Windows PC";
+        }
+
+        private static string SanitizeDeviceName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return "Windows PC";
+            }
+
+            StringBuilder sb = new StringBuilder();
+            string trimmed = raw.Trim();
+            for (int i = 0; i < trimmed.Length && sb.Length < MaxDeviceNameLength; i++)
+            {
+                char ch = trimmed[i];
+                if (!char.IsControl(ch))
+                {
+                    sb.Append(ch);
+                }
+            }
+
+            string result = sb.ToString().Trim();
+            return string.IsNullOrEmpty(result) ? "Windows PC" : result;
+        }
+
+        private static string GenerateRandomDeviceId()
+        {
+            byte[] buf = new byte[8];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(buf);
+            }
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < buf.Length; i++)
+            {
+                sb.Append(buf[i].ToString("x2", CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsValidHexId16(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length != 16)
+            {
+                return false;
+            }
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
+        public static int DaysArrayToMask(bool[] days)
+        {
+            if (days == null) return 0;
+            int mask = 0;
+            int count = days.Length < 7 ? days.Length : 7;
+            for (int i = 0; i < count; i++)
+            {
+                if (days[i])
+                {
+                    mask |= (1 << i);
+                }
+            }
+            return mask;
+        }
+
+        public static bool[] MaskToDaysArray(int mask)
+        {
+            bool[] days = new bool[7];
+            for (int i = 0; i < 7; i++)
+            {
+                days[i] = ((mask & (1 << i)) != 0);
+            }
+            return days;
+        }
+
+        public static string FormatEpochMsToIsoUtcOrEmpty(long epochMs)
+        {
+            if (epochMs <= 0L)
+            {
+                return "";
+            }
+            try
+            {
+                DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                DateTime dt = epoch.AddMilliseconds(epochMs);
+                return dt.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static long ParseIsoUtcToEpochMsOrZero(string isoUtc)
+        {
+            DateTime parsedUtc;
+            if (!UpdatePolicy.TryParseIsoUtc(isoUtc, out parsedUtc))
+            {
+                return 0L;
+            }
+            DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            double ms = (parsedUtc.ToUniversalTime() - epoch).TotalMilliseconds;
+            if (ms <= 0.0)
+            {
+                return 0L;
+            }
+            return (long)Math.Floor(ms);
         }
 
         private static bool[] CreateDefaultWorkDays()
@@ -326,6 +557,31 @@ namespace SleepEnforcer
             copy.SnoozedUpdateVersion = SnoozedUpdateVersion;
             copy.SnoozedUntilUtc = SnoozedUntilUtc;
 
+            copy.DeviceId = DeviceId;
+            copy.DeviceName = DeviceName;
+            copy.SyncPaired = SyncPaired;
+            copy.SyncPeerDeviceId = SyncPeerDeviceId;
+            copy.SyncPeerDeviceName = SyncPeerDeviceName;
+            copy.SyncPeerLastIp = SyncPeerLastIp;
+            copy.SyncPeerLastPort = SyncPeerLastPort;
+            copy.SyncPairedKeyProtected = SyncPairedKeyProtected;
+            copy.SyncListenPort = SyncListenPort;
+            copy.SyncNightScheduleEnabled = SyncNightScheduleEnabled;
+            copy.SyncAudioPreferencesEnabled = SyncAudioPreferencesEnabled;
+            copy.SyncWorkGuardEnabled = SyncWorkGuardEnabled;
+            copy.SyncActivityResetEnabled = SyncActivityResetEnabled;
+            copy.NightScheduleUpdatedAtUtc = NightScheduleUpdatedAtUtc;
+            copy.NightScheduleSourceDeviceId = NightScheduleSourceDeviceId;
+            copy.AudioPrefsUpdatedAtUtc = AudioPrefsUpdatedAtUtc;
+            copy.AudioPrefsSourceDeviceId = AudioPrefsSourceDeviceId;
+            copy.WorkGuardUpdatedAtUtc = WorkGuardUpdatedAtUtc;
+            copy.WorkGuardSourceDeviceId = WorkGuardSourceDeviceId;
+            copy.LastSyncUtc = LastSyncUtc;
+            copy.AlignedNightLockEndUtc = AlignedNightLockEndUtc;
+            copy.DeferredNightScheduleJson = DeferredNightScheduleJson;
+            copy.DeferredNightUpdatedAtUtc = DeferredNightUpdatedAtUtc;
+            copy.DeferredNightSourceDeviceId = DeferredNightSourceDeviceId;
+
             return copy.Sanitize();
         }
 
@@ -402,7 +658,114 @@ namespace SleepEnforcer
                 SnoozedUntilUtc = "";
             }
 
+            if (string.IsNullOrWhiteSpace(DeviceId) || !IsValidHexId16(DeviceId.Trim()))
+            {
+                DeviceId = GenerateRandomDeviceId();
+            }
+            else
+            {
+                DeviceId = DeviceId.Trim().ToLowerInvariant();
+            }
+
+            DeviceName = SanitizeDeviceName(DeviceName);
+
+            SyncPeerDeviceId = string.IsNullOrWhiteSpace(SyncPeerDeviceId) ? "" : SyncPeerDeviceId.Trim().ToLowerInvariant();
+            if (SyncPeerDeviceId.Length > 64) SyncPeerDeviceId = SyncPeerDeviceId.Substring(0, 64);
+
+            SyncPeerDeviceName = string.IsNullOrWhiteSpace(SyncPeerDeviceName) ? "" : SanitizePeerName(SyncPeerDeviceName);
+            SyncPeerLastIp = string.IsNullOrWhiteSpace(SyncPeerLastIp) ? "" : SyncPeerLastIp.Trim();
+            if (SyncPeerLastIp.Length > 64) SyncPeerLastIp = "";
+
+            if (SyncPeerLastPort < MinSyncPort || SyncPeerLastPort > MaxSyncPort)
+            {
+                SyncPeerLastPort = DefaultSyncListenPort;
+            }
+            if (SyncListenPort < MinSyncPort || SyncListenPort > MaxSyncPort)
+            {
+                SyncListenPort = DefaultSyncListenPort;
+            }
+
+            SyncPairedKeyProtected = string.IsNullOrWhiteSpace(SyncPairedKeyProtected) ? "" : SyncPairedKeyProtected.Trim();
+            if (SyncPairedKeyProtected.Length > 4096) SyncPairedKeyProtected = "";
+
+            if (!SyncPaired)
+            {
+                // Keep defaults clean when explicitly unpaired; key cleared on Unpair().
+                if (string.IsNullOrEmpty(SyncPairedKeyProtected))
+                {
+                    SyncPeerDeviceId = "";
+                    SyncPeerDeviceName = "";
+                }
+            }
+
+            NightScheduleUpdatedAtUtc = UpdatePolicy.NormalizeIsoUtcOrEmpty(NightScheduleUpdatedAtUtc);
+            NightScheduleSourceDeviceId = SanitizeSourceDeviceId(NightScheduleSourceDeviceId);
+            AudioPrefsUpdatedAtUtc = UpdatePolicy.NormalizeIsoUtcOrEmpty(AudioPrefsUpdatedAtUtc);
+            AudioPrefsSourceDeviceId = SanitizeSourceDeviceId(AudioPrefsSourceDeviceId);
+            WorkGuardUpdatedAtUtc = UpdatePolicy.NormalizeIsoUtcOrEmpty(WorkGuardUpdatedAtUtc);
+            WorkGuardSourceDeviceId = SanitizeSourceDeviceId(WorkGuardSourceDeviceId);
+            LastSyncUtc = UpdatePolicy.NormalizeIsoUtcOrEmpty(LastSyncUtc);
+            AlignedNightLockEndUtc = UpdatePolicy.NormalizeIsoUtcOrEmpty(AlignedNightLockEndUtc);
+
+            if (string.IsNullOrWhiteSpace(DeferredNightScheduleJson) || DeferredNightScheduleJson.Length > MaxDeferredNightJsonLength)
+            {
+                DeferredNightScheduleJson = "";
+                DeferredNightUpdatedAtUtc = "";
+                DeferredNightSourceDeviceId = "";
+            }
+            else
+            {
+                DeferredNightUpdatedAtUtc = UpdatePolicy.NormalizeIsoUtcOrEmpty(DeferredNightUpdatedAtUtc);
+                DeferredNightSourceDeviceId = SanitizeSourceDeviceId(DeferredNightSourceDeviceId);
+                if (string.IsNullOrEmpty(DeferredNightUpdatedAtUtc))
+                {
+                    DeferredNightScheduleJson = "";
+                    DeferredNightSourceDeviceId = "";
+                }
+            }
+
             return this;
+        }
+
+        private static string SanitizePeerName(string raw)
+        {
+            StringBuilder sb = new StringBuilder();
+            string trimmed = raw.Trim();
+            for (int i = 0; i < trimmed.Length && sb.Length < MaxDeviceNameLength; i++)
+            {
+                char ch = trimmed[i];
+                if (!char.IsControl(ch))
+                {
+                    sb.Append(ch);
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static string SanitizeSourceDeviceId(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim().ToLowerInvariant();
+            if (trimmed.Length > 64) trimmed = trimmed.Substring(0, 64);
+            return trimmed;
+        }
+
+        public void MarkNightScheduleModified(long utcEpochMs)
+        {
+            NightScheduleUpdatedAtUtc = FormatEpochMsToIsoUtcOrEmpty(utcEpochMs);
+            NightScheduleSourceDeviceId = DeviceId;
+        }
+
+        public void MarkAudioPrefsModified(long utcEpochMs)
+        {
+            AudioPrefsUpdatedAtUtc = FormatEpochMsToIsoUtcOrEmpty(utcEpochMs);
+            AudioPrefsSourceDeviceId = DeviceId;
+        }
+
+        public void MarkWorkGuardModified(long utcEpochMs)
+        {
+            WorkGuardUpdatedAtUtc = FormatEpochMsToIsoUtcOrEmpty(utcEpochMs);
+            WorkGuardSourceDeviceId = DeviceId;
         }
 
         public SchedulePolicy ToSchedulePolicy()
