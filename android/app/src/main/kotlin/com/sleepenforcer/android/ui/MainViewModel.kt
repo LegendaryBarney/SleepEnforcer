@@ -8,9 +8,13 @@ import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.engine.TriggerSource
 import com.sleepenforcer.android.platform.PermissionItemStatus
 import com.sleepenforcer.android.platform.PermissionSnapshot
+import com.sleepenforcer.android.update.UpdateCoordinator
+import com.sleepenforcer.android.update.UpdateUiSnapshot
 import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepGuardState
 import com.sleepenforcer.domain.SleepSettings
+import com.sleepenforcer.domain.update.UpdateCheckResult
+import com.sleepenforcer.domain.update.UpdateState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -78,6 +82,73 @@ class CoordinatorSleepEngineGateway(
     }
 }
 
+/**
+ * 更新協調層介面抽象，讓 MainViewModel 的更新流程可直接於純 JVM 單元測試注入 Fake。
+ */
+interface UpdateGateway {
+    val snapshot: StateFlow<UpdateUiSnapshot>
+    suspend fun checkForUpdates(isManual: Boolean): UpdateCheckResult?
+    suspend fun startDownloadAndVerify(): Boolean
+    fun cancelDownload()
+    fun launchVerifiedInstall(): Boolean
+    fun openUnknownAppSourcesSettings(): Boolean
+    fun onPermissionResumeCheck(): Boolean
+    suspend fun snoozeCurrentUpdate()
+    suspend fun skipCurrentUpdate()
+    suspend fun setAutoCheckUpdates(enabled: Boolean)
+}
+
+/**
+ * 實際執行期轉接至全域單例 UpdateCoordinator。
+ */
+class CoordinatorUpdateGateway(
+    private val coordinator: UpdateCoordinator
+) : UpdateGateway {
+    override val snapshot: StateFlow<UpdateUiSnapshot>
+        get() = coordinator.snapshot
+
+    override suspend fun checkForUpdates(isManual: Boolean): UpdateCheckResult? =
+        coordinator.checkForUpdates(isManual)
+
+    override suspend fun startDownloadAndVerify(): Boolean =
+        coordinator.startDownloadAndVerify()
+
+    override fun cancelDownload() =
+        coordinator.cancelDownload()
+
+    override fun launchVerifiedInstall(): Boolean =
+        coordinator.launchVerifiedInstall()
+
+    override fun openUnknownAppSourcesSettings(): Boolean =
+        coordinator.openUnknownAppSourcesSettings()
+
+    override fun onPermissionResumeCheck(): Boolean =
+        coordinator.onPermissionResumeCheck()
+
+    override suspend fun snoozeCurrentUpdate() =
+        coordinator.snoozeCurrentUpdate()
+
+    override suspend fun skipCurrentUpdate() =
+        coordinator.skipCurrentUpdate()
+
+    override suspend fun setAutoCheckUpdates(enabled: Boolean) =
+        coordinator.setAutoCheckUpdates(enabled)
+}
+
+private object NoOpUpdateGateway : UpdateGateway {
+    private val idleSnapshot = MutableStateFlow(UpdateUiSnapshot())
+    override val snapshot: StateFlow<UpdateUiSnapshot> = idleSnapshot
+    override suspend fun checkForUpdates(isManual: Boolean): UpdateCheckResult? = null
+    override suspend fun startDownloadAndVerify(): Boolean = false
+    override fun cancelDownload() = Unit
+    override fun launchVerifiedInstall(): Boolean = false
+    override fun openUnknownAppSourcesSettings(): Boolean = false
+    override fun onPermissionResumeCheck(): Boolean = false
+    override suspend fun snoozeCurrentUpdate() = Unit
+    override suspend fun skipCurrentUpdate() = Unit
+    override suspend fun setAutoCheckUpdates(enabled: Boolean) = Unit
+}
+
 data class MainUiState(
     val savedSettings: SleepSettings = SleepSettings(),
     val draftSettings: SleepSettings = SleepSettings(),
@@ -106,7 +177,10 @@ data class MainUiState(
     val snackbarMessage: String? = null,
     val nowLocal: LocalDateTime = LocalDateTime.now(),
     val isSaving: Boolean = false,
-    val isMelodyPreviewPlaying: Boolean = false
+    val isMelodyPreviewPlaying: Boolean = false,
+    val updateSnapshot: UpdateUiSnapshot = UpdateUiSnapshot(),
+    val showInstallPermissionDialog: Boolean = false,
+    val scrollToUpdateSectionNonce: Long = 0L
 ) {
     /**
      * 當輸入欄空白或數值超出 5～480 分鐘合法範圍時為 true，提供即時友善提示。
@@ -134,9 +208,11 @@ data class MainUiState(
 class MainViewModel(
     private val gateway: SleepEngineGateway,
     private val nowProvider: () -> LocalDateTime = { LocalDateTime.now() },
-    private val startClockTicker: Boolean = true
+    private val startClockTicker: Boolean = true,
+    updateGateway: UpdateGateway? = null
 ) : ViewModel() {
 
+    private val effectiveUpdateGateway: UpdateGateway = updateGateway ?: NoOpUpdateGateway
     private var hasInitializedSettings: Boolean = false
     private var lastShownTestCompletedEventId: Long = 0L
 
@@ -145,7 +221,8 @@ class MainViewModel(
             runtimeSnapshot = gateway.runtimeSnapshot.value,
             permissionSnapshot = gateway.currentPermissionSnapshot(),
             nowLocal = nowProvider(),
-            isMelodyPreviewPlaying = gateway.isMelodyPreviewPlaying.value
+            isMelodyPreviewPlaying = gateway.isMelodyPreviewPlaying.value,
+            updateSnapshot = effectiveUpdateGateway.snapshot.value
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -154,8 +231,19 @@ class MainViewModel(
         observeSettings()
         observeRuntimeSnapshot()
         observeMelodyPreview()
+        observeUpdateSnapshot()
         if (startClockTicker) {
             startClockUpdates()
+        }
+    }
+
+    private fun observeUpdateSnapshot() {
+        viewModelScope.launch {
+            effectiveUpdateGateway.snapshot.collect { snapshot ->
+                _uiState.update { current ->
+                    current.copy(updateSnapshot = snapshot)
+                }
+            }
         }
     }
 
@@ -497,6 +585,92 @@ class MainViewModel(
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    fun onAutoCheckUpdatesChanged(enabled: Boolean) {
+        viewModelScope.launch {
+            effectiveUpdateGateway.setAutoCheckUpdates(enabled)
+        }
+    }
+
+    fun onCheckForUpdatesClick() {
+        viewModelScope.launch {
+            effectiveUpdateGateway.checkForUpdates(isManual = true)
+        }
+    }
+
+    fun onStartOrInstallUpdateClick() {
+        val currentUpdate = effectiveUpdateGateway.snapshot.value
+        if (currentUpdate.state == UpdateState.ReadyToInstall) {
+            val launched = effectiveUpdateGateway.launchVerifiedInstall()
+            if (!launched && effectiveUpdateGateway.snapshot.value.needsInstallPermission) {
+                _uiState.update { it.copy(showInstallPermissionDialog = true) }
+            }
+            return
+        }
+        viewModelScope.launch {
+            val ok = effectiveUpdateGateway.startDownloadAndVerify()
+            if (!ok && effectiveUpdateGateway.snapshot.value.needsInstallPermission) {
+                _uiState.update { it.copy(showInstallPermissionDialog = true) }
+            }
+        }
+    }
+
+    fun onOpenInstallPermissionSettings() {
+        _uiState.update { it.copy(showInstallPermissionDialog = false) }
+        effectiveUpdateGateway.openUnknownAppSourcesSettings()
+    }
+
+    fun onDismissInstallPermissionDialog() {
+        _uiState.update { it.copy(showInstallPermissionDialog = false) }
+    }
+
+    fun onCancelUpdateDownload() {
+        effectiveUpdateGateway.cancelDownload()
+    }
+
+    fun onSnoozeUpdate() {
+        viewModelScope.launch {
+            effectiveUpdateGateway.snoozeCurrentUpdate()
+        }
+    }
+
+    fun onSkipUpdate() {
+        viewModelScope.launch {
+            effectiveUpdateGateway.skipCurrentUpdate()
+        }
+    }
+
+    /**
+     * 每次 `ON_RESUME` 檢查使用者是否已完成「允許安裝未知應用程式」授權；
+     * 若待授權旗標成立且已獲授權並處於非鎖屏狀態，自動接續下載或拉起安裝畫面。
+     */
+    fun onResumeRefreshUpdatePermission() {
+        val shouldContinue = effectiveUpdateGateway.onPermissionResumeCheck()
+        val latestSnapshot = effectiveUpdateGateway.snapshot.value
+        if (!latestSnapshot.needsInstallPermission && _uiState.value.showInstallPermissionDialog) {
+            _uiState.update { it.copy(showInstallPermissionDialog = false) }
+        }
+        if (!shouldContinue) return
+
+        _uiState.update { it.copy(showInstallPermissionDialog = false) }
+        if (latestSnapshot.state == UpdateState.ReadyToInstall) {
+            effectiveUpdateGateway.launchVerifiedInstall()
+        } else if (latestSnapshot.state == UpdateState.UpdateAvailable) {
+            viewModelScope.launch {
+                effectiveUpdateGateway.startDownloadAndVerify()
+            }
+        }
+    }
+
+    fun onNotificationOpenUpdateSection() {
+        _uiState.update {
+            it.copy(scrollToUpdateSectionNonce = it.scrollToUpdateSectionNonce + 1L)
+        }
+    }
+
+    fun consumeScrollToUpdateSection() {
+        _uiState.update { it.copy(scrollToUpdateSectionNonce = 0L) }
+    }
+
     override fun onCleared() {
         gateway.stopMelodyPreview()
         super.onCleared()
@@ -534,12 +708,16 @@ class MainViewModel(
         const val MSG_MELODY_PREVIEW_BLOCKED_IN_CALL =
             "目前正在通話或來電中，暫停播放試聽音樂"
 
-        fun factory(coordinator: SleepEngineCoordinator): ViewModelProvider.Factory {
+        fun factory(
+            coordinator: SleepEngineCoordinator,
+            updateCoordinator: UpdateCoordinator? = null
+        ): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     return MainViewModel(
-                        gateway = CoordinatorSleepEngineGateway(coordinator)
+                        gateway = CoordinatorSleepEngineGateway(coordinator),
+                        updateGateway = updateCoordinator?.let { CoordinatorUpdateGateway(it) }
                     ) as T
                 }
             }

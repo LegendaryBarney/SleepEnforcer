@@ -1,6 +1,7 @@
 package com.sleepenforcer.android.ui
 
 import android.Manifest
+import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -29,15 +30,23 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sleepenforcer.android.engine.SleepEngineCoordinator
+import com.sleepenforcer.android.platform.NotificationHelper
 import com.sleepenforcer.android.platform.PermissionId
+import com.sleepenforcer.android.ui.components.InstallPermissionGuideDialog
 import com.sleepenforcer.android.ui.components.MissingPermissionsDialog
 import com.sleepenforcer.android.ui.components.PermissionCenterCard
 import com.sleepenforcer.android.ui.components.SafeTestCard
@@ -45,9 +54,14 @@ import com.sleepenforcer.android.ui.components.ScheduleConfigCard
 import com.sleepenforcer.android.ui.components.StatusHeroCard
 import com.sleepenforcer.android.ui.components.TestCompletedDialog
 import com.sleepenforcer.android.ui.components.TestConfirmDialog
+import com.sleepenforcer.android.ui.components.UpdateAvailableBannerChip
+import com.sleepenforcer.android.ui.components.UpdateCard
 import com.sleepenforcer.android.ui.theme.SleepColors
 import com.sleepenforcer.android.ui.theme.SleepEnforcerTheme
+import com.sleepenforcer.android.update.ApkInstaller
+import com.sleepenforcer.android.update.UpdateCoordinator
 import com.sleepenforcer.domain.ReminderMode
+import kotlinx.coroutines.launch
 
 /**
  * SleepEnforcer Android 主設定與權限檢核畫面。
@@ -61,8 +75,12 @@ class MainActivity : ComponentActivity() {
         SleepEngineCoordinator.getInstance(applicationContext)
     }
 
+    private val updateCoordinator: UpdateCoordinator by lazy {
+        UpdateCoordinator.getInstance(applicationContext)
+    }
+
     private val viewModel: MainViewModel by viewModels {
-        MainViewModel.factory(coordinator)
+        MainViewModel.factory(coordinator, updateCoordinator)
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -86,12 +104,15 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
 
+        handleUpdateIntent(intent)
+
         setContent {
             SleepEnforcerTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                     viewModel.refreshPermissionsAndState()
+                    viewModel.onResumeRefreshUpdatePermission()
                 }
 
                 LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
@@ -121,9 +142,32 @@ class MainActivity : ComponentActivity() {
                     onDismissTestConfirmDialog = viewModel::onDismissTestConfirmDialog,
                     onConfirmStartTest = viewModel::onConfirmStartTest,
                     onDismissTestCompletedDialog = viewModel::onDismissTestCompletedDialog,
-                    onConsumeSnackbar = viewModel::consumeSnackbarMessage
+                    onConsumeSnackbar = viewModel::consumeSnackbarMessage,
+                    onAutoCheckUpdatesChanged = viewModel::onAutoCheckUpdatesChanged,
+                    onCheckForUpdatesClick = viewModel::onCheckForUpdatesClick,
+                    onStartOrInstallUpdateClick = viewModel::onStartOrInstallUpdateClick,
+                    onCancelUpdateDownload = viewModel::onCancelUpdateDownload,
+                    onSnoozeUpdate = viewModel::onSnoozeUpdate,
+                    onSkipUpdate = viewModel::onSkipUpdate,
+                    onOpenReleasesPageClick = { url -> ApkInstaller.openReleasesPage(this, url) },
+                    onOpenInstallPermissionSettings = viewModel::onOpenInstallPermissionSettings,
+                    onDismissInstallPermissionDialog = viewModel::onDismissInstallPermissionDialog,
+                    onConsumeScrollToUpdateSection = viewModel::consumeScrollToUpdateSection
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUpdateIntent(intent)
+    }
+
+    private fun handleUpdateIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(NotificationHelper.EXTRA_OPEN_UPDATE_SECTION, false) == true) {
+            intent.removeExtra(NotificationHelper.EXTRA_OPEN_UPDATE_SECTION)
+            viewModel.onNotificationOpenUpdateSection()
         }
     }
 
@@ -163,14 +207,42 @@ fun MainScreen(
     onDismissTestConfirmDialog: () -> Unit,
     onConfirmStartTest: () -> Unit,
     onDismissTestCompletedDialog: () -> Unit,
-    onConsumeSnackbar: () -> Unit
+    onConsumeSnackbar: () -> Unit,
+    onAutoCheckUpdatesChanged: (Boolean) -> Unit = {},
+    onCheckForUpdatesClick: () -> Unit = {},
+    onStartOrInstallUpdateClick: () -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onSnoozeUpdate: () -> Unit = {},
+    onSkipUpdate: () -> Unit = {},
+    onOpenReleasesPageClick: (String) -> Unit = {},
+    onOpenInstallPermissionSettings: () -> Unit = {},
+    onDismissInstallPermissionDialog: () -> Unit = {},
+    onConsumeScrollToUpdateSection: () -> Unit = {}
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
+    val scrollState = rememberScrollState()
+    val coroutineScope = rememberCoroutineScope()
+    var updateCardTopPx by remember { mutableIntStateOf(0) }
+
+    val scrollToUpdateCard: () -> Unit = {
+        coroutineScope.launch {
+            scrollState.animateScrollTo(updateCardTopPx)
+        }
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         val message = uiState.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
         onConsumeSnackbar()
+    }
+
+    LaunchedEffect(uiState.scrollToUpdateSectionNonce) {
+        if (uiState.scrollToUpdateSectionNonce > 0L) {
+            withFrameNanos { }
+            withFrameNanos { }
+            scrollState.animateScrollTo(updateCardTopPx)
+            onConsumeScrollToUpdateSection()
+        }
     }
 
     Scaffold(
@@ -197,7 +269,7 @@ fun MainScreen(
                 modifier = Modifier
                     .widthIn(max = 600.dp)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .padding(horizontal = 16.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
@@ -206,6 +278,11 @@ fun MainScreen(
                     previewSettings = uiState.previewSettings,
                     hasUnsavedChanges = uiState.hasUnsavedChanges,
                     nowLocal = uiState.nowLocal
+                )
+
+                UpdateAvailableBannerChip(
+                    snapshot = uiState.updateSnapshot,
+                    onClick = scrollToUpdateCard
                 )
 
                 PermissionCenterCard(
@@ -242,6 +319,20 @@ fun MainScreen(
                     onRequestRunTest = onRequestRunTest
                 )
 
+                UpdateCard(
+                    snapshot = uiState.updateSnapshot,
+                    onAutoCheckChanged = onAutoCheckUpdatesChanged,
+                    onCheckUpdatesClick = onCheckForUpdatesClick,
+                    onStartOrInstallClick = onStartOrInstallUpdateClick,
+                    onCancelDownloadClick = onCancelUpdateDownload,
+                    onSnoozeClick = onSnoozeUpdate,
+                    onSkipClick = onSkipUpdate,
+                    onOpenReleasesPageClick = onOpenReleasesPageClick,
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        updateCardTopPx = coords.positionInParent().y.toInt()
+                    }
+                )
+
                 Spacer(modifier = Modifier.height(12.dp))
             }
         }
@@ -266,6 +357,13 @@ fun MainScreen(
     if (uiState.showTestCompletedDialog) {
         TestCompletedDialog(
             onDismiss = onDismissTestCompletedDialog
+        )
+    }
+
+    if (uiState.showInstallPermissionDialog) {
+        InstallPermissionGuideDialog(
+            onGoToSettings = onOpenInstallPermissionSettings,
+            onDismiss = onDismissInstallPermissionDialog
         )
     }
 }
