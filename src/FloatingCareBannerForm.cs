@@ -26,11 +26,11 @@ namespace SleepEnforcer
     /// 2. WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW without WS_EX_APPWINDOW.
     /// 3. Displayed exclusively via ShowWindow(SW_SHOWNOACTIVATE) + SetWindowPos(SWP_NOACTIVATE).
     /// 4. WndProc intercepts WM_MOUSEACTIVATE and returns MA_NOACTIVATE.
-    /// 5. Owner-drawn dismiss '×' hitbox with zero child Button controls.
+    /// 5. Owner-drawn dismiss 'x' hitbox with zero child Button controls.
     /// </summary>
     public sealed class FloatingCareBannerForm : Form
     {
-        private const int BaseWidthPx = 560;
+        private const int BaseWidthPx = 580;
         private const int BaseHeightPx = 52;
         private const int BaseBottomMarginPx = 18;
         private const int BaseCornerRadiusPx = 12;
@@ -56,7 +56,7 @@ namespace SleepEnforcer
             DoubleBuffered = true;
             KeyPreview = false;
             TabStop = false;
-            BackColor = Color.FromArgb(18, 30, 38);
+            BackColor = ThemeTokens.CardSurface;
 
             SetStyle(
                 ControlStyles.AllPaintingInWmPaint |
@@ -94,17 +94,16 @@ namespace SleepEnforcer
             switch (kind)
             {
                 case FloatingBannerKind.EyeCarePreview:
-                    nextMessage = "【預覽】◉ 護眼時間：望向 6 公尺遠方（不搶焦點） — 剩 " + formattedCountdown;
+                    nextMessage = "【預覽】◉ 護眼時間：望向 6 公尺遠方（不搶焦點）";
                     break;
                 case FloatingBannerKind.PreBreakWarning:
                     nextMessage = string.Format(
-                        "◆ 30 秒後進入 {0} 分鐘久坐休息，請準備收尾起身  —  倒數 {1}",
-                        breakMinutes,
-                        formattedCountdown);
+                        "◆ 30 秒後進入 {0} 分鐘久坐大休息，請先暫停遊戲或存檔",
+                        breakMinutes);
                     break;
                 case FloatingBannerKind.EyeCare:
                 default:
-                    nextMessage = "◉ 護眼時間：請望向 6 公尺外遠方並多眨眼  —  剩 " + formattedCountdown;
+                    nextMessage = "◉ 護眼時間：請望向 6 公尺外遠方並多眨眼";
                     break;
             }
 
@@ -231,7 +230,7 @@ namespace SleepEnforcer
             }
 
             int radius = Math.Max(6, (int)Math.Round(BaseCornerRadiusPx * _dpiScale));
-            using (GraphicsPath path = CreateRoundedRectPath(new Rectangle(0, 0, Width, Height), radius))
+            using (GraphicsPath path = ThemeTokens.CreateRoundedRectPath(new Rectangle(0, 0, Width, Height), radius))
             {
                 Region oldRegion = Region;
                 Region = new Region(path);
@@ -242,30 +241,6 @@ namespace SleepEnforcer
                     oldRegion.Dispose();
                 }
             }
-        }
-
-        private static GraphicsPath CreateRoundedRectPath(Rectangle bounds, int radius)
-        {
-            GraphicsPath path = new GraphicsPath();
-            int diameter = radius * 2;
-            if (diameter > bounds.Width) diameter = bounds.Width;
-            if (diameter > bounds.Height) diameter = bounds.Height;
-            if (diameter <= 0)
-            {
-                path.AddRectangle(bounds);
-                return path;
-            }
-
-            Rectangle arc = new Rectangle(bounds.Location, new Size(diameter, diameter));
-            path.AddArc(arc, 180, 90);
-            arc.X = bounds.Right - diameter;
-            path.AddArc(arc, 270, 90);
-            arc.Y = bounds.Bottom - diameter;
-            path.AddArc(arc, 0, 90);
-            arc.X = bounds.Left;
-            path.AddArc(arc, 90, 90);
-            path.CloseFigure();
-            return path;
         }
 
         protected override void WndProc(ref Message m)
@@ -327,76 +302,107 @@ namespace SleepEnforcer
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
+            RenderBanner(e.Graphics, Width, Height, _dpiScale);
+        }
+
+        internal void RenderBanner(Graphics g, int width, int height, float dpiScale)
+        {
+            float scale = ThemeTokens.Clamp(dpiScale, 0.75f, 2.5f);
+            g.Clear(ThemeTokens.BgMidnight);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             bool isAmber = (_kind == FloatingBannerKind.PreBreakWarning);
-            Color bgColor = isAmber ? Color.FromArgb(38, 28, 16) : Color.FromArgb(18, 30, 38);
-            Color accentColor = isAmber ? Color.FromArgb(245, 158, 11) : Color.FromArgb(45, 212, 191);
-            Color textColor = isAmber ? Color.FromArgb(254, 243, 199) : Color.FromArgb(226, 248, 245);
+            Color bgColor = isAmber ? ThemeTokens.PillWarnBg : ThemeTokens.CardSurface;
+            Color borderColor = isAmber ? ThemeTokens.PillWarnBorder : ThemeTokens.CardBorder;
+            Color stripeColor = isAmber ? ThemeTokens.PillWarnText : ThemeTokens.IceBlue;
+            Color textColor = isAmber ? Color.FromArgb(254, 243, 199) : ThemeTokens.TextPrimary;
+            Color chipBg = ThemeTokens.InputSurface;
+            Color chipBorder = isAmber ? ThemeTokens.PillWarnBorder : ThemeTokens.CardBorderAccent;
+            Color chipText = isAmber ? ThemeTokens.PillWarnText : ThemeTokens.IceBlueLight;
             Color closeBgColor = _closeHovered
-                ? Color.FromArgb(70, accentColor.R, accentColor.G, accentColor.B)
-                : Color.FromArgb(26, 255, 255, 255);
-            Color closeFgColor = _closeHovered ? Color.White : Color.FromArgb(180, 200, 210);
+                ? Color.FromArgb(64, stripeColor.R, stripeColor.G, stripeColor.B)
+                : Color.FromArgb(24, 255, 255, 255);
+            Color closeFgColor = _closeHovered ? Color.White : ThemeTokens.TextSecondary;
 
-            int radius = Math.Max(6, (int)Math.Round(BaseCornerRadiusPx * _dpiScale));
-            int stripeWidth = Math.Max(4, (int)Math.Round(5 * _dpiScale));
-            int closeSize = Math.Max(24, (int)Math.Round(26 * _dpiScale));
-            int rightPadding = Math.Max(10, (int)Math.Round(12 * _dpiScale));
-            int leftPadding = stripeWidth + Math.Max(12, (int)Math.Round(14 * _dpiScale));
+            int radius = Math.Max(6, (int)Math.Round(BaseCornerRadiusPx * scale));
+            int stripeWidth = Math.Max(4, (int)Math.Round(4f * scale));
+            int closeSize = Math.Max(22, (int)Math.Round(26f * scale));
+            int rightPadding = Math.Max(10, (int)Math.Round(12f * scale));
+            int chipGap = Math.Max(8, (int)Math.Round(10f * scale));
+            int leftPadding = stripeWidth + Math.Max(12, (int)Math.Round(14f * scale));
 
             _closeButtonRect = new Rectangle(
-                Width - rightPadding - closeSize,
-                (Height - closeSize) / 2,
+                width - rightPadding - closeSize,
+                (height - closeSize) / 2,
                 closeSize,
                 closeSize);
 
-            Rectangle outerRect = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (GraphicsPath outerPath = CreateRoundedRectPath(outerRect, radius))
-            using (SolidBrush bgBrush = new SolidBrush(bgColor))
-            using (SolidBrush stripeBrush = new SolidBrush(accentColor))
-            using (Pen borderPen = new Pen(accentColor, 1.5f))
-            {
-                g.FillPath(bgBrush, outerPath);
+            ThemeTokens.DrawLeftStripeCard(
+                g,
+                new Rectangle(0, 0, width, height),
+                radius,
+                bgColor,
+                borderColor,
+                stripeColor,
+                stripeWidth);
 
-                // Left accent stripe clipped cleanly inside rounded corners
-                GraphicsState prevState = g.Save();
-                g.SetClip(outerPath, CombineMode.Intersect);
-                g.FillRectangle(stripeBrush, 0, 0, stripeWidth, Height);
-                g.Restore(prevState);
+            // Monospace countdown chip (GraphicsUnit.Pixel scaled by dpiScale)
+            float textPx = ThemeTokens.ToPixelSize(9.8f, scale);
+            float timerPx = ThemeTokens.ToPixelSize(11f, scale);
 
-                g.DrawPath(borderPen, outerPath);
-            }
-
-            // Text area
-            Rectangle textRect = new Rectangle(
-                leftPadding,
-                0,
-                Math.Max(40, _closeButtonRect.Left - leftPadding - 8),
-                Height);
-
-            float fontSize = 10.2f;
-            using (Font textFont = new Font("Microsoft JhengHei UI", fontSize, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font textFont = new Font(ThemeTokens.UiFontFamily, textPx, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font timerFont = new Font(ThemeTokens.MonoFontFamily, timerPx, FontStyle.Bold, GraphicsUnit.Pixel))
             using (SolidBrush textBrush = new SolidBrush(textColor))
-            using (StringFormat sf = new StringFormat())
+            using (SolidBrush chipTextBrush = new SolidBrush(chipText))
+            using (StringFormat leftFormat = new StringFormat())
+            using (StringFormat centerFormat = new StringFormat())
             {
-                sf.Alignment = StringAlignment.Near;
-                sf.LineAlignment = StringAlignment.Center;
-                sf.Trimming = StringTrimming.EllipsisCharacter;
-                sf.FormatFlags = StringFormatFlags.NoWrap;
-                g.DrawString(_messageText, textFont, textBrush, textRect, sf);
+                leftFormat.Alignment = StringAlignment.Near;
+                leftFormat.LineAlignment = StringAlignment.Center;
+                leftFormat.Trimming = StringTrimming.EllipsisCharacter;
+                leftFormat.FormatFlags = StringFormatFlags.NoWrap;
+
+                centerFormat.Alignment = StringAlignment.Center;
+                centerFormat.LineAlignment = StringAlignment.Center;
+                centerFormat.FormatFlags = StringFormatFlags.NoWrap;
+
+                SizeF timerMeasured = g.MeasureString(_countdownText, timerFont);
+                int chipW = Math.Max((int)Math.Round(56f * scale), (int)Math.Ceiling(timerMeasured.Width) + (int)Math.Round(16f * scale));
+                int chipH = Math.Max(22, (int)Math.Round(28f * scale));
+                Rectangle chipRect = new Rectangle(
+                    _closeButtonRect.Left - chipGap - chipW,
+                    (height - chipH) / 2,
+                    chipW,
+                    chipH);
+
+                ThemeTokens.FillAndStrokeRoundedRect(
+                    g,
+                    chipRect,
+                    Math.Max(5, (int)Math.Round(7f * scale)),
+                    chipBg,
+                    chipBorder,
+                    1f);
+                g.DrawString(_countdownText, timerFont, chipTextBrush, chipRect, centerFormat);
+
+                // Message text area
+                Rectangle textRect = new Rectangle(
+                    leftPadding,
+                    0,
+                    Math.Max(40, chipRect.Left - leftPadding - Math.Max(8, (int)Math.Round(10f * scale))),
+                    height);
+                g.DrawString(_messageText, textFont, textBrush, textRect, leftFormat);
             }
 
-            // Owner-drawn dismiss '×' circle button
+            // Owner-drawn dismiss 'x' circle glyph
             using (SolidBrush closeBrush = new SolidBrush(closeBgColor))
-            using (Pen crossPen = new Pen(closeFgColor, Math.Max(1.6f, 1.8f * _dpiScale)))
+            using (Pen crossPen = new Pen(closeFgColor, Math.Max(1.5f, 1.7f * scale)))
             {
                 crossPen.StartCap = LineCap.Round;
                 crossPen.EndCap = LineCap.Round;
                 g.FillEllipse(closeBrush, _closeButtonRect);
 
-                int pad = Math.Max(7, (int)Math.Round(closeSize * 0.31f));
+                int pad = Math.Max(6, (int)Math.Round(closeSize * 0.31f));
                 g.DrawLine(
                     crossPen,
                     _closeButtonRect.Left + pad,

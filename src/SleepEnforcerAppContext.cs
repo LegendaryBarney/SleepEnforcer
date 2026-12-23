@@ -17,6 +17,15 @@ namespace SleepEnforcer
     /// </summary>
     public sealed class SleepEnforcerAppContext : ApplicationContext
     {
+        private enum BalloonKind
+        {
+            None = 0,
+            Update = 1,
+            PreLock = 2,
+            EyeCarePreWarning = 3,
+            SedentaryPreWarning = 4
+        }
+
         private readonly string _settingsPath;
         private readonly object _settingsSync = new object();
         private AppSettings _settings;
@@ -28,6 +37,7 @@ namespace SleepEnforcer
         private readonly WindowsMuteGuard _muteGuard;
         private readonly SemanticVersion _currentVersion;
         private readonly UpdateCoordinator _updateCoordinator;
+        private readonly SyncCoordinator _syncCoordinator;
         private readonly string _updatedFromVersion;
         private readonly NotifyIcon _notifyIcon;
         private readonly ContextMenuStrip _trayMenu;
@@ -50,6 +60,7 @@ namespace SleepEnforcer
         private DateTime? _testLockEndUtc;
         private DateTime _lastPrimaryWarningForStart = DateTime.MinValue;
         private DateTime _lastOneMinuteWarningForStart = DateTime.MinValue;
+        private BalloonKind _lastBalloonKind = BalloonKind.None;
         private bool _wasGuardBusy;
         private bool _autoApplyAfterDownload;
         private bool _pendingUpdatedNotice;
@@ -104,6 +115,24 @@ namespace SleepEnforcer
                 true);
             _updateCoordinator.StatusChanged += OnUpdateStatusChanged;
             _updateCoordinator.ReminderRequested += OnUpdateReminderRequested;
+
+            _syncCoordinator = new SyncCoordinator(
+                GetCurrentSettingsSnapshot(),
+                new DpapiSyncKeyProtector(),
+                delegate { return DateTime.UtcNow; },
+                GetActiveScheduledLockEndMs,
+                TimeZoneInfo.Local,
+                _settings.SyncListenPort,
+                SyncConstants.DiscoveryUdpPort,
+                true,
+                false,
+                false);
+            _syncCoordinator.PairingCompleted += OnSyncPairingCompleted;
+            _syncCoordinator.RemoteSettingsApplied += OnSyncRemoteSettingsApplied;
+            _syncCoordinator.RemoteActivityResetReceived += OnSyncRemoteActivityResetReceived;
+            _syncCoordinator.RemoteLockAlignReceived += OnSyncRemoteLockAlignReceived;
+            _syncCoordinator.RemoteUnpaired += OnSyncRemoteUnpaired;
+            _syncCoordinator.StatusChanged += OnSyncStatusChanged;
 
             _standbyIcon = TrayIconFactory.CreateStatusIcon(false);
             _lockedIcon = TrayIconFactory.CreateStatusIcon(true);
@@ -197,6 +226,13 @@ namespace SleepEnforcer
 
             TryShowPendingUpdatedNotice();
             _updateCoordinator.StartBackgroundSchedule();
+            try
+            {
+                _syncCoordinator.Start();
+            }
+            catch
+            {
+            }
         }
 
         private void OnExternalShowSettingsSignal(object state, bool timedOut)
@@ -236,7 +272,7 @@ namespace SleepEnforcer
             catch
             {
             }
-            return new SemanticVersion(2, 3, 0);
+            return new SemanticVersion(2, 4, 0);
         }
 
         private bool IsGuardBusy()
@@ -289,8 +325,24 @@ namespace SleepEnforcer
             }
         }
 
+        private void ShowTypedBalloonTip(BalloonKind kind, int timeoutMs, string title, string text, ToolTipIcon icon)
+        {
+            _lastBalloonKind = kind;
+            _notifyIcon.ShowBalloonTip(timeoutMs, title, text, icon);
+        }
+
         private void OnNotifyBalloonClicked(object sender, EventArgs e)
         {
+            BalloonKind kind = _lastBalloonKind;
+            _lastBalloonKind = BalloonKind.None;
+
+            // Only Update and PreLock balloons open the settings window;
+            // clicking EyeCare / Sedentary pre-warning balloons must never steal focus from games.
+            if (kind != BalloonKind.Update && kind != BalloonKind.PreLock)
+            {
+                return;
+            }
+
             if (_disposed || IsGuardBusy())
             {
                 return;
@@ -370,7 +422,8 @@ namespace SleepEnforcer
                     return;
                 }
 
-                _notifyIcon.ShowBalloonTip(
+                ShowTypedBalloonTip(
+                    BalloonKind.Update,
                     7000,
                     "SleepEnforcer 發現新版本 v" + candidate.Version.ToString(),
                     "點擊此通知開啟設定視窗檢視更新說明並一鍵升級（不會自動重啟）。",
@@ -386,7 +439,8 @@ namespace SleepEnforcer
             }
 
             _pendingUpdatedNotice = false;
-            _notifyIcon.ShowBalloonTip(
+            ShowTypedBalloonTip(
+                BalloonKind.Update,
                 7000,
                 "SleepEnforcer 已更新至 v" + _currentVersion.ToString(),
                 "既有設定與開機自啟已完整保留。",
@@ -500,6 +554,17 @@ namespace SleepEnforcer
 
             try
             {
+                if (_syncCoordinator != null)
+                {
+                    _syncCoordinator.Dispose();
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
                 _sedentaryController.ForceReleaseAll();
             }
             catch
@@ -545,6 +610,19 @@ namespace SleepEnforcer
 
             if (_settingsForm == null || _settingsForm.IsDisposed)
             {
+                SettingsSyncHooks syncHooks = new SettingsSyncHooks
+                {
+                    GetStatusSnapshot = delegate { return _syncCoordinator.GetStatusSnapshot(); },
+                    StartPairingSession = delegate { return _syncCoordinator.StartPairingSession(); },
+                    CancelPairingSession = delegate { _syncCoordinator.CancelPairingSession(); },
+                    TriggerImmediateSync = delegate { return _syncCoordinator.TriggerImmediateSync(); },
+                    Unpair = OnUserRequestedUnpair,
+                    IsRecentlyResetByRemote = delegate
+                    {
+                        return _lastSedentarySnapshot != null && _lastSedentarySnapshot.IsRecentlyResetByRemote;
+                    }
+                };
+
                 _settingsForm = new SettingsForm(
                     GetCurrentSettingsSnapshot(),
                     _standbyIcon,
@@ -559,12 +637,14 @@ namespace SleepEnforcer
                     OnRequestStartOrApplyUpdate,
                     delegate { _autoApplyAfterDownload = false; _updateCoordinator.CancelActiveOperation(); },
                     delegate { _updateCoordinator.SnoozeCurrentCandidate(); },
-                    delegate { _updateCoordinator.SkipCurrentCandidate(); });
+                    delegate { _updateCoordinator.SkipCurrentCandidate(); },
+                    syncHooks);
             }
             else
             {
                 _settingsForm.RefreshFromSettings(GetCurrentSettingsSnapshot());
                 _settingsForm.ApplyUpdateSnapshot(_updateCoordinator.GetSnapshot());
+                _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
             }
 
             if (selectWorkTab)
@@ -593,15 +673,68 @@ namespace SleepEnforcer
 
         private void OnSettingsSaved(AppSettings updated)
         {
+            long nowMs = SyncPlatformHelper.UtcNowEpochMs();
+            bool syncCategoriesChanged = false;
+            bool syncFlagsChanged = false;
             AppSettings savedSnapshot;
+
             lock (_settingsSync)
             {
+                AppSettings prev = _settings.Clone();
                 AppSettings merged = updated.Clone();
+
                 // Preserve background-managed update metadata while keeping user's AutoCheckUpdates toggle.
-                merged.LastUpdateCheckUtc = _settings.LastUpdateCheckUtc;
-                merged.SkippedUpdateVersion = _settings.SkippedUpdateVersion;
-                merged.SnoozedUpdateVersion = _settings.SnoozedUpdateVersion;
-                merged.SnoozedUntilUtc = _settings.SnoozedUntilUtc;
+                merged.LastUpdateCheckUtc = prev.LastUpdateCheckUtc;
+                merged.SkippedUpdateVersion = prev.SkippedUpdateVersion;
+                merged.SnoozedUpdateVersion = prev.SnoozedUpdateVersion;
+                merged.SnoozedUntilUtc = prev.SnoozedUntilUtc;
+
+                // Preserve device identity, pairing state, protected master key, and sync metadata.
+                merged.DeviceId = prev.DeviceId;
+                merged.DeviceName = prev.DeviceName;
+                merged.SyncPaired = prev.SyncPaired;
+                merged.SyncPeerDeviceId = prev.SyncPeerDeviceId;
+                merged.SyncPeerDeviceName = prev.SyncPeerDeviceName;
+                merged.SyncPeerLastIp = prev.SyncPeerLastIp;
+                merged.SyncPeerLastPort = prev.SyncPeerLastPort;
+                merged.SyncPairedKeyProtected = prev.SyncPairedKeyProtected;
+                merged.SyncListenPort = prev.SyncListenPort;
+                merged.NightScheduleUpdatedAtUtc = prev.NightScheduleUpdatedAtUtc;
+                merged.NightScheduleSourceDeviceId = prev.NightScheduleSourceDeviceId;
+                merged.AudioPrefsUpdatedAtUtc = prev.AudioPrefsUpdatedAtUtc;
+                merged.AudioPrefsSourceDeviceId = prev.AudioPrefsSourceDeviceId;
+                merged.WorkGuardUpdatedAtUtc = prev.WorkGuardUpdatedAtUtc;
+                merged.WorkGuardSourceDeviceId = prev.WorkGuardSourceDeviceId;
+                merged.LastSyncUtc = prev.LastSyncUtc;
+                merged.AlignedNightLockEndUtc = prev.AlignedNightLockEndUtc;
+                merged.DeferredNightScheduleJson = prev.DeferredNightScheduleJson;
+                merged.DeferredNightUpdatedAtUtc = prev.DeferredNightUpdatedAtUtc;
+                merged.DeferredNightSourceDeviceId = prev.DeferredNightSourceDeviceId;
+
+                merged.Sanitize();
+
+                if (DidNightCategoryChange(prev, merged))
+                {
+                    merged.MarkNightScheduleModified(nowMs);
+                    syncCategoriesChanged = true;
+                }
+                if (DidAudioCategoryChange(prev, merged))
+                {
+                    merged.MarkAudioPrefsModified(nowMs);
+                    syncCategoriesChanged = true;
+                }
+                if (DidWorkCategoryChange(prev, merged))
+                {
+                    merged.MarkWorkGuardModified(nowMs);
+                    syncCategoriesChanged = true;
+                }
+
+                syncFlagsChanged =
+                    prev.SyncNightScheduleEnabled != merged.SyncNightScheduleEnabled
+                    || prev.SyncAudioPreferencesEnabled != merged.SyncAudioPreferencesEnabled
+                    || prev.SyncWorkGuardEnabled != merged.SyncWorkGuardEnabled
+                    || prev.SyncActivityResetEnabled != merged.SyncActivityResetEnabled;
+
                 _settings = merged.Sanitize();
                 savedSnapshot = _settings.Clone();
                 AppSettings.Save(_settings, _settingsPath);
@@ -614,11 +747,408 @@ namespace SleepEnforcer
             UpdateAutoStartMenuLabel(autoStartOk);
             UpdateTrayVisuals(_lockController.IsLocked);
 
+            if (_settingsForm != null && !_settingsForm.IsDisposed)
+            {
+                _settingsForm.UpdateBaseSettings(savedSnapshot);
+            }
+
+            if (syncCategoriesChanged || syncFlagsChanged)
+            {
+                _syncCoordinator.NotifyLocalSettingsChanged(savedSnapshot);
+            }
+            else
+            {
+                _syncCoordinator.UpdateSettingsSnapshot(savedSnapshot);
+            }
+
             // Reset warning memory when schedule changes
             _lastPrimaryWarningForStart = DateTime.MinValue;
             _lastOneMinuteWarningForStart = DateTime.MinValue;
 
             EvaluateState();
+        }
+
+        private static bool DidBoolArraysDiffer(bool[] a, bool[] b)
+        {
+            if (a == null && b == null) return false;
+            if (a == null || b == null || a.Length != b.Length) return true;
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (a[i] != b[i]) return true;
+            }
+            return false;
+        }
+
+        private static bool DidNightCategoryChange(AppSettings a, AppSettings b)
+        {
+            return a.ScheduleEnabled != b.ScheduleEnabled
+                || a.StartHour != b.StartHour
+                || a.StartMinute != b.StartMinute
+                || a.DurationMinutes != b.DurationMinutes
+                || DidBoolArraysDiffer(a.EnabledDays, b.EnabledDays)
+                || a.PreWarningMinutes != b.PreWarningMinutes
+                || !string.Equals(a.ReminderMessage, b.ReminderMessage, StringComparison.Ordinal);
+        }
+
+        private static bool DidAudioCategoryChange(AppSettings a, AppSettings b)
+        {
+            return !string.Equals(a.ReminderMode, b.ReminderMode, StringComparison.Ordinal)
+                || a.MusicVolumePercent != b.MusicVolumePercent
+                || a.AutoMuteOnLock != b.AutoMuteOnLock;
+        }
+
+        private static bool DidWorkCategoryChange(AppSettings a, AppSettings b)
+        {
+            return a.SedentaryGuardEnabled != b.SedentaryGuardEnabled
+                || a.WorkStartHour != b.WorkStartHour
+                || a.WorkStartMinute != b.WorkStartMinute
+                || a.WorkEndHour != b.WorkEndHour
+                || a.WorkEndMinute != b.WorkEndMinute
+                || DidBoolArraysDiffer(a.WorkEnabledDays, b.WorkEnabledDays)
+                || a.EyeCareIntervalMinutes != b.EyeCareIntervalMinutes
+                || a.EyeCareDurationSeconds != b.EyeCareDurationSeconds
+                || a.SedentaryMultiplier != b.SedentaryMultiplier
+                || a.SedentaryBreakMinutes != b.SedentaryBreakMinutes;
+        }
+
+        private long GetAlignedNightLockEndMsLocked(long nowUtcMs)
+        {
+            long endMs = AppSettings.ParseIsoUtcToEpochMsOrZero(_settings.AlignedNightLockEndUtc);
+            if (endMs <= nowUtcMs)
+            {
+                return 0L;
+            }
+            long capMs = nowUtcMs + SyncConstants.MaxLockAlignMs;
+            return endMs > capMs ? capMs : endMs;
+        }
+
+        private long GetActiveScheduledLockEndMs()
+        {
+            DateTime now = DateTime.Now;
+            DateTime utcNow = DateTime.UtcNow;
+            long nowMs = SyncPlatformHelper.ToEpochMs(utcNow);
+            TimeSpan schedRem = _schedulePolicy != null ? _schedulePolicy.GetRemainingLockDuration(now) : TimeSpan.Zero;
+            long schedEndMs = schedRem > TimeSpan.Zero ? SyncPlatformHelper.ToEpochMs(utcNow.Add(schedRem)) : 0L;
+            long alignedEndMs;
+            lock (_settingsSync)
+            {
+                alignedEndMs = GetAlignedNightLockEndMsLocked(nowMs);
+            }
+            return schedEndMs >= alignedEndMs ? schedEndMs : alignedEndMs;
+        }
+
+        private TimeSpan GetRemainingAlignedNightLockDuration(DateTime utcNow)
+        {
+            long nowMs = SyncPlatformHelper.ToEpochMs(utcNow);
+            long alignedEndMs;
+            bool clearedExpired = false;
+            lock (_settingsSync)
+            {
+                if (!string.IsNullOrEmpty(_settings.AlignedNightLockEndUtc))
+                {
+                    long rawEndMs = AppSettings.ParseIsoUtcToEpochMsOrZero(_settings.AlignedNightLockEndUtc);
+                    if (rawEndMs <= nowMs)
+                    {
+                        _settings.AlignedNightLockEndUtc = "";
+                        AppSettings.Save(_settings, _settingsPath);
+                        clearedExpired = true;
+                        alignedEndMs = 0L;
+                    }
+                    else
+                    {
+                        long capMs = nowMs + SyncConstants.MaxLockAlignMs;
+                        alignedEndMs = rawEndMs > capMs ? capMs : rawEndMs;
+                    }
+                }
+                else
+                {
+                    alignedEndMs = 0L;
+                }
+            }
+
+            if (clearedExpired)
+            {
+                _syncCoordinator.UpdateSettingsSnapshot(GetCurrentSettingsSnapshot());
+            }
+
+            if (alignedEndMs <= nowMs)
+            {
+                return TimeSpan.Zero;
+            }
+            return TimeSpan.FromMilliseconds(alignedEndMs - nowMs);
+        }
+
+        private void OnUserRequestedUnpair()
+        {
+            _syncCoordinator.Unpair();
+            AppSettings snapshot;
+            lock (_settingsSync)
+            {
+                _settings.SyncPaired = false;
+                _settings.SyncPeerDeviceId = "";
+                _settings.SyncPeerDeviceName = "";
+                _settings.SyncPeerLastIp = "";
+                _settings.SyncPairedKeyProtected = "";
+                _settings.LastSyncUtc = "";
+                _settings.AlignedNightLockEndUtc = "";
+                _settings.Sanitize();
+                snapshot = _settings.Clone();
+                AppSettings.Save(_settings, _settingsPath);
+            }
+            if (_settingsForm != null && !_settingsForm.IsDisposed)
+            {
+                _settingsForm.UpdateBaseSettings(snapshot);
+                _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
+            }
+        }
+
+        private void OnSyncPairingCompleted(AppSettings updatedSettings)
+        {
+            if (_disposed || updatedSettings == null)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                AppSettings savedSnapshot;
+                lock (_settingsSync)
+                {
+                    _settings.SyncPaired = updatedSettings.SyncPaired;
+                    _settings.SyncPeerDeviceId = updatedSettings.SyncPeerDeviceId;
+                    _settings.SyncPeerDeviceName = updatedSettings.SyncPeerDeviceName;
+                    _settings.SyncPeerLastIp = updatedSettings.SyncPeerLastIp;
+                    _settings.SyncPeerLastPort = updatedSettings.SyncPeerLastPort;
+                    _settings.SyncPairedKeyProtected = updatedSettings.SyncPairedKeyProtected;
+                    _settings.Sanitize();
+                    savedSnapshot = _settings.Clone();
+                    AppSettings.Save(_settings, _settingsPath);
+                }
+
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    _settingsForm.UpdateBaseSettings(savedSnapshot);
+                    _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
+                }
+            }, null);
+        }
+
+        private void OnSyncRemoteSettingsApplied(AppSettings mergedSettings, SyncMergeResult mergeResult)
+        {
+            if (_disposed || mergedSettings == null)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                AppSettings savedSnapshot;
+                lock (_settingsSync)
+                {
+                    AppSettings next = _settings.Clone();
+
+                    // Apply synced night schedule fields & metadata
+                    next.ScheduleEnabled = mergedSettings.ScheduleEnabled;
+                    next.StartHour = mergedSettings.StartHour;
+                    next.StartMinute = mergedSettings.StartMinute;
+                    next.DurationMinutes = mergedSettings.DurationMinutes;
+                    next.EnabledDays = (bool[])mergedSettings.EnabledDays.Clone();
+                    next.PreWarningMinutes = mergedSettings.PreWarningMinutes;
+                    next.ReminderMessage = mergedSettings.ReminderMessage;
+                    next.NightScheduleUpdatedAtUtc = mergedSettings.NightScheduleUpdatedAtUtc;
+                    next.NightScheduleSourceDeviceId = mergedSettings.NightScheduleSourceDeviceId;
+
+                    // Apply synced audio prefs & metadata
+                    next.ReminderMode = mergedSettings.ReminderMode;
+                    next.MusicVolumePercent = mergedSettings.MusicVolumePercent;
+                    next.AutoMuteOnLock = mergedSettings.AutoMuteOnLock;
+                    next.AudioPrefsUpdatedAtUtc = mergedSettings.AudioPrefsUpdatedAtUtc;
+                    next.AudioPrefsSourceDeviceId = mergedSettings.AudioPrefsSourceDeviceId;
+
+                    // Apply synced work guard params & metadata
+                    next.SedentaryGuardEnabled = mergedSettings.SedentaryGuardEnabled;
+                    next.WorkStartHour = mergedSettings.WorkStartHour;
+                    next.WorkStartMinute = mergedSettings.WorkStartMinute;
+                    next.WorkEndHour = mergedSettings.WorkEndHour;
+                    next.WorkEndMinute = mergedSettings.WorkEndMinute;
+                    next.WorkEnabledDays = (bool[])mergedSettings.WorkEnabledDays.Clone();
+                    next.EyeCareIntervalMinutes = mergedSettings.EyeCareIntervalMinutes;
+                    next.EyeCareDurationSeconds = mergedSettings.EyeCareDurationSeconds;
+                    next.SedentaryMultiplier = mergedSettings.SedentaryMultiplier;
+                    next.SedentaryBreakMinutes = mergedSettings.SedentaryBreakMinutes;
+                    next.WorkGuardUpdatedAtUtc = mergedSettings.WorkGuardUpdatedAtUtc;
+                    next.WorkGuardSourceDeviceId = mergedSettings.WorkGuardSourceDeviceId;
+
+                    // Sync runtime state metadata (never overwriting local-only AutoStart/BlockController/Updates)
+                    next.LastSyncUtc = mergedSettings.LastSyncUtc;
+                    next.SyncPeerLastIp = mergedSettings.SyncPeerLastIp;
+                    next.AlignedNightLockEndUtc = mergedSettings.AlignedNightLockEndUtc;
+                    next.DeferredNightScheduleJson = mergedSettings.DeferredNightScheduleJson;
+                    next.DeferredNightUpdatedAtUtc = mergedSettings.DeferredNightUpdatedAtUtc;
+                    next.DeferredNightSourceDeviceId = mergedSettings.DeferredNightSourceDeviceId;
+
+                    _settings = next.Sanitize();
+                    savedSnapshot = _settings.Clone();
+                    AppSettings.Save(_settings, _settingsPath);
+                }
+
+                _schedulePolicy = savedSnapshot.ToSchedulePolicy();
+                _sedentaryStateMachine.UpdateSettings(savedSnapshot, DateTime.Now, DateTime.UtcNow);
+                _lastPrimaryWarningForStart = DateTime.MinValue;
+                _lastOneMinuteWarningForStart = DateTime.MinValue;
+
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    if (_settingsForm.Visible)
+                    {
+                        _settingsForm.RefreshFromSettings(savedSnapshot);
+                    }
+                    else
+                    {
+                        _settingsForm.UpdateBaseSettings(savedSnapshot);
+                    }
+                }
+
+                // Do NOT echo back to peer and do NOT auto-show SettingsForm.
+                EvaluateState();
+            }, null);
+        }
+
+        private void OnSyncRemoteActivityResetReceived(string reason, long occurredAtMs)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (_sedentaryStateMachine.ApplyRemoteActivityReset(DateTime.UtcNow))
+                {
+                    EvaluateState();
+                }
+            }, null);
+        }
+
+        private void OnSyncRemoteLockAlignReceived(long activeScheduledLockEndMs, string reminderMessage, string windowRange)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                long nowMs = SyncPlatformHelper.UtcNowEpochMs();
+                if (activeScheduledLockEndMs <= nowMs)
+                {
+                    return;
+                }
+
+                long clampedEndMs = Math.Min(activeScheduledLockEndMs, nowMs + SyncConstants.MaxLockAlignMs);
+                AppSettings savedSnapshot = null;
+                lock (_settingsSync)
+                {
+                    if (!_settings.SyncPaired || !_settings.SyncNightScheduleEnabled)
+                    {
+                        return;
+                    }
+                    long existingEndMs = GetAlignedNightLockEndMsLocked(nowMs);
+                    long effectiveEndMs = clampedEndMs > existingEndMs ? clampedEndMs : existingEndMs;
+                    _settings.AlignedNightLockEndUtc = AppSettings.FormatEpochMsToIsoUtcOrEmpty(effectiveEndMs);
+                    _settings.Sanitize();
+                    savedSnapshot = _settings.Clone();
+                    AppSettings.Save(_settings, _settingsPath);
+                }
+
+                if (savedSnapshot != null)
+                {
+                    _syncCoordinator.UpdateSettingsSnapshot(savedSnapshot);
+                    if (_settingsForm != null && !_settingsForm.IsDisposed)
+                    {
+                        _settingsForm.UpdateBaseSettings(savedSnapshot);
+                    }
+                    EvaluateState();
+                }
+            }, null);
+        }
+
+        private void OnSyncRemoteUnpaired()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                AppSettings savedSnapshot;
+                lock (_settingsSync)
+                {
+                    _settings.SyncPaired = false;
+                    _settings.SyncPeerDeviceId = "";
+                    _settings.SyncPeerDeviceName = "";
+                    _settings.SyncPeerLastIp = "";
+                    _settings.SyncPairedKeyProtected = "";
+                    _settings.LastSyncUtc = "";
+                    _settings.AlignedNightLockEndUtc = "";
+                    _settings.Sanitize();
+                    savedSnapshot = _settings.Clone();
+                    AppSettings.Save(_settings, _settingsPath);
+                }
+
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    _settingsForm.UpdateBaseSettings(savedSnapshot);
+                    _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
+                }
+            }, null);
+        }
+
+        private void OnSyncStatusChanged(SyncStatusSnapshot snapshot)
+        {
+            if (_disposed || snapshot == null)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    _settingsForm.ApplySyncStatus(snapshot);
+                }
+            }, null);
         }
 
         internal void RequestEyeCarePreview(int durationSeconds)
@@ -822,6 +1352,10 @@ namespace SleepEnforcer
                 case SedentaryGuardState.YieldedToNightLock:
                     return "工作護眼：夜間睡眠鎖優先中";
                 case SedentaryGuardState.Working:
+                    if (snapshot.IsRecentlyResetByRemote)
+                    {
+                        return "工作護眼：已由手機活動重置";
+                    }
                     if (snapshot.IsIdleResting)
                     {
                         return "工作護眼：離座重置待命中";
@@ -853,7 +1387,9 @@ namespace SleepEnforcer
             DateTime utcNow = DateTime.UtcNow;
 
             bool isNightTestActive = _testLockEndUtc.HasValue && (_testLockEndUtc.Value - utcNow) > TimeSpan.Zero;
-            TimeSpan nightRemaining = _schedulePolicy.GetRemainingLockDuration(now);
+            TimeSpan scheduledRemaining = _schedulePolicy.GetRemainingLockDuration(now);
+            TimeSpan alignedRemaining = GetRemainingAlignedNightLockDuration(utcNow);
+            TimeSpan nightRemaining = scheduledRemaining >= alignedRemaining ? scheduledRemaining : alignedRemaining;
             bool isNightLockActive = isNightTestActive || nightRemaining > TimeSpan.Zero;
 
             // 1. Night sleep lock ALWAYS takes highest priority over workday sedentary/eye-care.
@@ -878,9 +1414,10 @@ namespace SleepEnforcer
 
                     _melodyPlayer.Stop();
 
+                    string windowRange = _settings.FormatWindowRange();
                     string subtitle = string.Format(
-                        "強制睡眠守護中（{0}）  時間結束後將自動完整恢復系統控制權",
-                        _settings.FormatWindowRange());
+                        "{0} · 時間到自動解鎖 · Windows 電腦版",
+                        windowRange);
 
                     _lockController.EnterLockMode(
                         nightRemaining,
@@ -890,6 +1427,12 @@ namespace SleepEnforcer
                         _settings.BlockControllerApps);
 
                     _muteGuard.OnEnterLock(_settings.AutoMuteOnLock, utcNow.Add(nightRemaining), false);
+
+                    // Broadcast LockAlign ONLY for real scheduled night locks (never for TestLock).
+                    _syncCoordinator.NotifyNightLockStateChanged(
+                        SyncPlatformHelper.ToEpochMs(utcNow.Add(nightRemaining)),
+                        _settings.ReminderMessage,
+                        windowRange);
 
                     UpdateTrayVisuals(true);
                 }
@@ -928,6 +1471,46 @@ namespace SleepEnforcer
                 _muteGuard.OnExitLock();
             }
 
+            // 3b. Apply any deferred night schedule once scheduled/aligned night lock finishes.
+            AppSettings deferredSettings;
+            if (_syncCoordinator.TickDeferredSchedule(SyncPlatformHelper.ToEpochMs(utcNow), GetActiveScheduledLockEndMs(), out deferredSettings))
+            {
+                AppSettings savedDeferred;
+                lock (_settingsSync)
+                {
+                    _settings.ScheduleEnabled = deferredSettings.ScheduleEnabled;
+                    _settings.StartHour = deferredSettings.StartHour;
+                    _settings.StartMinute = deferredSettings.StartMinute;
+                    _settings.DurationMinutes = deferredSettings.DurationMinutes;
+                    _settings.EnabledDays = (bool[])deferredSettings.EnabledDays.Clone();
+                    _settings.PreWarningMinutes = deferredSettings.PreWarningMinutes;
+                    _settings.ReminderMessage = deferredSettings.ReminderMessage;
+                    _settings.NightScheduleUpdatedAtUtc = deferredSettings.NightScheduleUpdatedAtUtc;
+                    _settings.NightScheduleSourceDeviceId = deferredSettings.NightScheduleSourceDeviceId;
+                    _settings.DeferredNightScheduleJson = "";
+                    _settings.DeferredNightUpdatedAtUtc = "";
+                    _settings.DeferredNightSourceDeviceId = "";
+                    _settings.Sanitize();
+                    savedDeferred = _settings.Clone();
+                    AppSettings.Save(_settings, _settingsPath);
+                }
+                _schedulePolicy = savedDeferred.ToSchedulePolicy();
+                _sedentaryStateMachine.UpdateSettings(savedDeferred, now, utcNow);
+                _lastPrimaryWarningForStart = DateTime.MinValue;
+                _lastOneMinuteWarningForStart = DateTime.MinValue;
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    if (_settingsForm.Visible)
+                    {
+                        _settingsForm.RefreshFromSettings(savedDeferred);
+                    }
+                    else
+                    {
+                        _settingsForm.UpdateBaseSettings(savedDeferred);
+                    }
+                }
+            }
+
             // 4. Bedtime pre-lock reminders (audio/notification).
             CheckPreLockNotifications(now);
 
@@ -935,6 +1518,31 @@ namespace SleepEnforcer
             TimeSpan idleDuration = NativeMethods.GetIdleDuration();
             SedentaryTickSnapshot snap = _sedentaryStateMachine.Tick(now, utcNow, idleDuration, false);
             _lastSedentarySnapshot = snap;
+
+            if (snap.ShouldEmitEyeCarePreWarningBalloon)
+            {
+                ShowTypedBalloonTip(
+                    BalloonKind.EyeCarePreWarning,
+                    5000,
+                    "SleepEnforcer 護眼微休息預告",
+                    "15 秒後護眼微休息，準備讓眼睛看遠方（不搶焦點）。",
+                    ToolTipIcon.Info);
+            }
+
+            if (snap.ShouldEmitSedentaryPreBreakBalloon)
+            {
+                ShowTypedBalloonTip(
+                    BalloonKind.SedentaryPreWarning,
+                    6000,
+                    "SleepEnforcer 久坐大休息預告",
+                    string.Format("30 秒後進入 {0} 分鐘久坐大休息，請先暫停遊戲或存檔。", snap.SedentaryBreakMinutes),
+                    ToolTipIcon.Warning);
+            }
+
+            if (snap.ShouldEmitLocalIdleResetEvent)
+            {
+                _syncCoordinator.NotifyLocalActivityReset(ActivityResetReason.PcIdle);
+            }
 
             bool testJustEnded = (snap.PreviousState == SedentaryGuardState.TestSedentaryBreak
                 && snap.State != SedentaryGuardState.TestSedentaryBreak);
@@ -1000,7 +1608,8 @@ namespace SleepEnforcer
                 if (shouldShowNotification)
                 {
                     int mins = Math.Max(1, (int)Math.Ceiling(until.TotalMinutes));
-                    _notifyIcon.ShowBalloonTip(
+                    ShowTypedBalloonTip(
+                        BalloonKind.PreLock,
                         6000,
                         "SleepEnforcer 睡前提醒",
                         string.Format("距離強制睡眠鎖定還有約 {0} 分鐘，請記得儲存手邊資料並準備就寢。", mins),
@@ -1021,7 +1630,8 @@ namespace SleepEnforcer
 
                 if (shouldShowNotification)
                 {
-                    _notifyIcon.ShowBalloonTip(
+                    ShowTypedBalloonTip(
+                        BalloonKind.PreLock,
                         6000,
                         "SleepEnforcer 最後 1 分鐘提醒",
                         "即將在 1 分鐘內鎖定螢幕與鍵鼠，請立即存檔！",
@@ -1056,6 +1666,10 @@ namespace SleepEnforcer
                 case SedentaryGuardState.YieldedToNightLock:
                     return "夜間睡眠鎖優先";
                 case SedentaryGuardState.Working:
+                    if (snapshot.IsRecentlyResetByRemote)
+                    {
+                        return "已由手機活動重置";
+                    }
                     if (snapshot.IsIdleResting)
                     {
                         return "離座重置待命";
@@ -1206,6 +1820,17 @@ namespace SleepEnforcer
                         _updateCoordinator.StatusChanged -= OnUpdateStatusChanged;
                         _updateCoordinator.ReminderRequested -= OnUpdateReminderRequested;
                         _updateCoordinator.Dispose();
+                    }
+
+                    if (_syncCoordinator != null)
+                    {
+                        _syncCoordinator.PairingCompleted -= OnSyncPairingCompleted;
+                        _syncCoordinator.RemoteSettingsApplied -= OnSyncRemoteSettingsApplied;
+                        _syncCoordinator.RemoteActivityResetReceived -= OnSyncRemoteActivityResetReceived;
+                        _syncCoordinator.RemoteLockAlignReceived -= OnSyncRemoteLockAlignReceived;
+                        _syncCoordinator.RemoteUnpaired -= OnSyncRemoteUnpaired;
+                        _syncCoordinator.StatusChanged -= OnSyncStatusChanged;
+                        _syncCoordinator.Dispose();
                     }
 
                     _sedentaryController.BannerDismissRequested -= OnSedentaryBannerDismissed;

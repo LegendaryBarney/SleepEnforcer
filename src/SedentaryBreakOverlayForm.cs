@@ -8,25 +8,12 @@ using System.Windows.Forms;
 namespace SleepEnforcer
 {
     /// <summary>
-    /// Full virtual-screen deep-indigo overlay for workday sedentary breaks.
+    /// Full virtual-screen midnight overlay for workday sedentary breaks.
     /// Keeps the mouse cursor visible so the user can operate the 3-second continuous hold
     /// emergency unlock button. Background applications and audio remain completely untouched.
     /// </summary>
     public sealed class SedentaryBreakOverlayForm : Form
     {
-        private static readonly Color BgIndigo = Color.FromArgb(15, 23, 42);
-        private static readonly Color CardBg = Color.FromArgb(30, 41, 59);
-        private static readonly Color CardBorder = Color.FromArgb(51, 65, 85);
-        private static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
-        private static readonly Color TextSecondary = Color.FromArgb(148, 163, 184);
-        private static readonly Color CountdownIceBlue = Color.FromArgb(125, 211, 252);
-        private static readonly Color TestBadgeAmber = Color.FromArgb(251, 191, 36);
-        private static readonly Color UnlockBtnBg = Color.FromArgb(30, 41, 59);
-        private static readonly Color UnlockBtnHoverBg = Color.FromArgb(42, 56, 78);
-        private static readonly Color UnlockBtnBorder = Color.FromArgb(100, 116, 139);
-        private static readonly Color UnlockProgressFill = Color.FromArgb(217, 119, 6);
-        private static readonly Color UnlockProgressBorder = Color.FromArgb(245, 158, 11);
-
         private readonly HoldToUnlockTracker _holdTracker = new HoldToUnlockTracker();
         private readonly System.Windows.Forms.Timer _holdAnimTimer;
         private readonly bool _isTestMode;
@@ -45,13 +32,18 @@ namespace SleepEnforcer
             get { return _isTestMode; }
         }
 
+        public Rectangle UnlockButtonRect
+        {
+            get { return _unlockButtonRect; }
+        }
+
         public SedentaryBreakOverlayForm(bool isTestMode)
         {
             _isTestMode = isTestMode;
 
             FormBorderStyle = FormBorderStyle.None;
-            BackColor = BgIndigo;
-            ForeColor = TextPrimary;
+            BackColor = ThemeTokens.BgMidnight;
+            ForeColor = ThemeTokens.TextPrimary;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
@@ -294,119 +286,157 @@ namespace SleepEnforcer
             base.WndProc(ref m);
         }
 
-        private static GraphicsPath CreateRoundedRectPath(Rectangle bounds, int radius)
-        {
-            GraphicsPath path = new GraphicsPath();
-            int diameter = radius * 2;
-            if (diameter > bounds.Width) diameter = bounds.Width;
-            if (diameter > bounds.Height) diameter = bounds.Height;
-            if (diameter <= 0)
-            {
-                path.AddRectangle(bounds);
-                return path;
-            }
-
-            Rectangle arc = new Rectangle(bounds.Location, new Size(diameter, diameter));
-            path.AddArc(arc, 180, 90);
-            arc.X = bounds.Right - diameter;
-            path.AddArc(arc, 270, 90);
-            arc.Y = bounds.Bottom - diameter;
-            path.AddArc(arc, 0, 90);
-            arc.X = bounds.Left;
-            path.AddArc(arc, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
-
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            g.Clear(BgIndigo);
+            RenderOverlay(e.Graphics, _primaryBounds, _virtualBounds);
+        }
+
+        internal void RenderOverlay(Graphics g, Rectangle primaryBounds, Rectangle virtualBounds)
+        {
+            g.Clear(ThemeTokens.BgMidnight);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-            Rectangle primaryRect = DisplayLayoutHelper.ComputePrimaryRectInOverlay(_primaryBounds, _virtualBounds);
-            float scale = Math.Max(0.65f, Math.Min(1.5f, primaryRect.Height / 1080f));
+            Rectangle primaryRect = DisplayLayoutHelper.ComputePrimaryRectInOverlay(primaryBounds, virtualBounds);
+            if (primaryRect.Width <= 0 || primaryRect.Height <= 0)
+            {
+                return;
+            }
+
+            float scale = ThemeTokens.Clamp(primaryRect.Height / 1080f, 0.65f, 1.5f);
 
             int centerX = primaryRect.Left + (primaryRect.Width / 2);
             int centerY = primaryRect.Top + (primaryRect.Height / 2);
-            int contentWidth = Math.Min((int)(1160 * scale), primaryRect.Width - (int)(80 * scale));
-            if (contentWidth < 520) contentWidth = Math.Max(320, primaryRect.Width - 24);
+            int contentWidth = Math.Min((int)Math.Round(1160f * scale), primaryRect.Width - (int)Math.Round(80f * scale));
+            if (contentWidth < 520) contentWidth = Math.Max(300, primaryRect.Width - 24);
             int contentLeft = centerX - (contentWidth / 2);
 
-            const float pxPerPt = 96f / 72f;
-            using (Font badgeFont = new Font("Microsoft JhengHei UI", 14f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (Font titleFont = new Font("Microsoft JhengHei UI", 36f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (Font countdownFont = new Font("Microsoft JhengHei UI", 42f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (Font cardTitleFont = new Font("Microsoft JhengHei UI", 16f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (Font cardBodyFont = new Font("Microsoft JhengHei UI", 12.5f * pxPerPt * scale, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (Font subFont = new Font("Microsoft JhengHei UI", 13.5f * pxPerPt * scale, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (Font btnFont = new Font("Microsoft JhengHei UI", 13.5f * pxPerPt * scale, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (SolidBrush badgeBrush = new SolidBrush(TestBadgeAmber))
-            using (SolidBrush titleBrush = new SolidBrush(TextPrimary))
-            using (SolidBrush countdownBrush = new SolidBrush(CountdownIceBlue))
-            using (SolidBrush cardBgBrush = new SolidBrush(CardBg))
-            using (Pen cardBorderPen = new Pen(CardBorder, 1.5f))
-            using (SolidBrush cardBodyBrush = new SolidBrush(TextSecondary))
-            using (SolidBrush subBrush = new SolidBrush(TextSecondary))
+            float badgePx = ThemeTokens.ToPixelSize(12.5f, scale);
+            float titlePx = ThemeTokens.ToPixelSize(32f, scale);
+            float countdownPx = ThemeTokens.ToPixelSize(52f, scale);
+            float captionPx = ThemeTokens.ToPixelSize(13f, scale);
+            float numBadgePx = ThemeTokens.ToPixelSize(12f, scale);
+            float cardTitlePx = ThemeTokens.ToPixelSize(16f, scale);
+            float cardBodyPx = ThemeTokens.ToPixelSize(12.2f, scale);
+            float subPx = ThemeTokens.ToPixelSize(12.5f, scale);
+            float btnPx = ThemeTokens.ToPixelSize(13f, scale);
+
+            string pillText = _isTestMode
+                ? "15 秒久坐霸屏測試 · 背景程式與音量不受影響"
+                : "久坐大休息 · 人休息，機器不停工";
+            PillTone pillTone = _isTestMode ? PillTone.Warn : PillTone.Info;
+            Color pillBg;
+            Color pillBorder;
+            Color pillTextColor;
+            Color pillDotColor;
+            ThemeTokens.GetPillColors(pillTone, out pillBg, out pillBorder, out pillTextColor, out pillDotColor);
+
+            using (Font badgeFont = new Font(ThemeTokens.UiFontFamily, badgePx, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font titleFont = new Font(ThemeTokens.UiFontFamily, titlePx, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font countdownFont = new Font(ThemeTokens.MonoFontFamily, countdownPx, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font captionFont = new Font(ThemeTokens.UiFontFamily, captionPx, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font numBadgeFont = new Font(ThemeTokens.MonoFontFamily, numBadgePx, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font cardTitleFont = new Font(ThemeTokens.UiFontFamily, cardTitlePx, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font cardBodyFont = new Font(ThemeTokens.UiFontFamily, cardBodyPx, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font subFont = new Font(ThemeTokens.UiFontFamily, subPx, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font btnFont = new Font(ThemeTokens.UiFontFamily, btnPx, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (SolidBrush titleBrush = new SolidBrush(ThemeTokens.TextPrimary))
+            using (SolidBrush countdownBrush = new SolidBrush(ThemeTokens.IceBlueLight))
+            using (SolidBrush numBrush = new SolidBrush(ThemeTokens.IceBlueLight))
+            using (SolidBrush cardBodyBrush = new SolidBrush(ThemeTokens.TextSecondary))
+            using (SolidBrush mutedBrush = new SolidBrush(ThemeTokens.TextSecondary))
             using (StringFormat centerFormat = new StringFormat())
+            using (StringFormat leftFormat = new StringFormat())
             {
                 centerFormat.Alignment = StringAlignment.Center;
                 centerFormat.LineAlignment = StringAlignment.Center;
+                centerFormat.Trimming = StringTrimming.EllipsisCharacter;
 
-                // 1. Optional test mode badge
-                if (_isTestMode)
+                leftFormat.Alignment = StringAlignment.Near;
+                leftFormat.LineAlignment = StringAlignment.Center;
+                leftFormat.Trimming = StringTrimming.EllipsisCharacter;
+
+                // Vertical block centered cleanly across all aspect ratios
+                int blockTop = centerY - (int)Math.Round(305f * scale);
+                int minTop = primaryRect.Top + Math.Max(16, (int)Math.Round(24f * scale));
+                if (blockTop < minTop)
                 {
-                    RectangleF badgeRect = new RectangleF(
-                        primaryRect.Left + (int)(24 * scale),
-                        centerY - (int)(325 * scale),
-                        primaryRect.Width - (int)(48 * scale),
-                        (int)(42 * scale));
-                    g.DrawString(
-                        "【15 秒久坐霸屏測試】背景程式持續運行且不靜音 — 可實測長按下方按鈕 3 秒解鎖",
-                        badgeFont,
-                        badgeBrush,
-                        badgeRect,
-                        centerFormat);
+                    blockTop = minTop;
                 }
 
-                // 2. Gentle headline
+                // 1. Top semantic status pill
+                int pillMinH = Math.Max(26, (int)Math.Round(34f * scale));
+                Size pillSize = ThemeTokens.MeasurePillSize(
+                    g,
+                    pillText,
+                    badgeFont,
+                    true,
+                    Math.Max(6, (int)Math.Round(8f * scale)),
+                    Math.Max(10, (int)Math.Round(15f * scale)),
+                    pillMinH);
+                int pillW = Math.Min(contentWidth, pillSize.Width);
+                Rectangle pillRect = new Rectangle(centerX - (pillW / 2), blockTop, pillW, pillSize.Height);
+                ThemeTokens.DrawPill(
+                    g,
+                    pillRect,
+                    pillBg,
+                    pillBorder,
+                    pillTextColor,
+                    pillText,
+                    badgeFont,
+                    true,
+                    pillDotColor,
+                    true);
+
+                // 2. Headline
                 RectangleF titleRect = new RectangleF(
-                    primaryRect.Left + (int)(24 * scale),
-                    centerY - (int)(265 * scale),
-                    primaryRect.Width - (int)(48 * scale),
-                    (int)(86 * scale));
+                    contentLeft,
+                    pillRect.Bottom + (int)Math.Round(20f * scale),
+                    contentWidth,
+                    (int)Math.Round(62f * scale));
                 g.DrawString("起來動一動，讓眼睛與身體休息一下", titleFont, titleBrush, titleRect, centerFormat);
 
-                // 3. Prominent countdown
+                // 3. Large monospace ice-blue countdown
                 RectangleF countdownRect = new RectangleF(
-                    primaryRect.Left + (int)(24 * scale),
-                    centerY - (int)(168 * scale),
-                    primaryRect.Width - (int)(48 * scale),
-                    (int)(96 * scale));
-                g.DrawString("還有 " + _countdownText + " 後回來繼續做事", countdownFont, countdownBrush, countdownRect, centerFormat);
+                    contentLeft,
+                    titleRect.Bottom + (int)Math.Round(10f * scale),
+                    contentWidth,
+                    (int)Math.Round(82f * scale));
+                g.DrawString(_countdownText, countdownFont, countdownBrush, countdownRect, centerFormat);
 
-                // 4. Four health guidance action cards
+                RectangleF captionRect = new RectangleF(
+                    contentLeft,
+                    countdownRect.Bottom + (int)Math.Round(2f * scale),
+                    contentWidth,
+                    (int)Math.Round(28f * scale));
+                g.DrawString("倒數結束後回來繼續做事", captionFont, cardBodyBrush, captionRect, centerFormat);
+
+                // 4. Four health guidance action cards (ig-card-3 numbered pill badge style)
+                string[] cardNums = new string[] { "01", "02", "03", "04" };
                 string[] cardTitles = new string[]
                 {
-                    "01 · 望向遠方",
-                    "02 · 起身走動",
-                    "03 · 喝一杯水",
-                    "04 · 伸展肩頸"
+                    "望向遠方",
+                    "起身走動",
+                    "喝一杯水",
+                    "伸展肩頸"
                 };
                 string[] cardBodies = new string[]
                 {
                     "看 6 公尺外目標並多眨眼",
                     "離開椅子活絡下肢循環",
-                    "補充水分緩解疲勞",
-                    "慢轉肩頸放鬆腰背"
+                    "補充水分緩解身體疲勞",
+                    "慢轉肩頸放鬆腰背肌群"
                 };
 
-                int cardGap = (int)(20 * scale);
+                int cardGap = Math.Max(10, (int)Math.Round(18f * scale));
                 int cardWidth = (contentWidth - (cardGap * 3)) / 4;
-                int cardHeight = (int)(128 * scale);
-                int cardTop = centerY - (int)(30 * scale);
-                int cardRadius = Math.Max(8, (int)(14 * scale));
+                int cardHeight = Math.Max(102, (int)Math.Round(126f * scale));
+                int cardTop = (int)Math.Round(captionRect.Bottom + 28f * scale);
+                int cardRadius = Math.Max(8, (int)Math.Round(14f * scale));
+                int pad = Math.Max(10, (int)Math.Round(16f * scale));
+                int numW = Math.Max(34, (int)Math.Round(42f * scale));
+                int numH = Math.Max(26, (int)Math.Round(30f * scale));
+                int numRadius = Math.Max(6, (int)Math.Round(8f * scale));
 
                 for (int i = 0; i < 4; i++)
                 {
@@ -416,45 +446,74 @@ namespace SleepEnforcer
                         cardWidth,
                         cardHeight);
 
-                    using (GraphicsPath cardPath = CreateRoundedRectPath(cardRect, cardRadius))
-                    {
-                        g.FillPath(cardBgBrush, cardPath);
-                        g.DrawPath(cardBorderPen, cardPath);
-                    }
+                    ThemeTokens.FillAndStrokeRoundedRect(
+                        g,
+                        cardRect,
+                        cardRadius,
+                        ThemeTokens.CardSurface,
+                        ThemeTokens.CardBorder,
+                        1f);
+
+                    Rectangle numRect = new Rectangle(
+                        cardRect.Left + pad,
+                        cardRect.Top + pad + 2,
+                        numW,
+                        numH);
+                    ThemeTokens.FillAndStrokeRoundedRect(
+                        g,
+                        numRect,
+                        numRadius,
+                        ThemeTokens.PillInfoBg,
+                        ThemeTokens.PillInfoBorder,
+                        1f);
+                    g.DrawString(cardNums[i], numBadgeFont, numBrush, numRect, centerFormat);
 
                     RectangleF cTitleRect = new RectangleF(
-                        cardRect.Left + (int)(10 * scale),
-                        cardRect.Top + (int)(18 * scale),
-                        cardRect.Width - (int)(20 * scale),
-                        (int)(42 * scale));
-                    RectangleF cBodyRect = new RectangleF(
-                        cardRect.Left + (int)(12 * scale),
-                        cardRect.Top + (int)(64 * scale),
-                        cardRect.Width - (int)(24 * scale),
-                        (int)(50 * scale));
+                        numRect.Right + Math.Max(8, (int)Math.Round(10f * scale)),
+                        cardRect.Top + pad,
+                        Math.Max(30, cardRect.Right - numRect.Right - pad - 6),
+                        numH + 4);
+                    g.DrawString(cardTitles[i], cardTitleFont, titleBrush, cTitleRect, leftFormat);
 
-                    g.DrawString(cardTitles[i], cardTitleFont, titleBrush, cTitleRect, centerFormat);
-                    g.DrawString(cardBodies[i], cardBodyFont, cardBodyBrush, cBodyRect, centerFormat);
+                    RectangleF cBodyRect = new RectangleF(
+                        cardRect.Left + pad,
+                        numRect.Bottom + Math.Max(10, (int)Math.Round(14f * scale)),
+                        Math.Max(40, cardRect.Width - pad * 2),
+                        Math.Max(30, cardRect.Bottom - numRect.Bottom - pad - 8));
+                    using (StringFormat bodyFormat = new StringFormat())
+                    {
+                        bodyFormat.Alignment = StringAlignment.Near;
+                        bodyFormat.LineAlignment = StringAlignment.Near;
+                        bodyFormat.Trimming = StringTrimming.EllipsisCharacter;
+                        g.DrawString(cardBodies[i], cardBodyFont, cardBodyBrush, cBodyRect, bodyFormat);
+                    }
                 }
 
-                // 5. Reassuring subtitle
-                RectangleF subRect = new RectangleF(
-                    primaryRect.Left + (int)(24 * scale),
-                    cardTop + cardHeight + (int)(34 * scale),
-                    primaryRect.Width - (int)(48 * scale),
-                    (int)(40 * scale));
+                // 5. Reassuring callout strip
+                int stripW = Math.Min(contentWidth, (int)Math.Round(760f * scale));
+                int stripH = Math.Max(34, (int)Math.Round(44f * scale));
+                int stripTop = cardTop + cardHeight + (int)Math.Round(28f * scale);
+                Rectangle stripRect = new Rectangle(centerX - (stripW / 2), stripTop, stripW, stripH);
+                ThemeTokens.DrawLeftStripeCard(
+                    g,
+                    stripRect,
+                    Math.Max(8, (int)Math.Round(10f * scale)),
+                    ThemeTokens.CalloutBg,
+                    ThemeTokens.CalloutBorder,
+                    ThemeTokens.CalloutStripe,
+                    Math.Max(3, (int)Math.Round(4f * scale)));
                 g.DrawString(
                     "背景運行中的程式與音訊皆不受影響 — 人休息，機器繼續為您工作",
                     subFont,
-                    subBrush,
-                    subRect,
+                    cardBodyBrush,
+                    new RectangleF(stripRect.Left + 14, stripRect.Top, stripRect.Width - 22, stripRect.Height),
                     centerFormat);
 
                 // 6. Bottom 3-second continuous hold emergency unlock button
-                int btnWidth = (int)(360 * scale);
-                int btnHeight = (int)(54 * scale);
-                int btnTop = cardTop + cardHeight + (int)(108 * scale);
-                int maxBtnTop = primaryRect.Bottom - btnHeight - (int)(36 * scale);
+                int btnWidth = Math.Min(contentWidth, (int)Math.Round(360f * scale));
+                int btnHeight = Math.Max(42, (int)Math.Round(52f * scale));
+                int btnTop = stripRect.Bottom + (int)Math.Round(32f * scale);
+                int maxBtnTop = primaryRect.Bottom - btnHeight - Math.Max(20, (int)Math.Round(32f * scale));
                 if (btnTop > maxBtnTop)
                 {
                     btnTop = maxBtnTop;
@@ -466,17 +525,19 @@ namespace SleepEnforcer
                     btnWidth,
                     btnHeight);
 
-                int btnRadius = Math.Max(8, (int)(12 * scale));
+                int btnRadius = Math.Max(8, (int)Math.Round(12f * scale));
                 bool activeHold = _holdTracker.IsHolding || _holdTracker.Progress > 0.0;
                 Color btnBg = activeHold
-                    ? UnlockBtnBg
-                    : (_isUnlockHovered ? UnlockBtnHoverBg : UnlockBtnBg);
-                Color btnBorder = activeHold ? UnlockProgressBorder : UnlockBtnBorder;
+                    ? ThemeTokens.CardElevated
+                    : (_isUnlockHovered ? ThemeTokens.SecondaryBtnHover : ThemeTokens.CardElevated);
+                Color btnBorder = activeHold ? ThemeTokens.UnlockProgressBorder : ThemeTokens.CardBorderAccent;
 
-                using (GraphicsPath btnPath = CreateRoundedRectPath(_unlockButtonRect, btnRadius))
+                using (GraphicsPath btnPath = ThemeTokens.CreateRoundedRectPath(
+                    new Rectangle(_unlockButtonRect.X, _unlockButtonRect.Y, _unlockButtonRect.Width - 1, _unlockButtonRect.Height - 1),
+                    btnRadius))
                 using (SolidBrush btnBgBrush = new SolidBrush(btnBg))
-                using (SolidBrush fillBrush = new SolidBrush(UnlockProgressFill))
-                using (Pen btnBorderPen = new Pen(btnBorder, activeHold ? 2.0f : 1.5f))
+                using (SolidBrush fillBrush = new SolidBrush(ThemeTokens.UnlockProgressFill))
+                using (Pen btnBorderPen = new Pen(btnBorder, activeHold ? 2.0f : 1.2f))
                 {
                     g.FillPath(btnBgBrush, btnPath);
 
@@ -514,7 +575,7 @@ namespace SleepEnforcer
                     btnText = "緊急解鎖（長按 3 秒）";
                 }
 
-                g.DrawString(btnText, btnFont, titleBrush, _unlockButtonRect, centerFormat);
+                g.DrawString(btnText, btnFont, activeHold ? titleBrush : mutedBrush, _unlockButtonRect, centerFormat);
             }
         }
 

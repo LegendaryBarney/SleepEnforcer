@@ -1,35 +1,53 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Reflection;
 using System.Windows.Forms;
 
 namespace SleepEnforcer
 {
+    public enum SettingsTab
+    {
+        Night = 0,
+        Work = 1,
+        Sync = 2
+    }
+
     /// <summary>
-    /// Dark-themed two-tab Windows GUI for configuring both Nighttime Forced Sleep Guard
-    /// (schedule, bedtime melody, auto-mute, controller protection, test lock) and
-    /// Workday Sedentary/Eye-Care Guard (work window, integer-multiple rhythm, live preview & test).
-    /// Uses a custom segmented dark tab bar to avoid WinForms TabControl white borders.
+    /// Delegate bundle wiring LAN device sync actions and live status into SettingsForm.
+    /// Keeps SettingsForm decoupled from sockets, cryptography, and background threads.
+    /// </summary>
+    public sealed class SettingsSyncHooks
+    {
+        public Func<SyncStatusSnapshot> GetStatusSnapshot { get; set; }
+        public Func<PairingSessionInfo> StartPairingSession { get; set; }
+        public Action CancelPairingSession { get; set; }
+        public Func<bool> TriggerImmediateSync { get; set; }
+        public Action Unpair { get; set; }
+        public Func<bool> IsRecentlyResetByRemote { get; set; }
+    }
+
+    /// <summary>
+    /// Midnight-indigo three-tab Windows GUI aligned with BarneyDevSocial/assets/sleep-enforcer/ig-card-1..4.png:
+    /// 1. Night Sleep Guard (schedule, bedtime melody, auto-mute, controller guard, safe test lock)
+    /// 2. Workday Sedentary & Eye-Care Guard (work window, presets, 15s/30s pre-warning balloons, preview & test)
+    /// 3. LAN Device Sync (pure C# QR code, 6-digit PIN backup, 4 independent category toggles, firewall hint)
+    /// Uses custom segmented rounded tab buttons and zero native white-bordered tab strips.
     /// </summary>
     public sealed class SettingsForm : Form
     {
-        private static readonly Color BgColor = Color.FromArgb(24, 28, 36);
-        private static readonly Color CardColor = Color.FromArgb(34, 40, 52);
-        private static readonly Color InputBgColor = Color.FromArgb(44, 51, 66);
-        private static readonly Color TextPrimary = Color.FromArgb(242, 245, 250);
-        private static readonly Color TextSecondary = Color.FromArgb(165, 176, 196);
-        private static readonly Color AccentBlue = Color.FromArgb(59, 130, 246);
-        private static readonly Color AccentTeal = Color.FromArgb(13, 148, 136);
-        private static readonly Color AccentTealBright = Color.FromArgb(94, 234, 212);
-        private static readonly Color AccentAmber = Color.FromArgb(217, 119, 6);
-        private static readonly Color AccentGreen = Color.FromArgb(34, 197, 94);
-        private static readonly Color WarnRed = Color.FromArgb(248, 113, 113);
-        private static readonly Color WarnYellow = Color.FromArgb(251, 191, 36);
-        private static readonly Color TabBorderColor = Color.FromArgb(56, 66, 86);
-        private static readonly Color UpdateBannerBgColor = Color.FromArgb(26, 44, 72);
-        private static readonly Color UpdateBannerTitleColor = Color.FromArgb(147, 197, 253);
+        private const int LogicalRootWidth = 580;
+        private const int LogicalMargin = 18;
+        private const int LogicalCardWidth = LogicalRootWidth - (LogicalMargin * 2); // 544
+        private const int LogicalTabHeight = 650; // <= 660 per design.md section 3.3
+        private const int LogicalTabBtnWidth = 178;
+        private const int LogicalTabBtnGap = 5; // 178*3 + 5*2 = 544
+        private const int LogicalTabBtnHeight = 38;
+        private const int LogicalFooterHeight = 52;
+        private const int LogicalUpdateCardHeight = 88;
+        private const int LogicalUpdateBannerHeight = 74;
 
         private readonly Action<AppSettings> _onSaveSettings;
         private readonly Action<int, AppSettings> _onRequestTestLock;
@@ -43,6 +61,10 @@ namespace SleepEnforcer
         private readonly Action _onRequestCancelUpdate;
         private readonly Action _onRequestSnoozeUpdate;
         private readonly Action _onRequestSkipUpdate;
+        private readonly SettingsSyncHooks _syncHooks;
+
+        // Cached baseline preserves non-UI fields (device identity, pairing keys, timestamps, metadata)
+        private AppSettings _baseSettings;
 
         // Scrollable body + fixed footer shell (avoids WinForms AutoScroll displacement)
         private Panel _scrollHost;
@@ -50,80 +72,112 @@ namespace SleepEnforcer
         private Panel _footerBar;
         private float _dpiScale = 1.0f;
 
-        // Shared header & tabs
-        private Label _lblCurrentVersion;
-        private Label _statusBanner;
-        private Button _btnTabNight;
-        private Button _btnTabWork;
+        // Shared header & 3-tab bar
+        private PillBadgeControl _pillBrand;
+        private PillBadgeControl _pillHeaderVersion;
+        private PillBadgeControl _statusPill;
+        private RoundedButton _btnTabNight;
+        private RoundedButton _btnTabWork;
+        private RoundedButton _btnTabSync;
         private Panel _panelNightTab;
         private Panel _panelWorkTab;
-        private bool _isWorkTabActive;
+        private Panel _panelSyncTab;
+        private SettingsTab _activeTab = SettingsTab.Night;
 
         // Dynamic update banner (hidden unless UpdateAvailable / ReadyToInstall)
-        private Panel _updateBannerPanel;
+        private RoundedCardPanel _updateBannerPanel;
         private bool _isUpdateBannerVisible;
         private Label _lblUpdateBannerTitle;
         private Label _lblUpdateBannerSummary;
-        private Button _btnViewReleaseNotes;
-        private Button _btnBannerUpdateNow;
-        private Button _btnBannerSnooze;
-        private Button _btnBannerSkip;
-        private ToolTip _updateToolTip;
+        private RoundedButton _btnViewReleaseNotes;
+        private RoundedButton _btnBannerUpdateNow;
+        private RoundedButton _btnBannerSnooze;
+        private RoundedButton _btnBannerSkip;
+        private ToolTip _toolTip;
 
-        // Shared App Update card (below tabs)
-        private Panel _cardAppUpdate;
-        private Label _lblAppVersionTag;
+        // Shared App Update card (below active tab)
+        private RoundedCardPanel _cardAppUpdate;
+        private PillBadgeControl _lblAppVersionTag;
         private CheckBox _chkAutoCheckUpdates;
-        private Button _btnCheckUpdate;
+        private RoundedButton _btnCheckUpdate;
         private Panel _panelUpdateStatusRow;
         private Label _lblUpdateStatus;
-        private Button _btnUpdateAction;
+        private RoundedButton _btnUpdateAction;
         private Panel _panelUpdateProgressRow;
-        private Panel _progressTrack;
+        private RoundedCardPanel _progressTrack;
         private Panel _progressFill;
         private Label _lblDownloadProgress;
-        private Button _btnCancelUpdate;
+        private RoundedButton _btnCancelUpdate;
 
         // Update state cache
         private UpdateStatusSnapshot _lastUpdateSnapshot;
         private string _hiddenBannerVersion = "";
-        private string _currentVersionText = "v2.3.0";
+        private string _currentVersionText = "v2.4.0";
         private bool _isActionButtonWebFallback;
 
-        // Night tab controls (100% preserved)
+        // Night tab controls
         private CheckBox _chkScheduleEnabled;
         private DateTimePicker _dtpStartTime;
         private NumericUpDown _nudDuration;
+        private PillBadgeControl _pillWindowRange;
         private Label _lblWindowPreview;
         private readonly CheckBox[] _dayCheckBoxes = new CheckBox[7];
         private ComboBox _cmbPreWarning;
         private ComboBox _cmbReminderMode;
         private TrackBar _trkMusicVolume;
         private Label _lblMusicVolumeValue;
-        private Button _btnPreviewMelody;
+        private RoundedButton _btnPreviewMelody;
         private TextBox _txtReminderMessage;
         private CheckBox _chkAutoMuteOnLock;
         private CheckBox _chkAutoStart;
         private CheckBox _chkBlockControllers;
         private ComboBox _cmbTestSeconds;
-        private Button _btnRunTest;
+        private RoundedButton _btnRunTest;
 
         // Work sedentary/eye-care tab controls
         private CheckBox _chkSedentaryEnabled;
         private DateTimePicker _dtpWorkStart;
         private DateTimePicker _dtpWorkEnd;
-        private Label _lblWorkWindowHint;
+        private PillBadgeControl _pillWorkWindow;
         private readonly CheckBox[] _workDayCheckBoxes = new CheckBox[7];
+        private PillBadgeControl _pillRemoteReset;
+        private bool _isRemoteResetBadgeVisible;
+        private Label _lblWorkDayNote;
         private NumericUpDown _nudEyeInterval;
         private NumericUpDown _nudEyeDuration;
         private NumericUpDown _nudSedentaryMultiplier;
         private NumericUpDown _nudSedentaryBreakMinutes;
         private Label _lblSedentarySummary;
-        private Button _btnPreviewEyeCare;
-        private Button _btnTestSedentaryBreak;
+        private RoundedButton _btnPreviewEyeCare;
+        private RoundedButton _btnTestSedentaryBreak;
+
+        // Device sync tab controls
+        private PillBadgeControl _pillSyncState;
+        private RoundedCardPanel _qrOuterCard;
+        private PictureBox _picQrCode;
+        private Label _lblQrPlaceholder;
+        private Label _lblPeerInfo;
+        private Label _lblPinValue;
+        private Label _lblPinMeta;
+        private Label _lblLocalEndpoint;
+        private Label _lblLastSync;
+        private Label _lblSyncError;
+        private RoundedButton _btnStartPairing;
+        private RoundedButton _btnCancelPairing;
+        private RoundedButton _btnUnpair;
+        private RoundedButton _btnSyncNow;
+        private Label _lblFirewallHint;
+        private CheckBox _chkSyncNight;
+        private CheckBox _chkSyncAudio;
+        private CheckBox _chkSyncWork;
+        private CheckBox _chkSyncActivity;
+        private SyncStatusSnapshot _lastSyncSnapshot;
+        private string _renderedQrUri = "";
+        private int _renderedQrModulePx;
 
         // Shared footer
-        private Button _btnSave;
+        private RoundedButton _btnSave;
+        private RoundedButton _btnMinimize;
         private Label _lblSaveFeedback;
         private Timer _statusRefreshTimer;
 
@@ -143,6 +197,41 @@ namespace SleepEnforcer
             ReminderMode.NotificationOnly
         };
         private static readonly int[] TestSecondValues = new int[] { 10, 15, 30 };
+
+        public SettingsTab ActiveTab
+        {
+            get { return _activeTab; }
+        }
+
+        internal bool IsUpdateBannerVisibleInternal
+        {
+            get { return _isUpdateBannerVisible; }
+        }
+
+        internal int ContentRootWidthInternal
+        {
+            get { return _contentRoot != null ? _contentRoot.Width : 0; }
+        }
+
+        internal int ActiveTabHeightInternal
+        {
+            get { return _panelNightTab != null ? _panelNightTab.Height : 0; }
+        }
+
+        internal Rectangle FooterBoundsInternal
+        {
+            get { return _footerBar != null ? _footerBar.Bounds : Rectangle.Empty; }
+        }
+
+        internal bool IsRemoteResetBadgeVisibleInternal
+        {
+            get { return _isRemoteResetBadgeVisible; }
+        }
+
+        internal bool HasQrBitmapInternal
+        {
+            get { return _picQrCode != null && _picQrCode.Image != null; }
+        }
 
         public SettingsForm(
             AppSettings initialSettings,
@@ -167,6 +256,7 @@ namespace SleepEnforcer
                 null,
                 null,
                 null,
+                null,
                 null)
         {
         }
@@ -186,6 +276,41 @@ namespace SleepEnforcer
             Action onRequestCancelUpdate,
             Action onRequestSnoozeUpdate,
             Action onRequestSkipUpdate)
+            : this(
+                initialSettings,
+                windowIcon,
+                onSaveSettings,
+                onRequestTestLock,
+                melodyPlayer,
+                onRequestPreviewEyeCare,
+                onRequestTestSedentaryBreak,
+                getWorkStatusSummary,
+                getUpdateSnapshot,
+                onRequestCheckUpdate,
+                onRequestStartOrApplyUpdate,
+                onRequestCancelUpdate,
+                onRequestSnoozeUpdate,
+                onRequestSkipUpdate,
+                null)
+        {
+        }
+
+        public SettingsForm(
+            AppSettings initialSettings,
+            Icon windowIcon,
+            Action<AppSettings> onSaveSettings,
+            Action<int, AppSettings> onRequestTestLock,
+            ISleepMelodyPlayer melodyPlayer,
+            Action onRequestPreviewEyeCare,
+            Action<int> onRequestTestSedentaryBreak,
+            Func<string> getWorkStatusSummary,
+            Func<UpdateStatusSnapshot> getUpdateSnapshot,
+            Action onRequestCheckUpdate,
+            Action onRequestStartOrApplyUpdate,
+            Action onRequestCancelUpdate,
+            Action onRequestSnoozeUpdate,
+            Action onRequestSkipUpdate,
+            SettingsSyncHooks syncHooks)
         {
             _onSaveSettings = onSaveSettings;
             _onRequestTestLock = onRequestTestLock;
@@ -199,7 +324,9 @@ namespace SleepEnforcer
             _onRequestCancelUpdate = onRequestCancelUpdate;
             _onRequestSnoozeUpdate = onRequestSnoozeUpdate;
             _onRequestSkipUpdate = onRequestSkipUpdate;
+            _syncHooks = syncHooks;
             _currentVersionText = ResolveDisplayVersion();
+            _baseSettings = (initialSettings != null ? initialSettings.Clone() : new AppSettings());
 
             SuspendLayout();
 
@@ -209,16 +336,16 @@ namespace SleepEnforcer
             MaximizeBox = false;
             MinimizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = BgColor;
-            ForeColor = TextPrimary;
-            Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
+            BackColor = ThemeTokens.BgMidnight;
+            ForeColor = ThemeTokens.TextPrimary;
+            Font = new Font(ThemeTokens.UiFontFamily, 9.2f, FontStyle.Regular);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(560, 902);
+            ClientSize = new Size(LogicalRootWidth, 956);
 
-            _tabFontActive = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
-            _tabFontInactive = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
-            _updateToolTip = new ToolTip();
+            _tabFontActive = new Font(ThemeTokens.UiFontFamily, 9.6f, FontStyle.Bold);
+            _tabFontInactive = new Font(ThemeTokens.UiFontFamily, 9.2f, FontStyle.Regular);
+            _toolTip = new ToolTip();
 
             BuildLayout();
             ResumeLayout(true);
@@ -226,8 +353,8 @@ namespace SleepEnforcer
             _dpiScale = CurrentAutoScaleDimensions.Width / 96f;
             if (_dpiScale <= 0f) _dpiScale = 1.0f;
 
-            LoadFromSettings(initialSettings);
-            SelectTab(false);
+            LoadFromSettings(_baseSettings);
+            SelectTab(SettingsTab.Night);
             ReflowVerticalLayout();
 
             if (_getUpdateSnapshot != null)
@@ -237,6 +364,15 @@ namespace SleepEnforcer
             else
             {
                 ApplyUpdateSnapshot(null);
+            }
+
+            if (_syncHooks != null && _syncHooks.GetStatusSnapshot != null)
+            {
+                ApplySyncStatus(_syncHooks.GetStatusSnapshot());
+            }
+            else
+            {
+                ApplySyncStatus(null);
             }
 
             if (_melodyPlayer != null)
@@ -251,7 +387,7 @@ namespace SleepEnforcer
 
             _statusRefreshTimer = new Timer();
             _statusRefreshTimer.Interval = 1000;
-            _statusRefreshTimer.Tick += delegate { UpdateWindowPreview(); };
+            _statusRefreshTimer.Tick += OnStatusRefreshTick;
             _statusRefreshTimer.Start();
         }
 
@@ -273,19 +409,34 @@ namespace SleepEnforcer
             catch
             {
             }
-            return "v2.3.0";
+            return "v2.4.0";
         }
 
         public void SelectTab(bool workTab)
         {
-            _isWorkTabActive = workTab;
-            _panelNightTab.Visible = !workTab;
-            _panelWorkTab.Visible = workTab;
+            SelectTab(workTab ? SettingsTab.Work : SettingsTab.Night);
+        }
 
-            StyleTabButton(_btnTabNight, !workTab, AccentBlue);
-            StyleTabButton(_btnTabWork, workTab, AccentTeal);
+        public void SelectTab(SettingsTab tab)
+        {
+            _activeTab = tab;
+            bool isNight = (tab == SettingsTab.Night);
+            bool isWork = (tab == SettingsTab.Work);
+            bool isSync = (tab == SettingsTab.Sync);
+
+            _panelNightTab.Visible = isNight;
+            _panelWorkTab.Visible = isWork;
+            _panelSyncTab.Visible = isSync;
+
+            StyleTabButton(_btnTabNight, isNight, ThemeTokens.IceBlue);
+            StyleTabButton(_btnTabWork, isWork, ThemeTokens.IceBlueLight);
+            StyleTabButton(_btnTabSync, isSync, ThemeTokens.Lavender);
 
             UpdateWindowPreview();
+            if (isSync && _syncHooks != null && _syncHooks.GetStatusSnapshot != null)
+            {
+                ApplySyncStatusUi(_syncHooks.GetStatusSnapshot());
+            }
         }
 
         public void ForceClose()
@@ -297,7 +448,8 @@ namespace SleepEnforcer
 
         public void RefreshFromSettings(AppSettings settings)
         {
-            LoadFromSettings(settings);
+            _baseSettings = (settings != null ? settings.Clone() : new AppSettings());
+            LoadFromSettings(_baseSettings);
             UpdateWindowPreview();
             if (_melodyPlayer != null)
             {
@@ -305,10 +457,189 @@ namespace SleepEnforcer
             }
         }
 
+        public void UpdateBaseSettings(AppSettings settings)
+        {
+            if (settings != null)
+            {
+                _baseSettings = settings.Clone();
+            }
+        }
+
+        private sealed class FontReferenceComparer : System.Collections.Generic.IEqualityComparer<Font>
+        {
+            public bool Equals(Font x, Font y)
+            {
+                return object.ReferenceEquals(x, y);
+            }
+
+            public int GetHashCode(Font obj)
+            {
+                return obj != null ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj) : 0;
+            }
+        }
+
+        internal AppSettings BuildSettingsDraftForTest()
+        {
+            return BuildSettingsFromUi();
+        }
+
+        internal Control ContentRootInternal
+        {
+            get { return _contentRoot; }
+        }
+
+        internal string HeaderVersionTextInternal
+        {
+            get { return _pillHeaderVersion != null ? _pillHeaderVersion.Text : ""; }
+        }
+
+        internal string UpdateCardVersionTextInternal
+        {
+            get { return _lblAppVersionTag != null ? _lblAppVersionTag.Text : ""; }
+        }
+
+        internal Size FooterClientSizeInternal
+        {
+            get { return _footerBar != null ? _footerBar.ClientSize : Size.Empty; }
+        }
+
+        internal Rectangle SaveButtonBoundsInternal
+        {
+            get { return _btnSave != null ? _btnSave.Bounds : Rectangle.Empty; }
+        }
+
+        internal Rectangle MinimizeButtonBoundsInternal
+        {
+            get { return _btnMinimize != null ? _btnMinimize.Bounds : Rectangle.Empty; }
+        }
+
+        internal Rectangle SaveFeedbackBoundsInternal
+        {
+            get { return _lblSaveFeedback != null ? _lblSaveFeedback.Bounds : Rectangle.Empty; }
+        }
+
+        internal PillBadgeControl WindowRangePillInternal
+        {
+            get { return _pillWindowRange; }
+        }
+
+        internal PillBadgeControl WorkWindowPillInternal
+        {
+            get { return _pillWorkWindow; }
+        }
+
+        internal Font TabFontActiveInternal
+        {
+            get { return _tabFontActive; }
+        }
+
+        internal Font TabFontInactiveInternal
+        {
+            get { return _tabFontInactive; }
+        }
+
+        internal void ApplySimulatedDpiForOffscreenTest(float targetDpiScale, Rectangle workingArea)
+        {
+            float clamped = ThemeTokens.Clamp(targetDpiScale, 0.75f, 2.5f);
+            float factor = clamped / _dpiScale;
+            if (Math.Abs(factor - 1.0f) > 0.001f)
+            {
+                Scale(new SizeF(factor, factor));
+
+                // Use reference equality (NOT Font.Equals value equality) so distinct Font instances
+                // sharing identical (Family, Size, Style, Unit) are every single one scaled cleanly.
+                FontReferenceComparer refComparer = new FontReferenceComparer();
+                System.Collections.Generic.Dictionary<Font, Font> fontMap =
+                    new System.Collections.Generic.Dictionary<Font, Font>(refComparer);
+                System.Collections.Generic.HashSet<Font> scaledOutputs =
+                    new System.Collections.Generic.HashSet<Font>(refComparer);
+
+                ScaleFontsOnceRecursive(this, factor, fontMap, scaledOutputs);
+
+                Font oldActive = _tabFontActive;
+                if (oldActive != null)
+                {
+                    Font mappedActive;
+                    if (!fontMap.TryGetValue(oldActive, out mappedActive))
+                    {
+                        mappedActive = new Font(
+                            oldActive.FontFamily,
+                            Math.Max(6f, oldActive.Size * factor),
+                            oldActive.Style,
+                            oldActive.Unit);
+                    }
+                    _tabFontActive = mappedActive;
+                }
+
+                Font oldInactive = _tabFontInactive;
+                if (oldInactive != null)
+                {
+                    Font mappedInactive;
+                    if (!fontMap.TryGetValue(oldInactive, out mappedInactive))
+                    {
+                        mappedInactive = new Font(
+                            oldInactive.FontFamily,
+                            Math.Max(6f, oldInactive.Size * factor),
+                            oldInactive.Style,
+                            oldInactive.Unit);
+                    }
+                    _tabFontInactive = mappedInactive;
+                }
+
+                _dpiScale = clamped;
+                StyleTabButton(_btnTabNight, _activeTab == SettingsTab.Night, ThemeTokens.IceBlue);
+                StyleTabButton(_btnTabWork, _activeTab == SettingsTab.Work, ThemeTokens.IceBlueLight);
+                StyleTabButton(_btnTabSync, _activeTab == SettingsTab.Sync, ThemeTokens.Lavender);
+
+                if (oldActive != null && !object.ReferenceEquals(oldActive, _tabFontActive))
+                {
+                    oldActive.Dispose();
+                }
+                if (oldInactive != null && !object.ReferenceEquals(oldInactive, _tabFontInactive))
+                {
+                    oldInactive.Dispose();
+                }
+
+                UpdateDarkComboBoxMetrics();
+                RefreshQrBitmapIfNeeded();
+            }
+            ReflowVerticalLayout();
+            ApplyWorkingAreaConstraint(workingArea, false);
+            LayoutFooterControls();
+            PerformLayout();
+        }
+
+        private static void ScaleFontsOnceRecursive(
+            Control control,
+            float factor,
+            System.Collections.Generic.Dictionary<Font, Font> fontMap,
+            System.Collections.Generic.HashSet<Font> scaledOutputs)
+        {
+            if (control == null) return;
+            Font current = control.Font;
+            if (current != null && !scaledOutputs.Contains(current))
+            {
+                Font scaled;
+                if (!fontMap.TryGetValue(current, out scaled))
+                {
+                    float newSize = Math.Max(6f, current.Size * factor);
+                    scaled = new Font(current.FontFamily, newSize, current.Style, current.Unit);
+                    fontMap[current] = scaled;
+                    scaledOutputs.Add(scaled);
+                }
+                control.Font = scaled;
+            }
+            foreach (Control child in control.Controls)
+            {
+                ScaleFontsOnceRecursive(child, factor, fontMap, scaledOutputs);
+            }
+        }
+
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
             UpdateDpiScaleFromDevice();
+            UpdateDarkComboBoxMetrics();
             ReflowVerticalLayout();
             EnsureFitsWithinWorkingArea();
         }
@@ -367,6 +698,7 @@ namespace SleepEnforcer
             base.Dispose(disposing);
             if (disposing)
             {
+                ClearQrImage();
                 if (_tabFontActive != null)
                 {
                     _tabFontActive.Dispose();
@@ -377,10 +709,10 @@ namespace SleepEnforcer
                     _tabFontInactive.Dispose();
                     _tabFontInactive = null;
                 }
-                if (_updateToolTip != null)
+                if (_toolTip != null)
                 {
-                    _updateToolTip.Dispose();
-                    _updateToolTip = null;
+                    _toolTip.Dispose();
+                    _toolTip = null;
                 }
             }
         }
@@ -452,6 +784,26 @@ namespace SleepEnforcer
             }
         }
 
+        private void LayoutFooterControls()
+        {
+            if (_footerBar == null || _btnSave == null || _btnMinimize == null || _lblSaveFeedback == null)
+            {
+                return;
+            }
+
+            int padRight = Math.Max(10, (int)Math.Round(LogicalMargin * _dpiScale));
+            int padLeft = padRight;
+            int gap = Math.Max(6, (int)Math.Round(8 * _dpiScale));
+            int top = Math.Max(4, (_footerBar.ClientSize.Height - _btnMinimize.Height) / 2);
+
+            _btnMinimize.Location = new Point(Math.Max(padLeft, _footerBar.ClientSize.Width - padRight - _btnMinimize.Width), top);
+            _btnSave.Location = new Point(Math.Max(padLeft, _btnMinimize.Left - gap - _btnSave.Width), top);
+
+            int feedbackWidth = Math.Max(80, _btnSave.Left - padLeft - gap);
+            _lblSaveFeedback.Location = new Point(padLeft, Math.Max(4, (_footerBar.ClientSize.Height - _lblSaveFeedback.Height) / 2));
+            _lblSaveFeedback.Width = feedbackWidth;
+        }
+
         private void CenterContentRootHorizontally()
         {
             if (_scrollHost == null || _contentRoot == null)
@@ -463,11 +815,13 @@ namespace SleepEnforcer
             {
                 _contentRoot.Left = centeredX;
             }
+            LayoutFooterControls();
         }
 
         private void ReflowVerticalLayout()
         {
-            if (_scrollHost == null || _contentRoot == null || _btnTabNight == null || _panelNightTab == null || _panelWorkTab == null || _cardAppUpdate == null)
+            if (_scrollHost == null || _contentRoot == null || _btnTabNight == null
+                || _panelNightTab == null || _panelWorkTab == null || _panelSyncTab == null || _cardAppUpdate == null)
             {
                 return;
             }
@@ -486,6 +840,7 @@ namespace SleepEnforcer
 
             _panelNightTab.Top = y;
             _panelWorkTab.Top = y;
+            _panelSyncTab.Top = y;
             y = _panelNightTab.Bottom + gap;
 
             _cardAppUpdate.Top = y;
@@ -497,257 +852,250 @@ namespace SleepEnforcer
 
         private void BuildLayout()
         {
-            int margin = 18;
-            int rootWidth = 560;
-            int cardWidth = rootWidth - (margin * 2); // 524
+            int margin = LogicalMargin;
+            int rootWidth = LogicalRootWidth;
+            int cardWidth = LogicalCardWidth;
 
             // Scrollable body host + fixed bottom footer bar
             _scrollHost = new Panel();
             _scrollHost.Dock = DockStyle.Fill;
             _scrollHost.AutoScroll = true;
             _scrollHost.AutoScrollMargin = Size.Empty;
-            _scrollHost.BackColor = BgColor;
+            _scrollHost.BackColor = ThemeTokens.BgMidnight;
             _scrollHost.Resize += delegate { CenterContentRootHorizontally(); };
 
             _contentRoot = new Panel();
-            _contentRoot.BackColor = BgColor;
+            _contentRoot.BackColor = ThemeTokens.BgMidnight;
             _contentRoot.Location = new Point(0, 0);
-            _contentRoot.Size = new Size(rootWidth, 854);
+            _contentRoot.Size = new Size(rootWidth, 904);
             _scrollHost.Controls.Add(_contentRoot);
 
             _footerBar = new Panel();
             _footerBar.Dock = DockStyle.Bottom;
-            _footerBar.Height = 48;
-            _footerBar.BackColor = BgColor;
+            _footerBar.Height = LogicalFooterHeight;
+            _footerBar.BackColor = ThemeTokens.BgMidnight;
 
             Panel footerDivider = new Panel();
             footerDivider.Dock = DockStyle.Top;
             footerDivider.Height = 1;
-            footerDivider.BackColor = TabBorderColor;
+            footerDivider.BackColor = ThemeTokens.Divider;
             _footerBar.Controls.Add(footerDivider);
 
             // Add Fill host FIRST and Bottom footer SECOND so Bottom docks first along window edge.
             Controls.Add(_scrollHost);
             Controls.Add(_footerBar);
 
-            // Header (y = 12..62)
+            // Header (y = 12..98)
+            _pillBrand = new PillBadgeControl();
+            _pillBrand.ApplyTone(PillTone.Info, "SLEEPENFORCER", true);
+            _pillBrand.Font = new Font(ThemeTokens.MonoFontFamily, 8.2f, FontStyle.Bold);
+            _pillBrand.Size = new Size(134, 22);
+            _pillBrand.Location = new Point(margin, 12);
+            _contentRoot.Controls.Add(_pillBrand);
+
+            _pillHeaderVersion = new PillBadgeControl();
+            _pillHeaderVersion.ApplyTone(PillTone.Neutral, _currentVersionText, false);
+            _pillHeaderVersion.CenterAlign = true;
+            _pillHeaderVersion.Font = new Font(ThemeTokens.MonoFontFamily, 8.5f, FontStyle.Bold);
+            _pillHeaderVersion.Size = new Size(74, 22);
+            _pillHeaderVersion.Location = new Point(margin + cardWidth - 74, 12);
+            _contentRoot.Controls.Add(_pillHeaderVersion);
+
             Label lblTitle = new Label();
             lblTitle.Text = "SleepEnforcer 全天候健康守護";
-            lblTitle.Font = new Font("Microsoft JhengHei UI", 14f, FontStyle.Bold);
-            lblTitle.ForeColor = TextPrimary;
+            lblTitle.Font = new Font(ThemeTokens.UiFontFamily, 14f, FontStyle.Bold);
+            lblTitle.ForeColor = ThemeTokens.TextPrimary;
+            lblTitle.BackColor = ThemeTokens.BgMidnight;
             lblTitle.AutoSize = true;
-            lblTitle.Location = new Point(margin, 12);
+            lblTitle.Location = new Point(margin, 38);
             _contentRoot.Controls.Add(lblTitle);
 
-            _lblCurrentVersion = new Label();
-            _lblCurrentVersion.Text = _currentVersionText;
-            _lblCurrentVersion.Font = new Font("Consolas", 9.5f, FontStyle.Regular);
-            _lblCurrentVersion.ForeColor = TextSecondary;
-            _lblCurrentVersion.AutoSize = false;
-            _lblCurrentVersion.Size = new Size(74, 22);
-            _lblCurrentVersion.TextAlign = ContentAlignment.MiddleRight;
-            _lblCurrentVersion.Location = new Point(margin + cardWidth - 74, 16);
-            _contentRoot.Controls.Add(_lblCurrentVersion);
+            _statusPill = new PillBadgeControl();
+            _statusPill.ApplyTone(PillTone.Active, "夜間守護待命中", true);
+            _statusPill.Font = new Font(ThemeTokens.UiFontFamily, 8.8f, FontStyle.Bold);
+            _statusPill.Size = new Size(cardWidth, 26);
+            _statusPill.Location = new Point(margin, 70);
+            _contentRoot.Controls.Add(_statusPill);
 
-            _statusBanner = new Label();
-            _statusBanner.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
-            _statusBanner.ForeColor = AccentGreen;
-            _statusBanner.AutoSize = false;
-            _statusBanner.Size = new Size(cardWidth, 22);
-            _statusBanner.Location = new Point(margin, 42);
-            _contentRoot.Controls.Add(_statusBanner);
-
-            // Segmented Dark Tab Bar (y = 68..106)
-            _btnTabNight = CreateTabButton("☾ 夜間睡眠守護", margin, 68, 260, 38);
-            _btnTabNight.Click += delegate { SelectTab(false); };
+            // 3-Tab Segmented Bar (y = 104..142, w=178, gap=5, h=38)
+            int tabY = 104;
+            _btnTabNight = CreateTabButton("☾ 夜間守護", margin, tabY, LogicalTabBtnWidth, LogicalTabBtnHeight);
+            _btnTabNight.Click += delegate { SelectTab(SettingsTab.Night); };
             _contentRoot.Controls.Add(_btnTabNight);
 
-            _btnTabWork = CreateTabButton("☀ 工作久坐護眼", margin + 264, 68, 260, 38);
-            _btnTabWork.Click += delegate { SelectTab(true); };
+            _btnTabWork = CreateTabButton("☀ 久坐護眼", margin + LogicalTabBtnWidth + LogicalTabBtnGap, tabY, LogicalTabBtnWidth, LogicalTabBtnHeight);
+            _btnTabWork.Click += delegate { SelectTab(SettingsTab.Work); };
             _contentRoot.Controls.Add(_btnTabWork);
 
-            // Dynamic Update Banner (y = 114, h = 74; hidden when no update available)
-            BuildUpdateBanner(margin, 114, cardWidth);
+            _btnTabSync = CreateTabButton("⇄ 裝置同步", margin + (LogicalTabBtnWidth + LogicalTabBtnGap) * 2, tabY, LogicalTabBtnWidth, LogicalTabBtnHeight);
+            _btnTabSync.Click += delegate { SelectTab(SettingsTab.Sync); };
+            _contentRoot.Controls.Add(_btnTabSync);
+
+            // Dynamic Update Banner (y = 150, h = 74; hidden when no update available)
+            BuildUpdateBanner(margin, 150, cardWidth);
             _contentRoot.Controls.Add(_updateBannerPanel);
 
-            // Content Containers (height = 636; Top positioned dynamically by ReflowVerticalLayout)
-            _panelNightTab = new Panel();
-            _panelNightTab.BackColor = BgColor;
-            _panelNightTab.Location = new Point(margin, 114);
-            _panelNightTab.Size = new Size(cardWidth, 636);
+            // Tab Content Containers (height = 650; Top positioned dynamically by ReflowVerticalLayout)
+            _panelNightTab = CreateTabContainer(margin, 150, cardWidth, LogicalTabHeight, true);
+            _panelWorkTab = CreateTabContainer(margin, 150, cardWidth, LogicalTabHeight, false);
+            _panelSyncTab = CreateTabContainer(margin, 150, cardWidth, LogicalTabHeight, false);
             _contentRoot.Controls.Add(_panelNightTab);
-
-            _panelWorkTab = new Panel();
-            _panelWorkTab.BackColor = BgColor;
-            _panelWorkTab.Location = new Point(margin, 114);
-            _panelWorkTab.Size = new Size(cardWidth, 636);
-            _panelWorkTab.Visible = false;
             _contentRoot.Controls.Add(_panelWorkTab);
+            _contentRoot.Controls.Add(_panelSyncTab);
 
             BuildNightTabContent(_panelNightTab, cardWidth);
             BuildWorkTabContent(_panelWorkTab, cardWidth);
+            BuildSyncTabContent(_panelSyncTab, cardWidth);
 
-            // Shared App Update Card (height = 82; positioned below active tab by ReflowVerticalLayout)
-            BuildAppUpdateCard(margin, 758, cardWidth);
+            // Shared App Update Card (height = 88; positioned below active tab by ReflowVerticalLayout)
+            BuildAppUpdateCard(margin, 808, cardWidth);
             _contentRoot.Controls.Add(_cardAppUpdate);
 
             // Fixed Bottom Footer Bar (always visible without scrolling)
             _lblSaveFeedback = new Label();
             _lblSaveFeedback.Text = "關閉視窗將縮小至右下角系統匣背景守護";
-            _lblSaveFeedback.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
-            _lblSaveFeedback.ForeColor = TextSecondary;
+            _lblSaveFeedback.Font = new Font(ThemeTokens.UiFontFamily, 8.4f, FontStyle.Regular);
+            _lblSaveFeedback.ForeColor = ThemeTokens.TextMuted;
+            _lblSaveFeedback.BackColor = ThemeTokens.BgMidnight;
             _lblSaveFeedback.AutoSize = false;
-            _lblSaveFeedback.Size = new Size(276, 32);
-            _lblSaveFeedback.Location = new Point(margin, 10);
+            _lblSaveFeedback.Size = new Size(292, 34);
+            _lblSaveFeedback.TextAlign = ContentAlignment.MiddleLeft;
+            _lblSaveFeedback.Location = new Point(margin, 9);
             _footerBar.Controls.Add(_lblSaveFeedback);
 
-            _btnSave = new Button();
-            _btnSave.Text = "儲存設定";
-            _btnSave.BackColor = AccentBlue;
-            _btnSave.ForeColor = Color.White;
-            _btnSave.FlatStyle = FlatStyle.Flat;
-            _btnSave.FlatAppearance.BorderSize = 0;
-            _btnSave.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
-            _btnSave.Size = new Size(112, 34);
-            _btnSave.Location = new Point(304, 8);
-            _btnSave.Cursor = Cursors.Hand;
+            // Keep footer buttons unanchored and positioned explicitly inside LayoutFooterControls()
+            // so panel width changes at startup or high DPI never push them off the right edge.
+            _btnSave = CreatePrimaryButton("儲存設定", 318, 9, 114, 34);
             _btnSave.Click += OnSaveClick;
             _footerBar.Controls.Add(_btnSave);
 
-            Button btnMinimize = new Button();
-            btnMinimize.Text = "縮小至系統匣";
-            btnMinimize.BackColor = InputBgColor;
-            btnMinimize.ForeColor = TextPrimary;
-            btnMinimize.FlatStyle = FlatStyle.Flat;
-            btnMinimize.FlatAppearance.BorderSize = 0;
-            btnMinimize.Size = new Size(118, 34);
-            btnMinimize.Location = new Point(424, 8);
-            btnMinimize.Cursor = Cursors.Hand;
-            btnMinimize.Click += delegate
+            _btnMinimize = CreateSecondaryButton("縮小至系統匣", 440, 9, 122, 34);
+            _btnMinimize.Font = new Font(ThemeTokens.UiFontFamily, 9.0f, FontStyle.Regular);
+            _btnMinimize.Click += delegate
             {
                 StopMelodyPreview();
                 Hide();
             };
-            _footerBar.Controls.Add(btnMinimize);
+            _footerBar.Controls.Add(_btnMinimize);
+            _footerBar.Resize += delegate { LayoutFooterControls(); };
+            LayoutFooterControls();
+        }
+
+        private static Panel CreateTabContainer(int x, int y, int width, int height, bool visible)
+        {
+            Panel p = new Panel();
+            p.BackColor = ThemeTokens.BgMidnight;
+            p.Location = new Point(x, y);
+            p.Size = new Size(width, height);
+            p.Visible = visible;
+            return p;
         }
 
         private void BuildUpdateBanner(int x, int y, int cardWidth)
         {
-            _updateBannerPanel = new Panel();
-            _updateBannerPanel.BackColor = UpdateBannerBgColor;
+            _updateBannerPanel = new RoundedCardPanel();
+            _updateBannerPanel.FillColor = ThemeTokens.CardElevated;
+            _updateBannerPanel.BorderColor = ThemeTokens.CardBorderAccent;
+            _updateBannerPanel.AccentStripeColor = ThemeTokens.IceBlue;
+            _updateBannerPanel.AccentStripeWidth = 4;
+            _updateBannerPanel.CornerRadius = 10;
             _updateBannerPanel.Location = new Point(x, y);
-            _updateBannerPanel.Size = new Size(cardWidth, 74);
+            _updateBannerPanel.Size = new Size(cardWidth, LogicalUpdateBannerHeight);
             _isUpdateBannerVisible = false;
             _updateBannerPanel.Visible = false;
-            _updateBannerPanel.Paint += delegate(object sender, PaintEventArgs pe)
-            {
-                using (Pen borderPen = new Pen(AccentBlue, 1))
-                {
-                    pe.Graphics.DrawRectangle(
-                        borderPen,
-                        0,
-                        0,
-                        _updateBannerPanel.Width - 1,
-                        _updateBannerPanel.Height - 1);
-                }
-            };
 
             _lblUpdateBannerTitle = new Label();
             _lblUpdateBannerTitle.Text = "★ 發現新版本";
-            _lblUpdateBannerTitle.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
-            _lblUpdateBannerTitle.ForeColor = UpdateBannerTitleColor;
+            _lblUpdateBannerTitle.Font = new Font(ThemeTokens.UiFontFamily, 9.5f, FontStyle.Bold);
+            _lblUpdateBannerTitle.ForeColor = ThemeTokens.IceBlueLight;
+            _lblUpdateBannerTitle.BackColor = ThemeTokens.CardElevated;
             _lblUpdateBannerTitle.AutoSize = false;
-            _lblUpdateBannerTitle.Size = new Size(388, 22);
-            _lblUpdateBannerTitle.Location = new Point(12, 7);
+            _lblUpdateBannerTitle.Size = new Size(406, 22);
+            _lblUpdateBannerTitle.Location = new Point(14, 8);
             _updateBannerPanel.Controls.Add(_lblUpdateBannerTitle);
 
-            _btnViewReleaseNotes = new Button();
+            _btnViewReleaseNotes = new RoundedButton();
             _btnViewReleaseNotes.Text = "更新說明";
-            _btnViewReleaseNotes.BackColor = UpdateBannerBgColor;
-            _btnViewReleaseNotes.ForeColor = UpdateBannerTitleColor;
-            _btnViewReleaseNotes.FlatStyle = FlatStyle.Flat;
-            _btnViewReleaseNotes.FlatAppearance.BorderSize = 0;
-            _btnViewReleaseNotes.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 58, 94);
-            _btnViewReleaseNotes.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Underline);
-            _btnViewReleaseNotes.Size = new Size(86, 22);
-            _btnViewReleaseNotes.Location = new Point(cardWidth - 98, 6);
-            _btnViewReleaseNotes.Cursor = Cursors.Hand;
+            _btnViewReleaseNotes.FillColor = ThemeTokens.CardElevated;
+            _btnViewReleaseNotes.HoverColor = ThemeTokens.SecondaryBtnHover;
+            _btnViewReleaseNotes.BorderColor = Color.Empty;
+            _btnViewReleaseNotes.BorderWidth = 0f;
+            _btnViewReleaseNotes.IsUnderlineLink = true;
+            _btnViewReleaseNotes.ForeColor = ThemeTokens.IceBlueLight;
+            _btnViewReleaseNotes.Font = new Font(ThemeTokens.UiFontFamily, 8.5f, FontStyle.Underline);
+            _btnViewReleaseNotes.Size = new Size(88, 22);
+            _btnViewReleaseNotes.Location = new Point(cardWidth - 100, 6);
             _btnViewReleaseNotes.Click += OnViewReleaseNotesClick;
             _updateBannerPanel.Controls.Add(_btnViewReleaseNotes);
 
             _lblUpdateBannerSummary = new Label();
             _lblUpdateBannerSummary.Text = "";
-            _lblUpdateBannerSummary.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
-            _lblUpdateBannerSummary.ForeColor = TextSecondary;
+            _lblUpdateBannerSummary.Font = new Font(ThemeTokens.UiFontFamily, 8.4f, FontStyle.Regular);
+            _lblUpdateBannerSummary.ForeColor = ThemeTokens.TextSecondary;
+            _lblUpdateBannerSummary.BackColor = ThemeTokens.CardElevated;
             _lblUpdateBannerSummary.AutoSize = false;
             _lblUpdateBannerSummary.AutoEllipsis = true;
-            _lblUpdateBannerSummary.Size = new Size(254, 36);
-            _lblUpdateBannerSummary.Location = new Point(12, 31);
+            _lblUpdateBannerSummary.Size = new Size(268, 36);
+            _lblUpdateBannerSummary.Location = new Point(14, 32);
             _updateBannerPanel.Controls.Add(_lblUpdateBannerSummary);
 
-            _btnBannerUpdateNow = new Button();
-            _btnBannerUpdateNow.Text = "立即更新";
-            _btnBannerUpdateNow.BackColor = AccentBlue;
-            _btnBannerUpdateNow.ForeColor = Color.White;
-            _btnBannerUpdateNow.FlatStyle = FlatStyle.Flat;
-            _btnBannerUpdateNow.FlatAppearance.BorderSize = 0;
-            _btnBannerUpdateNow.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Bold);
-            _btnBannerUpdateNow.Size = new Size(82, 28);
-            _btnBannerUpdateNow.Location = new Point(274, 34);
-            _btnBannerUpdateNow.Cursor = Cursors.Hand;
+            _btnBannerUpdateNow = CreatePrimaryButton("立即更新", 288, 34, 82, 28);
+            _btnBannerUpdateNow.Font = new Font(ThemeTokens.UiFontFamily, 8.5f, FontStyle.Bold);
             _btnBannerUpdateNow.Click += OnBannerUpdateNowClick;
             _updateBannerPanel.Controls.Add(_btnBannerUpdateNow);
 
-            _btnBannerSnooze = CreateSmallButton("稍後提醒", 362, 34, 76, 28);
+            _btnBannerSnooze = CreateSmallButton("稍後提醒", 376, 34, 76, 28);
             _btnBannerSnooze.Click += OnBannerSnoozeClick;
             _updateBannerPanel.Controls.Add(_btnBannerSnooze);
 
-            _btnBannerSkip = CreateSmallButton("略過此版", 444, 34, 68, 28);
+            _btnBannerSkip = CreateSmallButton("略過此版", 458, 34, 74, 28);
             _btnBannerSkip.Click += OnBannerSkipClick;
             _updateBannerPanel.Controls.Add(_btnBannerSkip);
         }
 
         private void BuildAppUpdateCard(int x, int y, int cardWidth)
         {
-            _cardAppUpdate = CreateCard(x, y, cardWidth, 88);
+            _cardAppUpdate = CreateCard(x, y, cardWidth, LogicalUpdateCardHeight, false);
 
-            Label lblTitle = CreateSectionTitle("版本與更新", 14, 12);
+            Label lblTitle = CreateSectionTitle("版本與更新", 14, 12, ThemeTokens.CardSurface);
             _cardAppUpdate.Controls.Add(lblTitle);
 
-            _lblAppVersionTag = new Label();
-            _lblAppVersionTag.Text = _currentVersionText;
-            _lblAppVersionTag.Font = new Font("Consolas", 9.5f, FontStyle.Regular);
-            _lblAppVersionTag.ForeColor = TextSecondary;
-            _lblAppVersionTag.AutoSize = true;
-            _lblAppVersionTag.Location = new Point(108, 14);
+            _lblAppVersionTag = new PillBadgeControl();
+            _lblAppVersionTag.ApplyTone(PillTone.Info, _currentVersionText, false);
+            _lblAppVersionTag.CenterAlign = true;
+            _lblAppVersionTag.Font = new Font(ThemeTokens.MonoFontFamily, 8.3f, FontStyle.Bold);
+            _lblAppVersionTag.Size = new Size(68, 21);
+            _lblAppVersionTag.Location = new Point(108, 12);
             _cardAppUpdate.Controls.Add(_lblAppVersionTag);
 
             _chkAutoCheckUpdates = new CheckBox();
             _chkAutoCheckUpdates.Text = "自動檢查更新";
             _chkAutoCheckUpdates.AutoSize = true;
-            _chkAutoCheckUpdates.ForeColor = TextPrimary;
+            _chkAutoCheckUpdates.ForeColor = ThemeTokens.TextPrimary;
+            _chkAutoCheckUpdates.BackColor = ThemeTokens.CardSurface;
             _chkAutoCheckUpdates.Location = new Point(196, 12);
             _chkAutoCheckUpdates.CheckedChanged += delegate { ClearSaveFeedback(); };
             _cardAppUpdate.Controls.Add(_chkAutoCheckUpdates);
 
-            _btnCheckUpdate = CreateSmallButton("↻ 檢查更新", 384, 9, 126, 28);
-            _btnCheckUpdate.Font = new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold);
+            _btnCheckUpdate = CreateSmallButton("↻ 檢查更新", cardWidth - 140, 9, 126, 28);
+            _btnCheckUpdate.Font = new Font(ThemeTokens.UiFontFamily, 8.8f, FontStyle.Bold);
             _btnCheckUpdate.Click += OnCheckUpdateClick;
             _cardAppUpdate.Controls.Add(_btnCheckUpdate);
 
-            int rowWidth = cardWidth - 28; // 496
+            int rowWidth = cardWidth - 28; // 516
 
-            // Row 2A: Status (allows 2 lines so long security messages never clip) + optional contextual button
+            // Row 2A: Status + optional contextual button
             _panelUpdateStatusRow = new Panel();
-            _panelUpdateStatusRow.BackColor = CardColor;
+            _panelUpdateStatusRow.BackColor = ThemeTokens.CardSurface;
             _panelUpdateStatusRow.Location = new Point(14, 44);
             _panelUpdateStatusRow.Size = new Size(rowWidth, 36);
             _cardAppUpdate.Controls.Add(_panelUpdateStatusRow);
 
             _lblUpdateStatus = new Label();
             _lblUpdateStatus.Text = "目前版本：" + _currentVersionText;
-            _lblUpdateStatus.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
-            _lblUpdateStatus.ForeColor = TextSecondary;
+            _lblUpdateStatus.Font = new Font(ThemeTokens.UiFontFamily, 8.5f, FontStyle.Regular);
+            _lblUpdateStatus.ForeColor = ThemeTokens.TextSecondary;
+            _lblUpdateStatus.BackColor = ThemeTokens.CardSurface;
             _lblUpdateStatus.AutoSize = false;
             _lblUpdateStatus.AutoEllipsis = true;
             _lblUpdateStatus.Size = new Size(rowWidth, 34);
@@ -755,48 +1103,42 @@ namespace SleepEnforcer
             _lblUpdateStatus.TextAlign = ContentAlignment.MiddleLeft;
             _panelUpdateStatusRow.Controls.Add(_lblUpdateStatus);
 
-            _btnUpdateAction = new Button();
-            _btnUpdateAction.Text = "網頁查看";
-            _btnUpdateAction.BackColor = InputBgColor;
-            _btnUpdateAction.ForeColor = TextPrimary;
-            _btnUpdateAction.FlatStyle = FlatStyle.Flat;
-            _btnUpdateAction.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
-            _btnUpdateAction.FlatAppearance.BorderSize = 1;
-            _btnUpdateAction.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Bold);
-            _btnUpdateAction.Size = new Size(118, 28);
-            _btnUpdateAction.Location = new Point(rowWidth - 118, 4);
-            _btnUpdateAction.Cursor = Cursors.Hand;
+            _btnUpdateAction = CreateSecondaryButton("網頁查看", rowWidth - 118, 4, 118, 28);
+            _btnUpdateAction.Font = new Font(ThemeTokens.UiFontFamily, 8.5f, FontStyle.Bold);
             _btnUpdateAction.Visible = false;
             _btnUpdateAction.Click += OnUpdateActionClick;
             _panelUpdateStatusRow.Controls.Add(_btnUpdateAction);
 
-            // Row 2B: Custom dark flat progress bar (zero white system border) + MB text + cancel button
+            // Row 2B: Dark rounded progress track + MB text + cancel button
             _panelUpdateProgressRow = new Panel();
-            _panelUpdateProgressRow.BackColor = CardColor;
+            _panelUpdateProgressRow.BackColor = ThemeTokens.CardSurface;
             _panelUpdateProgressRow.Location = new Point(14, 48);
             _panelUpdateProgressRow.Size = new Size(rowWidth, 28);
             _panelUpdateProgressRow.Visible = false;
             _cardAppUpdate.Controls.Add(_panelUpdateProgressRow);
 
-            _progressTrack = new Panel();
-            _progressTrack.BackColor = InputBgColor;
+            _progressTrack = new RoundedCardPanel();
+            _progressTrack.FillColor = ThemeTokens.InputSurface;
+            _progressTrack.BorderColor = ThemeTokens.CardBorder;
+            _progressTrack.CornerRadius = 6;
             _progressTrack.Location = new Point(0, 7);
-            _progressTrack.Size = new Size(274, 14);
+            _progressTrack.Size = new Size(288, 14);
             _panelUpdateProgressRow.Controls.Add(_progressTrack);
 
             _progressFill = new Panel();
-            _progressFill.BackColor = AccentBlue;
-            _progressFill.Location = new Point(0, 0);
-            _progressFill.Size = new Size(0, 14);
+            _progressFill.BackColor = ThemeTokens.IceBlue;
+            _progressFill.Location = new Point(1, 1);
+            _progressFill.Size = new Size(0, 12);
             _progressTrack.Controls.Add(_progressFill);
 
             _lblDownloadProgress = new Label();
             _lblDownloadProgress.Text = "0% (0.00/0.00 MB)";
-            _lblDownloadProgress.Font = new Font("Consolas", 8.5f, FontStyle.Regular);
-            _lblDownloadProgress.ForeColor = TextPrimary;
+            _lblDownloadProgress.Font = new Font(ThemeTokens.MonoFontFamily, 8.4f, FontStyle.Regular);
+            _lblDownloadProgress.ForeColor = ThemeTokens.IceBlueLight;
+            _lblDownloadProgress.BackColor = ThemeTokens.CardSurface;
             _lblDownloadProgress.AutoSize = false;
-            _lblDownloadProgress.Size = new Size(134, 22);
-            _lblDownloadProgress.Location = new Point(282, 3);
+            _lblDownloadProgress.Size = new Size(138, 22);
+            _lblDownloadProgress.Location = new Point(296, 3);
             _lblDownloadProgress.TextAlign = ContentAlignment.MiddleLeft;
             _panelUpdateProgressRow.Controls.Add(_lblDownloadProgress);
 
@@ -807,76 +1149,61 @@ namespace SleepEnforcer
 
         private void BuildNightTabContent(Panel container, int cardWidth)
         {
-            // Card 1: Schedule settings (y = 0, h = 212)
-            Panel cardSchedule = CreateCard(0, 0, cardWidth, 212);
+            // Card 1: Schedule settings (y = 0, h = 210)
+            RoundedCardPanel cardSchedule = CreateCard(0, 0, cardWidth, 210, false);
             container.Controls.Add(cardSchedule);
 
-            Label lblScheduleHeader = CreateSectionTitle("1. 睡眠鎖定排程", 14, 12);
-            cardSchedule.Controls.Add(lblScheduleHeader);
+            cardSchedule.Controls.Add(CreateSectionTitle("1. 睡眠鎖定排程", 14, 12, ThemeTokens.CardSurface));
 
-            _chkScheduleEnabled = new CheckBox();
-            _chkScheduleEnabled.Text = "啟用每日強制睡眠排程";
-            _chkScheduleEnabled.AutoSize = true;
-            _chkScheduleEnabled.ForeColor = TextPrimary;
-            _chkScheduleEnabled.Location = new Point(310, 12);
+            _chkScheduleEnabled = CreateStyledCheckBox("啟用每日強制睡眠排程", 336, 12, ThemeTokens.CardSurface);
             _chkScheduleEnabled.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
             cardSchedule.Controls.Add(_chkScheduleEnabled);
 
-            Label lblStart = new Label();
-            lblStart.Text = "開始鎖定時間：";
-            lblStart.AutoSize = true;
-            lblStart.ForeColor = TextSecondary;
-            lblStart.Location = new Point(14, 48);
-            cardSchedule.Controls.Add(lblStart);
+            cardSchedule.Controls.Add(CreateBodyLabel("開始鎖定時間：", 14, 48, ThemeTokens.CardSurface));
 
             _dtpStartTime = new DateTimePicker();
             _dtpStartTime.Format = DateTimePickerFormat.Custom;
             _dtpStartTime.CustomFormat = "HH:mm";
             _dtpStartTime.ShowUpDown = true;
-            _dtpStartTime.Width = 92;
-            _dtpStartTime.Location = new Point(122, 44);
-            _dtpStartTime.Font = new Font("Consolas", 11f, FontStyle.Bold);
+            _dtpStartTime.Width = 86;
+            _dtpStartTime.Location = new Point(116, 44);
+            _dtpStartTime.Font = new Font(ThemeTokens.MonoFontFamily, 10.5f, FontStyle.Bold);
             _dtpStartTime.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
             cardSchedule.Controls.Add(_dtpStartTime);
 
-            Label lblDuration = new Label();
-            lblDuration.Text = "霸屏持續時間：";
-            lblDuration.AutoSize = true;
-            lblDuration.ForeColor = TextSecondary;
-            lblDuration.Location = new Point(236, 48);
-            cardSchedule.Controls.Add(lblDuration);
+            cardSchedule.Controls.Add(CreateBodyLabel("持續：", 214, 48, ThemeTokens.CardSurface));
 
             _nudDuration = new NumericUpDown();
             _nudDuration.Minimum = AppSettings.MinDurationMinutes;
             _nudDuration.Maximum = AppSettings.MaxDurationMinutes;
             _nudDuration.Increment = 5;
-            _nudDuration.Width = 74;
-            _nudDuration.Location = new Point(344, 44);
-            _nudDuration.Font = new Font("Consolas", 11f, FontStyle.Bold);
-            _nudDuration.BackColor = InputBgColor;
-            _nudDuration.ForeColor = TextPrimary;
+            _nudDuration.Width = 72;
+            _nudDuration.Location = new Point(260, 44);
+            _nudDuration.Font = new Font(ThemeTokens.MonoFontFamily, 10.5f, FontStyle.Bold);
+            _nudDuration.BackColor = ThemeTokens.InputSurface;
+            _nudDuration.ForeColor = ThemeTokens.TextPrimary;
             _nudDuration.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
             cardSchedule.Controls.Add(_nudDuration);
 
-            Label lblMinUnit = new Label();
-            lblMinUnit.Text = "分鐘";
-            lblMinUnit.AutoSize = true;
-            lblMinUnit.ForeColor = TextSecondary;
-            lblMinUnit.Location = new Point(424, 48);
-            cardSchedule.Controls.Add(lblMinUnit);
+            cardSchedule.Controls.Add(CreateBodyLabel("分鐘", 338, 48, ThemeTokens.CardSurface));
 
-            Label lblQuick = new Label();
-            lblQuick.Text = "快速選擇：";
-            lblQuick.AutoSize = true;
-            lblQuick.ForeColor = TextSecondary;
-            lblQuick.Location = new Point(14, 86);
-            cardSchedule.Controls.Add(lblQuick);
+            _pillWindowRange = new PillBadgeControl();
+            _pillWindowRange.ApplyTone(PillTone.Info, "01:30 – 02:30", false);
+            _pillWindowRange.CenterAlign = true;
+            _pillWindowRange.Font = new Font(ThemeTokens.MonoFontFamily, 8.6f, FontStyle.Bold);
+            _pillWindowRange.ForeColor = ThemeTokens.IceBlueLight;
+            _pillWindowRange.Size = new Size(146, 26);
+            _pillWindowRange.Location = new Point(cardWidth - 160, 44);
+            cardSchedule.Controls.Add(_pillWindowRange);
+
+            cardSchedule.Controls.Add(CreateBodyLabel("快速選擇：", 14, 86, ThemeTokens.CardSurface));
 
             int[] presets = new int[] { 30, 60, 90, 120 };
             for (int i = 0; i < presets.Length; i++)
             {
                 int minutes = presets[i];
-                Button btnPreset = CreateSmallButton(minutes + " 分", 122 + (i * 68), 81, 60, 26);
+                RoundedButton btnPreset = CreateSmallButton(minutes + " 分", 122 + (i * 68), 81, 60, 26);
+                btnPreset.Font = new Font(ThemeTokens.MonoFontFamily, 8.4f, FontStyle.Bold);
                 btnPreset.Click += delegate
                 {
                     _nudDuration.Value = minutes;
@@ -886,76 +1213,62 @@ namespace SleepEnforcer
                 cardSchedule.Controls.Add(btnPreset);
             }
 
-            _lblWindowPreview = new Label();
-            _lblWindowPreview.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
-            _lblWindowPreview.ForeColor = Color.FromArgb(147, 197, 253);
-            _lblWindowPreview.AutoSize = false;
-            _lblWindowPreview.Size = new Size(cardWidth - 28, 22);
-            _lblWindowPreview.Location = new Point(14, 118);
-            cardSchedule.Controls.Add(_lblWindowPreview);
-
-            Label lblDays = new Label();
-            lblDays.Text = "啟用星期：";
-            lblDays.AutoSize = true;
-            lblDays.ForeColor = TextSecondary;
-            lblDays.Location = new Point(14, 152);
-            cardSchedule.Controls.Add(lblDays);
+            cardSchedule.Controls.Add(CreateBodyLabel("啟用星期：", 14, 122, ThemeTokens.CardSurface));
 
             for (int i = 0; i < DayDisplayOrder.Length; i++)
             {
                 int dayIndex = DayDisplayOrder[i];
-                CheckBox chk = new CheckBox();
-                chk.Text = DayLabels[dayIndex];
-                chk.AutoSize = true;
-                chk.ForeColor = TextPrimary;
-                chk.Location = new Point(102 + (i * 44), 150);
+                CheckBox chk = CreateStyledCheckBox(DayLabels[dayIndex], 102 + (i * 44), 120, ThemeTokens.CardSurface);
                 chk.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
                 _dayCheckBoxes[dayIndex] = chk;
                 cardSchedule.Controls.Add(chk);
             }
 
-            Button btnAllDays = CreateSmallButton("每天", 412, 146, 46, 25);
+            RoundedButton btnAllDays = CreateSmallButton("每天", 418, 117, 52, 26);
             btnAllDays.Click += delegate
             {
                 for (int d = 0; d < 7; d++) _dayCheckBoxes[d].Checked = true;
             };
             cardSchedule.Controls.Add(btnAllDays);
 
-            Button btnWeekdays = CreateSmallButton("平日", 464, 146, 46, 25);
+            RoundedButton btnWeekdays = CreateSmallButton("平日", 476, 117, 52, 26);
             btnWeekdays.Click += delegate
             {
                 for (int d = 0; d < 7; d++) _dayCheckBoxes[d].Checked = (d >= 1 && d <= 5);
             };
             cardSchedule.Controls.Add(btnWeekdays);
 
+            RoundedCardPanel nightCallout = CreateCalloutCard(14, 154, cardWidth - 28, 44, ThemeTokens.IceBlue);
+            cardSchedule.Controls.Add(nightCallout);
+
+            _lblWindowPreview = new Label();
+            _lblWindowPreview.Font = new Font(ThemeTokens.UiFontFamily, 8.6f, FontStyle.Bold);
+            _lblWindowPreview.ForeColor = ThemeTokens.IceBlueLight;
+            _lblWindowPreview.BackColor = ThemeTokens.CalloutBg;
+            _lblWindowPreview.AutoSize = false;
+            _lblWindowPreview.Size = new Size(cardWidth - 52, 18);
+            _lblWindowPreview.Location = new Point(12, 5);
+            nightCallout.Controls.Add(_lblWindowPreview);
+
             Label lblDayHint = new Label();
             lblDayHint.Text = "註：若鎖定時間為凌晨 01:30，請依實際凌晨所屬星期勾選（預設每天啟用）。";
-            lblDayHint.Font = new Font("Microsoft JhengHei UI", 8.2f, FontStyle.Regular);
-            lblDayHint.ForeColor = TextSecondary;
-            lblDayHint.AutoSize = true;
-            lblDayHint.Location = new Point(14, 182);
-            cardSchedule.Controls.Add(lblDayHint);
+            lblDayHint.Font = new Font(ThemeTokens.UiFontFamily, 8.0f, FontStyle.Regular);
+            lblDayHint.ForeColor = ThemeTokens.TextSecondary;
+            lblDayHint.BackColor = ThemeTokens.CalloutBg;
+            lblDayHint.AutoSize = false;
+            lblDayHint.Size = new Size(cardWidth - 52, 17);
+            lblDayHint.Location = new Point(12, 23);
+            nightCallout.Controls.Add(lblDayHint);
 
-            // Card 2: Reminders, Bedtime Melody & Protections (y = 224, h = 282)
-            Panel cardOptions = CreateCard(0, 224, cardWidth, 282);
+            // Card 2: Reminders, Bedtime Melody & Protections (y = 220, h = 294)
+            RoundedCardPanel cardOptions = CreateCard(0, 220, cardWidth, 294, false);
             container.Controls.Add(cardOptions);
 
-            Label lblOptHeader = CreateSectionTitle("2. 提醒、舒眠音樂與防繞過保護", 14, 12);
-            cardOptions.Controls.Add(lblOptHeader);
+            cardOptions.Controls.Add(CreateSectionTitle("2. 提醒、舒眠音樂與防繞過保護", 14, 12, ThemeTokens.CardSurface));
 
-            Label lblWarn = new Label();
-            lblWarn.Text = "睡前預警時機：";
-            lblWarn.AutoSize = true;
-            lblWarn.ForeColor = TextSecondary;
-            lblWarn.Location = new Point(14, 44);
-            cardOptions.Controls.Add(lblWarn);
+            cardOptions.Controls.Add(CreateBodyLabel("睡前預警時機：", 14, 44, ThemeTokens.CardSurface));
 
-            _cmbPreWarning = new ComboBox();
-            _cmbPreWarning.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbPreWarning.BackColor = InputBgColor;
-            _cmbPreWarning.ForeColor = TextPrimary;
-            _cmbPreWarning.Width = 384;
-            _cmbPreWarning.Location = new Point(122, 40);
+            _cmbPreWarning = CreateDarkComboBox(124, 40, 404);
             _cmbPreWarning.Items.Add("關閉睡前提醒");
             _cmbPreWarning.Items.Add("鎖定前 5 分鐘與 1 分鐘（推薦）");
             _cmbPreWarning.Items.Add("鎖定前 10 分鐘與 1 分鐘");
@@ -963,31 +1276,16 @@ namespace SleepEnforcer
             _cmbPreWarning.SelectedIndexChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_cmbPreWarning);
 
-            Label lblReminderMode = new Label();
-            lblReminderMode.Text = "睡前提醒方式：";
-            lblReminderMode.AutoSize = true;
-            lblReminderMode.ForeColor = TextSecondary;
-            lblReminderMode.Location = new Point(14, 78);
-            cardOptions.Controls.Add(lblReminderMode);
+            cardOptions.Controls.Add(CreateBodyLabel("睡前提醒方式：", 14, 78, ThemeTokens.CardSurface));
 
-            _cmbReminderMode = new ComboBox();
-            _cmbReminderMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbReminderMode.BackColor = InputBgColor;
-            _cmbReminderMode.ForeColor = TextPrimary;
-            _cmbReminderMode.Width = 384;
-            _cmbReminderMode.Location = new Point(122, 74);
+            _cmbReminderMode = CreateDarkComboBox(124, 74, 404);
             _cmbReminderMode.Items.Add("僅播放舒眠音樂（不彈畫面通知，預設）");
             _cmbReminderMode.Items.Add("舒眠音樂 ＋ 畫面通知");
             _cmbReminderMode.Items.Add("僅畫面通知");
             _cmbReminderMode.SelectedIndexChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_cmbReminderMode);
 
-            Label lblMusicVolume = new Label();
-            lblMusicVolume.Text = "舒眠音樂音量：";
-            lblMusicVolume.AutoSize = true;
-            lblMusicVolume.ForeColor = TextSecondary;
-            lblMusicVolume.Location = new Point(14, 114);
-            cardOptions.Controls.Add(lblMusicVolume);
+            cardOptions.Controls.Add(CreateBodyLabel("舒眠音樂音量：", 14, 116, ThemeTokens.CardSurface));
 
             _trkMusicVolume = new TrackBar();
             _trkMusicVolume.AutoSize = false;
@@ -997,9 +1295,9 @@ namespace SleepEnforcer
             _trkMusicVolume.SmallChange = 5;
             _trkMusicVolume.LargeChange = 10;
             _trkMusicVolume.TickStyle = TickStyle.BottomRight;
-            _trkMusicVolume.BackColor = CardColor;
-            _trkMusicVolume.Size = new Size(194, 34);
-            _trkMusicVolume.Location = new Point(118, 108);
+            _trkMusicVolume.BackColor = ThemeTokens.CardSurface;
+            _trkMusicVolume.Size = new Size(204, 34);
+            _trkMusicVolume.Location = new Point(120, 110);
             _trkMusicVolume.ValueChanged += delegate
             {
                 _lblMusicVolumeValue.Text = _trkMusicVolume.Value + "%";
@@ -1009,402 +1307,620 @@ namespace SleepEnforcer
 
             _lblMusicVolumeValue = new Label();
             _lblMusicVolumeValue.Text = AppSettings.DefaultMusicVolumePercent + "%";
-            _lblMusicVolumeValue.Font = new Font("Consolas", 10f, FontStyle.Bold);
-            _lblMusicVolumeValue.ForeColor = Color.FromArgb(147, 197, 253);
+            _lblMusicVolumeValue.Font = new Font(ThemeTokens.MonoFontFamily, 10f, FontStyle.Bold);
+            _lblMusicVolumeValue.ForeColor = ThemeTokens.IceBlueLight;
+            _lblMusicVolumeValue.BackColor = ThemeTokens.CardSurface;
             _lblMusicVolumeValue.AutoSize = false;
             _lblMusicVolumeValue.TextAlign = ContentAlignment.MiddleRight;
-            _lblMusicVolumeValue.Size = new Size(44, 22);
-            _lblMusicVolumeValue.Location = new Point(316, 113);
+            _lblMusicVolumeValue.Size = new Size(48, 22);
+            _lblMusicVolumeValue.Location = new Point(328, 115);
             cardOptions.Controls.Add(_lblMusicVolumeValue);
 
-            _btnPreviewMelody = new Button();
-            _btnPreviewMelody.Text = "♪ 試聽舒眠音樂";
-            _btnPreviewMelody.BackColor = InputBgColor;
-            _btnPreviewMelody.ForeColor = TextPrimary;
-            _btnPreviewMelody.FlatStyle = FlatStyle.Flat;
-            _btnPreviewMelody.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
-            _btnPreviewMelody.FlatAppearance.BorderSize = 1;
-            _btnPreviewMelody.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold);
-            _btnPreviewMelody.Size = new Size(138, 30);
-            _btnPreviewMelody.Location = new Point(368, 108);
-            _btnPreviewMelody.Cursor = Cursors.Hand;
+            _btnPreviewMelody = CreateSecondaryButton("♪ 試聽舒眠音樂", 384, 110, 144, 30);
+            _btnPreviewMelody.Font = new Font(ThemeTokens.UiFontFamily, 8.8f, FontStyle.Bold);
             _btnPreviewMelody.Click += OnPreviewMelodyClick;
             cardOptions.Controls.Add(_btnPreviewMelody);
 
-            Label lblMsg = new Label();
-            lblMsg.Text = "霸屏顯示標語：";
-            lblMsg.AutoSize = true;
-            lblMsg.ForeColor = TextSecondary;
-            lblMsg.Location = new Point(14, 154);
-            cardOptions.Controls.Add(lblMsg);
+            cardOptions.Controls.Add(CreateBodyLabel("霸屏顯示標語：", 14, 156, ThemeTokens.CardSurface));
 
             _txtReminderMessage = new TextBox();
             _txtReminderMessage.MaxLength = 40;
-            _txtReminderMessage.Width = 384;
-            _txtReminderMessage.Location = new Point(122, 150);
-            _txtReminderMessage.BackColor = InputBgColor;
-            _txtReminderMessage.ForeColor = TextPrimary;
+            _txtReminderMessage.Width = 404;
+            _txtReminderMessage.Location = new Point(124, 152);
+            _txtReminderMessage.BackColor = ThemeTokens.InputSurface;
+            _txtReminderMessage.ForeColor = ThemeTokens.TextPrimary;
             _txtReminderMessage.BorderStyle = BorderStyle.FixedSingle;
             _txtReminderMessage.TextChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_txtReminderMessage);
 
-            _chkAutoMuteOnLock = new CheckBox();
-            _chkAutoMuteOnLock.Text = "鎖定時自動靜音系統主音量，結束後自動恢復原狀態";
-            _chkAutoMuteOnLock.AutoSize = true;
-            _chkAutoMuteOnLock.ForeColor = TextPrimary;
-            _chkAutoMuteOnLock.Location = new Point(14, 188);
+            _chkAutoMuteOnLock = CreateStyledCheckBox("鎖定時自動靜音系統主音量，結束後自動恢復原狀態", 14, 194, ThemeTokens.CardSurface);
             _chkAutoMuteOnLock.CheckedChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_chkAutoMuteOnLock);
 
-            _chkAutoStart = new CheckBox();
-            _chkAutoStart.Text = "開機自動啟動（重開機若仍在鎖定時段內會立即接續鎖定）";
-            _chkAutoStart.AutoSize = true;
-            _chkAutoStart.ForeColor = TextPrimary;
-            _chkAutoStart.Location = new Point(14, 217);
+            _chkAutoStart = CreateStyledCheckBox("開機自動啟動（僅本機，重開機若仍在鎖定時段內會立即接續鎖定）", 14, 225, ThemeTokens.CardSurface);
             _chkAutoStart.CheckedChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_chkAutoStart);
 
-            _chkBlockControllers = new CheckBox();
-            _chkBlockControllers.Text = "鎖定時自動關閉無線手把桌面對應程式（如 Steam、DS4Windows）";
-            _chkBlockControllers.AutoSize = true;
-            _chkBlockControllers.ForeColor = TextPrimary;
-            _chkBlockControllers.Location = new Point(14, 246);
+            _chkBlockControllers = CreateStyledCheckBox("鎖定時自動關閉手把桌面對應程式（僅本機，如 Steam、DS4Windows）", 14, 256, ThemeTokens.CardSurface);
             _chkBlockControllers.CheckedChanged += delegate { ClearSaveFeedback(); };
             cardOptions.Controls.Add(_chkBlockControllers);
 
-            // Card 3: Instant Safe Night Test Mode (y = 518, h = 112)
-            Panel cardTest = CreateCard(0, 518, cardWidth, 112);
+            // Card 3: Instant Safe Night Test Mode (y = 524, h = 122)
+            RoundedCardPanel cardTest = CreateCard(0, 524, cardWidth, 122, true);
             container.Controls.Add(cardTest);
 
-            Label lblTestHeader = CreateSectionTitle("3. 立即測試睡眠霸屏（無需等待半夜）", 14, 12);
-            cardTest.Controls.Add(lblTestHeader);
+            cardTest.Controls.Add(CreateSectionTitle("3. 立即測試睡眠霸屏（無需等待半夜）", 14, 12, ThemeTokens.CardElevated));
+
+            PillBadgeControl pillSafeCap = new PillBadgeControl();
+            pillSafeCap.ApplyTone(PillTone.Warn, "安全上限 60 秒", false);
+            pillSafeCap.CenterAlign = true;
+            pillSafeCap.Font = new Font(ThemeTokens.UiFontFamily, 8.0f, FontStyle.Bold);
+            pillSafeCap.Size = new Size(106, 22);
+            pillSafeCap.Location = new Point(cardWidth - 120, 10);
+            cardTest.Controls.Add(pillSafeCap);
 
             Label lblTestDesc = new Label();
             lblTestDesc.Text = "驗證多螢幕黑屏覆蓋、游標釘選與鍵盤攔截；若已開啟自動靜音，將一併驗證靜音與倒數結束恢復原音量（不會關閉 Steam）。";
-            lblTestDesc.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
-            lblTestDesc.ForeColor = TextSecondary;
+            lblTestDesc.Font = new Font(ThemeTokens.UiFontFamily, 8.4f, FontStyle.Regular);
+            lblTestDesc.ForeColor = ThemeTokens.TextSecondary;
+            lblTestDesc.BackColor = ThemeTokens.CardElevated;
             lblTestDesc.AutoSize = false;
             lblTestDesc.Size = new Size(cardWidth - 28, 36);
-            lblTestDesc.Location = new Point(14, 35);
+            lblTestDesc.Location = new Point(14, 38);
             cardTest.Controls.Add(lblTestDesc);
 
-            Label lblTestLen = new Label();
-            lblTestLen.Text = "測試秒數：";
-            lblTestLen.AutoSize = true;
-            lblTestLen.ForeColor = TextSecondary;
-            lblTestLen.Location = new Point(14, 78);
-            cardTest.Controls.Add(lblTestLen);
+            cardTest.Controls.Add(CreateBodyLabel("測試秒數：", 14, 84, ThemeTokens.CardElevated));
 
-            _cmbTestSeconds = new ComboBox();
-            _cmbTestSeconds.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbTestSeconds.BackColor = InputBgColor;
-            _cmbTestSeconds.ForeColor = TextPrimary;
-            _cmbTestSeconds.Width = 140;
-            _cmbTestSeconds.Location = new Point(92, 74);
+            _cmbTestSeconds = CreateDarkComboBox(92, 80, 148);
             _cmbTestSeconds.Items.Add("10 秒");
             _cmbTestSeconds.Items.Add("15 秒（推薦）");
             _cmbTestSeconds.Items.Add("30 秒");
             _cmbTestSeconds.SelectedIndex = 1;
             cardTest.Controls.Add(_cmbTestSeconds);
 
-            _btnRunTest = new Button();
-            _btnRunTest.Text = "▶ 立即測試霸屏";
-            _btnRunTest.BackColor = AccentAmber;
-            _btnRunTest.ForeColor = Color.White;
-            _btnRunTest.FlatStyle = FlatStyle.Flat;
-            _btnRunTest.FlatAppearance.BorderSize = 0;
-            _btnRunTest.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Bold);
-            _btnRunTest.Size = new Size(168, 30);
-            _btnRunTest.Location = new Point(340, 71);
-            _btnRunTest.Cursor = Cursors.Hand;
+            _btnRunTest = CreateAmberButton("▶ 立即測試霸屏", 358, 77, 170, 32);
             _btnRunTest.Click += OnRunTestClick;
             cardTest.Controls.Add(_btnRunTest);
         }
 
         private void BuildWorkTabContent(Panel container, int cardWidth)
         {
-            // Card A: Work Window (y = 0, h = 176)
-            Panel cardWorkWindow = CreateCard(0, 0, cardWidth, 176);
+            // Card A: Work Window (y = 0, h = 172)
+            RoundedCardPanel cardWorkWindow = CreateCard(0, 0, cardWidth, 172, false);
             container.Controls.Add(cardWorkWindow);
 
-            Label lblWorkHeader = CreateSectionTitle("1. 工作時間區間", 14, 12);
-            cardWorkWindow.Controls.Add(lblWorkHeader);
+            cardWorkWindow.Controls.Add(CreateSectionTitle("1. 工作時間區間", 14, 12, ThemeTokens.CardSurface));
 
-            _chkSedentaryEnabled = new CheckBox();
-            _chkSedentaryEnabled.Text = "啟用工作時段久坐與護眼守護";
-            _chkSedentaryEnabled.AutoSize = true;
-            _chkSedentaryEnabled.ForeColor = TextPrimary;
-            _chkSedentaryEnabled.Location = new Point(276, 12);
+            _chkSedentaryEnabled = CreateStyledCheckBox("啟用工作時段久坐與護眼守護", 296, 12, ThemeTokens.CardSurface);
             _chkSedentaryEnabled.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
             cardWorkWindow.Controls.Add(_chkSedentaryEnabled);
 
-            Label lblWorkStart = new Label();
-            lblWorkStart.Text = "開始工作：";
-            lblWorkStart.AutoSize = true;
-            lblWorkStart.ForeColor = TextSecondary;
-            lblWorkStart.Location = new Point(14, 50);
-            cardWorkWindow.Controls.Add(lblWorkStart);
+            cardWorkWindow.Controls.Add(CreateBodyLabel("開始工作：", 14, 48, ThemeTokens.CardSurface));
 
             _dtpWorkStart = new DateTimePicker();
             _dtpWorkStart.Format = DateTimePickerFormat.Custom;
             _dtpWorkStart.CustomFormat = "HH:mm";
             _dtpWorkStart.ShowUpDown = true;
-            _dtpWorkStart.Width = 88;
-            _dtpWorkStart.Location = new Point(92, 46);
-            _dtpWorkStart.Font = new Font("Consolas", 11f, FontStyle.Bold);
+            _dtpWorkStart.Width = 80;
+            _dtpWorkStart.Location = new Point(82, 44);
+            _dtpWorkStart.Font = new Font(ThemeTokens.MonoFontFamily, 10.5f, FontStyle.Bold);
             _dtpWorkStart.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
             cardWorkWindow.Controls.Add(_dtpWorkStart);
 
-            Label lblWorkEnd = new Label();
-            lblWorkEnd.Text = "～  結束工作：";
-            lblWorkEnd.AutoSize = true;
-            lblWorkEnd.ForeColor = TextSecondary;
-            lblWorkEnd.Location = new Point(192, 50);
-            cardWorkWindow.Controls.Add(lblWorkEnd);
+            cardWorkWindow.Controls.Add(CreateBodyLabel("～ 結束工作：", 168, 48, ThemeTokens.CardSurface));
 
             _dtpWorkEnd = new DateTimePicker();
             _dtpWorkEnd.Format = DateTimePickerFormat.Custom;
             _dtpWorkEnd.CustomFormat = "HH:mm";
             _dtpWorkEnd.ShowUpDown = true;
-            _dtpWorkEnd.Width = 88;
-            _dtpWorkEnd.Location = new Point(294, 46);
-            _dtpWorkEnd.Font = new Font("Consolas", 11f, FontStyle.Bold);
+            _dtpWorkEnd.Width = 80;
+            _dtpWorkEnd.Location = new Point(256, 44);
+            _dtpWorkEnd.Font = new Font(ThemeTokens.MonoFontFamily, 10.5f, FontStyle.Bold);
             _dtpWorkEnd.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
             cardWorkWindow.Controls.Add(_dtpWorkEnd);
 
-            _lblWorkWindowHint = new Label();
-            _lblWorkWindowHint.Font = new Font("Microsoft JhengHei UI", 9.2f, FontStyle.Bold);
-            _lblWorkWindowHint.ForeColor = AccentTealBright;
-            _lblWorkWindowHint.AutoSize = false;
-            _lblWorkWindowHint.Size = new Size(cardWidth - 28, 22);
-            _lblWorkWindowHint.Location = new Point(14, 82);
-            cardWorkWindow.Controls.Add(_lblWorkWindowHint);
+            _pillWorkWindow = new PillBadgeControl();
+            _pillWorkWindow.ApplyTone(PillTone.Info, "09:00 – 18:00", false);
+            _pillWorkWindow.CenterAlign = true;
+            _pillWorkWindow.Font = new Font(ThemeTokens.MonoFontFamily, 8.4f, FontStyle.Bold);
+            _pillWorkWindow.ForeColor = ThemeTokens.IceBlueLight;
+            _pillWorkWindow.Size = new Size(176, 26);
+            _pillWorkWindow.Location = new Point(cardWidth - 190, 44);
+            cardWorkWindow.Controls.Add(_pillWorkWindow);
 
-            Label lblWorkDays = new Label();
-            lblWorkDays.Text = "啟用星期：";
-            lblWorkDays.AutoSize = true;
-            lblWorkDays.ForeColor = TextSecondary;
-            lblWorkDays.Location = new Point(14, 114);
-            cardWorkWindow.Controls.Add(lblWorkDays);
+            cardWorkWindow.Controls.Add(CreateBodyLabel("啟用星期：", 14, 88, ThemeTokens.CardSurface));
 
             for (int i = 0; i < DayDisplayOrder.Length; i++)
             {
                 int dayIndex = DayDisplayOrder[i];
-                CheckBox chk = new CheckBox();
-                chk.Text = DayLabels[dayIndex];
-                chk.AutoSize = true;
-                chk.ForeColor = TextPrimary;
-                chk.Location = new Point(102 + (i * 44), 112);
+                CheckBox chk = CreateStyledCheckBox(DayLabels[dayIndex], 102 + (i * 44), 86, ThemeTokens.CardSurface);
                 chk.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
                 _workDayCheckBoxes[dayIndex] = chk;
                 cardWorkWindow.Controls.Add(chk);
             }
 
-            Button btnWorkWeekdays = CreateSmallButton("平日", 412, 108, 46, 25);
+            RoundedButton btnWorkWeekdays = CreateSmallButton("平日", 418, 83, 52, 26);
             btnWorkWeekdays.Click += delegate
             {
                 for (int d = 0; d < 7; d++) _workDayCheckBoxes[d].Checked = (d >= 1 && d <= 5);
             };
             cardWorkWindow.Controls.Add(btnWorkWeekdays);
 
-            Button btnWorkAllDays = CreateSmallButton("每天", 464, 108, 46, 25);
+            RoundedButton btnWorkAllDays = CreateSmallButton("每天", 476, 83, 52, 26);
             btnWorkAllDays.Click += delegate
             {
                 for (int d = 0; d < 7; d++) _workDayCheckBoxes[d].Checked = true;
             };
             cardWorkWindow.Controls.Add(btnWorkAllDays);
 
-            Label lblWorkDayNote = new Label();
-            lblWorkDayNote.Text = "支援跨午夜班表（例 22:00 – 06:00），依開始工作時所屬星期判定。";
-            lblWorkDayNote.Font = new Font("Microsoft JhengHei UI", 8.2f, FontStyle.Regular);
-            lblWorkDayNote.ForeColor = TextSecondary;
-            lblWorkDayNote.AutoSize = true;
-            lblWorkDayNote.Location = new Point(14, 146);
-            cardWorkWindow.Controls.Add(lblWorkDayNote);
+            _pillRemoteReset = new PillBadgeControl();
+            _pillRemoteReset.ApplyTone(PillTone.Active, "已由手機活動重置", true);
+            _pillRemoteReset.Font = new Font(ThemeTokens.UiFontFamily, 8.0f, FontStyle.Bold);
+            _pillRemoteReset.Size = new Size(140, 22);
+            _pillRemoteReset.Location = new Point(14, 128);
+            _pillRemoteReset.Visible = false;
+            cardWorkWindow.Controls.Add(_pillRemoteReset);
 
-            // Card B: Dual-track rhythm & full parameters (y = 188, h = 304)
-            Panel cardRhythm = CreateCard(0, 188, cardWidth, 304);
+            _lblWorkDayNote = new Label();
+            _lblWorkDayNote.Text = "支援跨午夜班表（例 22:00 – 06:00），依開始工作時所屬星期判定。";
+            _lblWorkDayNote.Font = new Font(ThemeTokens.UiFontFamily, 8.1f, FontStyle.Regular);
+            _lblWorkDayNote.ForeColor = ThemeTokens.TextSecondary;
+            _lblWorkDayNote.BackColor = ThemeTokens.CardSurface;
+            _lblWorkDayNote.AutoSize = false;
+            _lblWorkDayNote.AutoEllipsis = true;
+            _lblWorkDayNote.Size = new Size(cardWidth - 28, 22);
+            _lblWorkDayNote.TextAlign = ContentAlignment.MiddleLeft;
+            _lblWorkDayNote.Location = new Point(14, 128);
+            cardWorkWindow.Controls.Add(_lblWorkDayNote);
+
+            // Card B: Dual-track rhythm, callout & 15s/30s pre-warning notes (y = 182, h = 326)
+            RoundedCardPanel cardRhythm = CreateCard(0, 182, cardWidth, 326, false);
             container.Controls.Add(cardRhythm);
 
-            Label lblRhythmHeader = CreateSectionTitle("2. 雙軌休息節奏與全參數", 14, 12);
-            cardRhythm.Controls.Add(lblRhythmHeader);
+            cardRhythm.Controls.Add(CreateSectionTitle("2. 雙軌休息節奏與預告提示", 14, 12, ThemeTokens.CardSurface));
 
-            Label lblPresets = new Label();
-            lblPresets.Text = "推薦節奏：";
-            lblPresets.AutoSize = true;
-            lblPresets.ForeColor = TextSecondary;
-            lblPresets.Location = new Point(14, 48);
-            cardRhythm.Controls.Add(lblPresets);
+            cardRhythm.Controls.Add(CreateBodyLabel("推薦：", 14, 48, ThemeTokens.CardSurface));
 
-            Button btnFlowBalanced = CreateSmallButton("心流平衡 (25分/×2)", 92, 43, 134, 28);
+            RoundedButton btnFlowBalanced = CreateSmallButton("心流平衡 (25/×2)", 68, 43, 148, 28);
             btnFlowBalanced.Click += delegate { ApplyPresetToUi(SedentaryPreset.FlowBalanced); };
             cardRhythm.Controls.Add(btnFlowBalanced);
 
-            Button btnStrictHealth = CreateSmallButton("嚴格衛教 (20分/×3)", 232, 43, 134, 28);
+            RoundedButton btnStrictHealth = CreateSmallButton("嚴格衛教 (20/×3)", 224, 43, 148, 28);
             btnStrictHealth.Click += delegate { ApplyPresetToUi(SedentaryPreset.StrictHealth); };
             cardRhythm.Controls.Add(btnStrictHealth);
 
-            Button btnDeepFlow = CreateSmallButton("深度心流 (50分/×1)", 372, 43, 134, 28);
+            RoundedButton btnDeepFlow = CreateSmallButton("深度心流 (50/×1)", 380, 43, 148, 28);
             btnDeepFlow.Click += delegate { ApplyPresetToUi(SedentaryPreset.DeepFlow); };
             cardRhythm.Controls.Add(btnDeepFlow);
 
             // 2x2 parameter grid
-            Label lblEyeInterval = new Label();
-            lblEyeInterval.Text = "護眼間隔：";
-            lblEyeInterval.AutoSize = true;
-            lblEyeInterval.ForeColor = TextSecondary;
-            lblEyeInterval.Location = new Point(14, 92);
-            cardRhythm.Controls.Add(lblEyeInterval);
-
-            _nudEyeInterval = CreateParamNumericUpDown(
-                AppSettings.MinEyeCareIntervalMinutes,
-                AppSettings.MaxEyeCareIntervalMinutes,
-                5,
-                92,
-                88);
+            cardRhythm.Controls.Add(CreateBodyLabel("護眼間隔：", 14, 92, ThemeTokens.CardSurface));
+            _nudEyeInterval = CreateParamNumericUpDown(AppSettings.MinEyeCareIntervalMinutes, AppSettings.MaxEyeCareIntervalMinutes, 5, 92, 88);
             cardRhythm.Controls.Add(_nudEyeInterval);
+            cardRhythm.Controls.Add(CreateBodyLabel("分鐘 (10–120)", 164, 92, ThemeTokens.CardSurface));
 
-            Label lblEyeIntervalUnit = new Label();
-            lblEyeIntervalUnit.Text = "分鐘 (10–120)";
-            lblEyeIntervalUnit.AutoSize = true;
-            lblEyeIntervalUnit.ForeColor = TextSecondary;
-            lblEyeIntervalUnit.Location = new Point(164, 92);
-            cardRhythm.Controls.Add(lblEyeIntervalUnit);
-
-            Label lblEyeDuration = new Label();
-            lblEyeDuration.Text = "護眼時長：";
-            lblEyeDuration.AutoSize = true;
-            lblEyeDuration.ForeColor = TextSecondary;
-            lblEyeDuration.Location = new Point(272, 92);
-            cardRhythm.Controls.Add(lblEyeDuration);
-
-            _nudEyeDuration = CreateParamNumericUpDown(
-                AppSettings.MinEyeCareDurationSeconds,
-                AppSettings.MaxEyeCareDurationSeconds,
-                5,
-                350,
-                88);
+            cardRhythm.Controls.Add(CreateBodyLabel("護眼時長：", 282, 92, ThemeTokens.CardSurface));
+            _nudEyeDuration = CreateParamNumericUpDown(AppSettings.MinEyeCareDurationSeconds, AppSettings.MaxEyeCareDurationSeconds, 5, 360, 88);
             cardRhythm.Controls.Add(_nudEyeDuration);
+            cardRhythm.Controls.Add(CreateBodyLabel("秒 (15–180)", 432, 92, ThemeTokens.CardSurface));
 
-            Label lblEyeDurationUnit = new Label();
-            lblEyeDurationUnit.Text = "秒 (15–180)";
-            lblEyeDurationUnit.AutoSize = true;
-            lblEyeDurationUnit.ForeColor = TextSecondary;
-            lblEyeDurationUnit.Location = new Point(422, 92);
-            cardRhythm.Controls.Add(lblEyeDurationUnit);
-
-            Label lblMultiplier = new Label();
-            lblMultiplier.Text = "久坐倍率：";
-            lblMultiplier.AutoSize = true;
-            lblMultiplier.ForeColor = TextSecondary;
-            lblMultiplier.Location = new Point(14, 134);
-            cardRhythm.Controls.Add(lblMultiplier);
-
-            _nudSedentaryMultiplier = CreateParamNumericUpDown(
-                AppSettings.MinSedentaryMultiplier,
-                AppSettings.MaxSedentaryMultiplier,
-                1,
-                92,
-                130);
+            cardRhythm.Controls.Add(CreateBodyLabel("久坐倍率：", 14, 132, ThemeTokens.CardSurface));
+            _nudSedentaryMultiplier = CreateParamNumericUpDown(AppSettings.MinSedentaryMultiplier, AppSettings.MaxSedentaryMultiplier, 1, 92, 128);
             cardRhythm.Controls.Add(_nudSedentaryMultiplier);
+            cardRhythm.Controls.Add(CreateBodyLabel("倍 (每第 N 次)", 164, 132, ThemeTokens.CardSurface));
 
-            Label lblMultiplierUnit = new Label();
-            lblMultiplierUnit.Text = "倍（每第 N 次）";
-            lblMultiplierUnit.AutoSize = true;
-            lblMultiplierUnit.ForeColor = TextSecondary;
-            lblMultiplierUnit.Location = new Point(164, 134);
-            cardRhythm.Controls.Add(lblMultiplierUnit);
-
-            Label lblBreakMinutes = new Label();
-            lblBreakMinutes.Text = "久坐休息：";
-            lblBreakMinutes.AutoSize = true;
-            lblBreakMinutes.ForeColor = TextSecondary;
-            lblBreakMinutes.Location = new Point(272, 134);
-            cardRhythm.Controls.Add(lblBreakMinutes);
-
-            _nudSedentaryBreakMinutes = CreateParamNumericUpDown(
-                AppSettings.MinSedentaryBreakMinutes,
-                AppSettings.MaxSedentaryBreakMinutes,
-                1,
-                350,
-                130);
+            cardRhythm.Controls.Add(CreateBodyLabel("久坐休息：", 282, 132, ThemeTokens.CardSurface));
+            _nudSedentaryBreakMinutes = CreateParamNumericUpDown(AppSettings.MinSedentaryBreakMinutes, AppSettings.MaxSedentaryBreakMinutes, 1, 360, 128);
             cardRhythm.Controls.Add(_nudSedentaryBreakMinutes);
+            cardRhythm.Controls.Add(CreateBodyLabel("分鐘 (1–30)", 432, 132, ThemeTokens.CardSurface));
 
-            Label lblBreakMinutesUnit = new Label();
-            lblBreakMinutesUnit.Text = "分鐘 (1–30)";
-            lblBreakMinutesUnit.AutoSize = true;
-            lblBreakMinutesUnit.ForeColor = TextSecondary;
-            lblBreakMinutesUnit.Location = new Point(422, 134);
-            cardRhythm.Controls.Add(lblBreakMinutesUnit);
-
-            // Live rhythm summary box
-            Panel summaryBox = new Panel();
-            summaryBox.BackColor = InputBgColor;
-            summaryBox.Location = new Point(14, 176);
-            summaryBox.Size = new Size(cardWidth - 28, 42);
+            // Left-stripe callout summary box (ig-card-2 style)
+            RoundedCardPanel summaryBox = CreateCalloutCard(14, 172, cardWidth - 28, 46, ThemeTokens.IceBlue);
             cardRhythm.Controls.Add(summaryBox);
 
             _lblSedentarySummary = new Label();
-            _lblSedentarySummary.Font = new Font("Microsoft JhengHei UI", 9.3f, FontStyle.Bold);
-            _lblSedentarySummary.ForeColor = AccentTealBright;
+            _lblSedentarySummary.Font = new Font(ThemeTokens.UiFontFamily, 9.2f, FontStyle.Bold);
+            _lblSedentarySummary.ForeColor = ThemeTokens.IceBlueLight;
+            _lblSedentarySummary.BackColor = ThemeTokens.CalloutBg;
             _lblSedentarySummary.AutoSize = false;
-            _lblSedentarySummary.Dock = DockStyle.Fill;
-            _lblSedentarySummary.Padding = new Padding(10, 0, 10, 0);
+            _lblSedentarySummary.Size = new Size(cardWidth - 52, 34);
+            _lblSedentarySummary.Location = new Point(12, 6);
             _lblSedentarySummary.TextAlign = ContentAlignment.MiddleLeft;
             summaryBox.Controls.Add(_lblSedentarySummary);
 
-            Label lblRhythmNotes = new Label();
-            lblRhythmNotes.Text =
-                "• 護眼採主螢幕底部正中央不搶焦點提示條；久坐前 30 秒預告後全螢幕霸屏（不殺背景程式、不靜音、長按 3 秒可緊急解鎖）。\n" +
-                "• 離座超過久坐時長或鎖屏／休眠喚醒自動重置計時；夜間睡眠鎖優先權永遠最高。";
-            lblRhythmNotes.Font = new Font("Microsoft JhengHei UI", 8.3f, FontStyle.Regular);
-            lblRhythmNotes.ForeColor = TextSecondary;
-            lblRhythmNotes.AutoSize = false;
-            lblRhythmNotes.Size = new Size(cardWidth - 28, 66);
-            lblRhythmNotes.Location = new Point(14, 228);
-            cardRhythm.Controls.Add(lblRhythmNotes);
+            // Structured rule notes with monospace pills
+            AddWorkRuleRow(cardRhythm, 232, "15s", PillTone.Warn, "護眼微休息前 15 秒先於 Windows 右下角冒出通知預告（不搶焦點）。");
+            AddWorkRuleRow(cardRhythm, 260, "30s", PillTone.Warn, "久坐大休息前 30 秒先於右下角通知存檔或暫停遊戲，避免突然切出。");
+            AddWorkRuleRow(cardRhythm, 288, "●", PillTone.Info, "離座超時、鎖屏休眠或手機起身達標皆重置計時；夜間鎖優先權最高。");
 
-            // Card C: Instant preview & safe test (y = 504, h = 126)
-            Panel cardWorkTest = CreateCard(0, 504, cardWidth, 126);
+            // Card C: Instant preview & safe test (y = 518, h = 128)
+            RoundedCardPanel cardWorkTest = CreateCard(0, 518, cardWidth, 128, true);
             container.Controls.Add(cardWorkTest);
 
-            Label lblWorkTestHeader = CreateSectionTitle("3. 即時預覽與安全測試（免等 50 分鐘）", 14, 12);
-            cardWorkTest.Controls.Add(lblWorkTestHeader);
+            cardWorkTest.Controls.Add(CreateSectionTitle("3. 即時預覽與安全測試（免等 50 分鐘）", 14, 12, ThemeTokens.CardElevated));
 
             Label lblWorkTestDesc = new Label();
-            lblWorkTestDesc.Text = "立即驗證護眼懸浮條位置與不搶焦點效果，或啟動 15 秒久坐霸屏實測「長按 3 秒緊急解鎖」（絕不關閉任何背景程式、不動系統音量）。";
-            lblWorkTestDesc.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
-            lblWorkTestDesc.ForeColor = TextSecondary;
+            lblWorkTestDesc.Text = "立即驗證護眼懸浮條底部正中央位置與不搶焦點效果，或啟動 15 秒久坐霸屏實測「長按 3 秒緊急解鎖」（絕不關閉任何背景程式、不動系統音量）。";
+            lblWorkTestDesc.Font = new Font(ThemeTokens.UiFontFamily, 8.4f, FontStyle.Regular);
+            lblWorkTestDesc.ForeColor = ThemeTokens.TextSecondary;
+            lblWorkTestDesc.BackColor = ThemeTokens.CardElevated;
             lblWorkTestDesc.AutoSize = false;
             lblWorkTestDesc.Size = new Size(cardWidth - 28, 36);
-            lblWorkTestDesc.Location = new Point(14, 36);
+            lblWorkTestDesc.Location = new Point(14, 38);
             cardWorkTest.Controls.Add(lblWorkTestDesc);
 
-            _btnPreviewEyeCare = new Button();
-            _btnPreviewEyeCare.Text = "◉ 預覽護眼懸浮條（10 秒）";
-            _btnPreviewEyeCare.BackColor = AccentTeal;
-            _btnPreviewEyeCare.ForeColor = Color.White;
-            _btnPreviewEyeCare.FlatStyle = FlatStyle.Flat;
-            _btnPreviewEyeCare.FlatAppearance.BorderSize = 0;
-            _btnPreviewEyeCare.Font = new Font("Microsoft JhengHei UI", 9.3f, FontStyle.Bold);
-            _btnPreviewEyeCare.Size = new Size(242, 34);
-            _btnPreviewEyeCare.Location = new Point(14, 80);
-            _btnPreviewEyeCare.Cursor = Cursors.Hand;
+            _btnPreviewEyeCare = CreatePrimaryButton("◉ 預覽護眼懸浮條（10 秒）", 14, 82, 250, 34);
+            _btnPreviewEyeCare.Font = new Font(ThemeTokens.UiFontFamily, 9.1f, FontStyle.Bold);
             _btnPreviewEyeCare.Click += OnPreviewEyeCareClick;
             cardWorkTest.Controls.Add(_btnPreviewEyeCare);
 
-            _btnTestSedentaryBreak = new Button();
-            _btnTestSedentaryBreak.Text = "▶ 立即測試久坐霸屏（15 秒）";
-            _btnTestSedentaryBreak.BackColor = AccentAmber;
-            _btnTestSedentaryBreak.ForeColor = Color.White;
-            _btnTestSedentaryBreak.FlatStyle = FlatStyle.Flat;
-            _btnTestSedentaryBreak.FlatAppearance.BorderSize = 0;
-            _btnTestSedentaryBreak.Font = new Font("Microsoft JhengHei UI", 9.3f, FontStyle.Bold);
-            _btnTestSedentaryBreak.Size = new Size(242, 34);
-            _btnTestSedentaryBreak.Location = new Point(268, 80);
-            _btnTestSedentaryBreak.Cursor = Cursors.Hand;
+            _btnTestSedentaryBreak = CreateAmberButton("▶ 立即測試久坐霸屏（15 秒）", 278, 82, 250, 34);
+            _btnTestSedentaryBreak.Font = new Font(ThemeTokens.UiFontFamily, 9.1f, FontStyle.Bold);
             _btnTestSedentaryBreak.Click += OnTestSedentaryBreakClick;
             cardWorkTest.Controls.Add(_btnTestSedentaryBreak);
+        }
+
+        private static void AddWorkRuleRow(RoundedCardPanel parent, int y, string badgeText, PillTone tone, string text)
+        {
+            PillBadgeControl badge = new PillBadgeControl();
+            badge.ApplyTone(tone, badgeText, false);
+            badge.CenterAlign = true;
+            badge.Font = new Font(ThemeTokens.MonoFontFamily, 7.8f, FontStyle.Bold);
+            badge.Size = new Size(40, 20);
+            badge.Location = new Point(14, y);
+            parent.Controls.Add(badge);
+
+            Label lbl = new Label();
+            lbl.Text = text;
+            lbl.Font = new Font(ThemeTokens.UiFontFamily, 8.2f, FontStyle.Regular);
+            lbl.ForeColor = ThemeTokens.TextSecondary;
+            lbl.BackColor = ThemeTokens.CardSurface;
+            lbl.AutoSize = false;
+            lbl.AutoEllipsis = true;
+            lbl.Size = new Size(parent.Width - 76, 22);
+            lbl.TextAlign = ContentAlignment.MiddleLeft;
+            lbl.Location = new Point(62, y - 1);
+            parent.Controls.Add(lbl);
+        }
+
+        private void BuildSyncTabContent(Panel container, int cardWidth)
+        {
+            // Card 1: Pairing QR Code, 6-digit PIN & Connection Status (y = 0, h = 320)
+            RoundedCardPanel cardPairing = CreateCard(0, 0, cardWidth, 320, true);
+            container.Controls.Add(cardPairing);
+
+            cardPairing.Controls.Add(CreateSectionTitle("1. 同區網（Wi-Fi）加密配對", 14, 12, ThemeTokens.CardElevated));
+
+            _pillSyncState = new PillBadgeControl();
+            _pillSyncState.ApplyTone(PillTone.Neutral, "未配對", true);
+            _pillSyncState.CenterAlign = true;
+            _pillSyncState.Font = new Font(ThemeTokens.UiFontFamily, 8.2f, FontStyle.Bold);
+            _pillSyncState.Size = new Size(108, 24);
+            _pillSyncState.Location = new Point(cardWidth - 122, 10);
+            cardPairing.Controls.Add(_pillSyncState);
+
+            // Left column: QR Code container (204 x 204)
+            _qrOuterCard = new RoundedCardPanel();
+            _qrOuterCard.FillColor = ThemeTokens.InputSurface;
+            _qrOuterCard.BorderColor = ThemeTokens.CardBorderAccent;
+            _qrOuterCard.CornerRadius = 12;
+            _qrOuterCard.Location = new Point(14, 44);
+            _qrOuterCard.Size = new Size(204, 204);
+            cardPairing.Controls.Add(_qrOuterCard);
+
+            _picQrCode = new PictureBox();
+            _picQrCode.SizeMode = PictureBoxSizeMode.Zoom;
+            _picQrCode.BackColor = Color.White;
+            _picQrCode.Location = new Point(4, 4);
+            _picQrCode.Size = new Size(196, 196);
+            _picQrCode.Visible = false;
+            _qrOuterCard.Controls.Add(_picQrCode);
+
+            _lblQrPlaceholder = new Label();
+            _lblQrPlaceholder.Text = "點擊右側「產生配對碼」\n建立一次性配對 QR Code\n（有效期限 5 分鐘）";
+            _lblQrPlaceholder.Font = new Font(ThemeTokens.UiFontFamily, 8.6f, FontStyle.Regular);
+            _lblQrPlaceholder.ForeColor = ThemeTokens.TextMuted;
+            _lblQrPlaceholder.BackColor = ThemeTokens.InputSurface;
+            _lblQrPlaceholder.AutoSize = false;
+            _lblQrPlaceholder.Size = new Size(184, 184);
+            _lblQrPlaceholder.Location = new Point(10, 10);
+            _lblQrPlaceholder.TextAlign = ContentAlignment.MiddleCenter;
+            _qrOuterCard.Controls.Add(_lblQrPlaceholder);
+
+            // Right column: Device / PIN / Endpoint / Buttons
+            int rx = 232;
+            int rw = cardWidth - rx - 14; // 298
+
+            _lblPeerInfo = new Label();
+            _lblPeerInfo.Text = "本機裝置：" + _baseSettings.DeviceName;
+            _lblPeerInfo.Font = new Font(ThemeTokens.UiFontFamily, 9.2f, FontStyle.Bold);
+            _lblPeerInfo.ForeColor = ThemeTokens.TextPrimary;
+            _lblPeerInfo.BackColor = ThemeTokens.CardElevated;
+            _lblPeerInfo.AutoSize = false;
+            _lblPeerInfo.AutoEllipsis = true;
+            _lblPeerInfo.Size = new Size(rw, 22);
+            _lblPeerInfo.Location = new Point(rx, 44);
+            cardPairing.Controls.Add(_lblPeerInfo);
+
+            RoundedCardPanel pinBox = new RoundedCardPanel();
+            pinBox.FillColor = ThemeTokens.InputSurface;
+            pinBox.BorderColor = ThemeTokens.CardBorder;
+            pinBox.CornerRadius = 10;
+            pinBox.Location = new Point(rx, 70);
+            pinBox.Size = new Size(rw, 58);
+            cardPairing.Controls.Add(pinBox);
+
+            Label lblPinTitle = new Label();
+            lblPinTitle.Text = "6 位數備援配對碼";
+            lblPinTitle.Font = new Font(ThemeTokens.UiFontFamily, 7.8f, FontStyle.Regular);
+            lblPinTitle.ForeColor = ThemeTokens.TextMuted;
+            lblPinTitle.BackColor = ThemeTokens.InputSurface;
+            lblPinTitle.AutoSize = true;
+            lblPinTitle.Location = new Point(10, 6);
+            pinBox.Controls.Add(lblPinTitle);
+
+            _lblPinMeta = new Label();
+            _lblPinMeta.Text = "未啟用";
+            _lblPinMeta.Font = new Font(ThemeTokens.MonoFontFamily, 7.8f, FontStyle.Bold);
+            _lblPinMeta.ForeColor = ThemeTokens.TextMuted;
+            _lblPinMeta.BackColor = ThemeTokens.InputSurface;
+            _lblPinMeta.AutoSize = false;
+            _lblPinMeta.Size = new Size(164, 18);
+            _lblPinMeta.Location = new Point(rw - 174, 5);
+            _lblPinMeta.TextAlign = ContentAlignment.MiddleRight;
+            pinBox.Controls.Add(_lblPinMeta);
+
+            _lblPinValue = new Label();
+            _lblPinValue.Text = "--- ---";
+            _lblPinValue.Font = new Font(ThemeTokens.MonoFontFamily, 17f, FontStyle.Bold);
+            _lblPinValue.ForeColor = ThemeTokens.IceBlueLight;
+            _lblPinValue.BackColor = ThemeTokens.InputSurface;
+            _lblPinValue.AutoSize = false;
+            _lblPinValue.Size = new Size(rw - 20, 30);
+            _lblPinValue.Location = new Point(10, 24);
+            _lblPinValue.TextAlign = ContentAlignment.MiddleLeft;
+            pinBox.Controls.Add(_lblPinValue);
+
+            _lblLocalEndpoint = new Label();
+            _lblLocalEndpoint.Text = "區網位置：偵測中 : " + _baseSettings.SyncListenPort;
+            _lblLocalEndpoint.Font = new Font(ThemeTokens.MonoFontFamily, 8.2f, FontStyle.Regular);
+            _lblLocalEndpoint.ForeColor = ThemeTokens.TextSecondary;
+            _lblLocalEndpoint.BackColor = ThemeTokens.CardElevated;
+            _lblLocalEndpoint.AutoSize = false;
+            _lblLocalEndpoint.Size = new Size(rw, 19);
+            _lblLocalEndpoint.Location = new Point(rx, 134);
+            cardPairing.Controls.Add(_lblLocalEndpoint);
+
+            _lblLastSync = new Label();
+            _lblLastSync.Text = "上次同步：尚未配對";
+            _lblLastSync.Font = new Font(ThemeTokens.UiFontFamily, 8.1f, FontStyle.Regular);
+            _lblLastSync.ForeColor = ThemeTokens.TextMuted;
+            _lblLastSync.BackColor = ThemeTokens.CardElevated;
+            _lblLastSync.AutoSize = false;
+            _lblLastSync.Size = new Size(rw, 18);
+            _lblLastSync.Location = new Point(rx, 154);
+            cardPairing.Controls.Add(_lblLastSync);
+
+            _lblSyncError = new Label();
+            _lblSyncError.Text = "";
+            _lblSyncError.Font = new Font(ThemeTokens.UiFontFamily, 7.9f, FontStyle.Regular);
+            _lblSyncError.ForeColor = ThemeTokens.PillLockText;
+            _lblSyncError.BackColor = ThemeTokens.CardElevated;
+            _lblSyncError.AutoSize = false;
+            _lblSyncError.AutoEllipsis = true;
+            _lblSyncError.Size = new Size(rw, 18);
+            _lblSyncError.Location = new Point(rx, 172);
+            cardPairing.Controls.Add(_lblSyncError);
+
+            _btnStartPairing = CreatePrimaryButton("產生配對碼", rx, 194, 146, 26);
+            _btnStartPairing.Font = new Font(ThemeTokens.UiFontFamily, 8.6f, FontStyle.Bold);
+            _btnStartPairing.Click += OnStartPairingClick;
+            cardPairing.Controls.Add(_btnStartPairing);
+
+            _btnCancelPairing = CreateSecondaryButton("取消配對碼", rx + 152, 194, 146, 26);
+            _btnCancelPairing.Font = new Font(ThemeTokens.UiFontFamily, 8.5f, FontStyle.Regular);
+            _btnCancelPairing.Visible = false;
+            _btnCancelPairing.Click += OnCancelPairingClick;
+            cardPairing.Controls.Add(_btnCancelPairing);
+
+            _btnUnpair = CreateDangerButton("解除配對", rx + 152, 194, 146, 26);
+            _btnUnpair.Font = new Font(ThemeTokens.UiFontFamily, 8.5f, FontStyle.Bold);
+            _btnUnpair.Visible = false;
+            _btnUnpair.Click += OnUnpairClick;
+            cardPairing.Controls.Add(_btnUnpair);
+
+            _btnSyncNow = CreateSecondaryButton("↻ 立即同步", rx, 224, rw, 26);
+            _btnSyncNow.Font = new Font(ThemeTokens.UiFontFamily, 8.6f, FontStyle.Bold);
+            _btnSyncNow.Enabled = false;
+            _btnSyncNow.Click += OnSyncNowClick;
+            cardPairing.Controls.Add(_btnSyncNow);
+
+            // Bottom callout: Firewall / manual input guide
+            RoundedCardPanel firewallCallout = CreateCalloutCard(14, 260, cardWidth - 28, 48, ThemeTokens.Lavender);
+            cardPairing.Controls.Add(firewallCallout);
+
+            _lblFirewallHint = new Label();
+            _lblFirewallHint.Text = SyncConstants.FirewallHintMessage;
+            _lblFirewallHint.Font = new Font(ThemeTokens.UiFontFamily, 8.0f, FontStyle.Regular);
+            _lblFirewallHint.ForeColor = ThemeTokens.TextSecondary;
+            _lblFirewallHint.BackColor = ThemeTokens.CalloutBg;
+            _lblFirewallHint.AutoSize = false;
+            _lblFirewallHint.Size = new Size(cardWidth - 52, 36);
+            _lblFirewallHint.Location = new Point(12, 6);
+            _lblFirewallHint.TextAlign = ContentAlignment.MiddleLeft;
+            firewallCallout.Controls.Add(_lblFirewallHint);
+
+            // Card 2: 4 Independent Sync Category Toggles (y = 330, h = 238)
+            RoundedCardPanel cardToggles = CreateCard(0, 330, cardWidth, 238, false);
+            container.Controls.Add(cardToggles);
+
+            cardToggles.Controls.Add(CreateSectionTitle("2. 自選同步數據", 14, 12, ThemeTokens.CardSurface));
+
+            PillBadgeControl pillIntersect = new PillBadgeControl();
+            pillIntersect.ApplyTone(PillTone.Info, "交集原則：兩端皆勾選才生效", false);
+            pillIntersect.CenterAlign = true;
+            pillIntersect.Font = new Font(ThemeTokens.UiFontFamily, 7.9f, FontStyle.Bold);
+            pillIntersect.Size = new Size(192, 22);
+            pillIntersect.Location = new Point(cardWidth - 206, 10);
+            cardToggles.Controls.Add(pillIntersect);
+
+            _chkSyncNight = CreateSyncToggleRow(cardToggles, 42, cardWidth - 28,
+                "夜間睡眠排程與防反悔鎖定對齊",
+                "鎖定進行中拒收關閉或縮短覆蓋，並即時對齊兩端結束時間");
+            _chkSyncAudio = CreateSyncToggleRow(cardToggles, 88, cardWidth - 28,
+                "舒眠音樂與靜音偏好",
+                "同步提醒方式、舒眠音樂音量與鎖屏自動靜音開關");
+            _chkSyncWork = CreateSyncToggleRow(cardToggles, 134, cardWidth - 28,
+                "工作時段與久坐／護眼參數",
+                "同步工作區間、工作日、護眼間隔時長與久坐倍率／休息分鐘");
+            _chkSyncActivity = CreateSyncToggleRow(cardToggles, 180, cardWidth - 28,
+                "即時活動狀態互認（起身／離開重置）",
+                "任一端偵測起身走動或離開電腦達標，兩端一起重置久坐計時");
+
+            // Card 3: Security & local-only explanation (y = 578, h = 68)
+            RoundedCardPanel securityCallout = CreateCalloutCard(0, 578, cardWidth, 68, ThemeTokens.IceBlue);
+            container.Controls.Add(securityCallout);
+
+            Label lblSec1 = new Label();
+            lblSec1.Text = "● 加密：僅限私人區網（RFC 1918）ECDH P-256 + AES-256-CBC / HMAC-SHA256 直連。";
+            lblSec1.Font = new Font(ThemeTokens.UiFontFamily, 7.9f, FontStyle.Regular);
+            lblSec1.ForeColor = ThemeTokens.IceBlueLight;
+            lblSec1.BackColor = ThemeTokens.CalloutBg;
+            lblSec1.AutoSize = false;
+            lblSec1.Size = new Size(cardWidth - 26, 22);
+            lblSec1.Location = new Point(14, 11);
+            lblSec1.TextAlign = ContentAlignment.MiddleLeft;
+            securityCallout.Controls.Add(lblSec1);
+
+            Label lblSec2 = new Label();
+            lblSec2.Text = "● 不同步：開機自啟、更新偏好、手把保護及 Android 感測器權限皆維持本機獨立。";
+            lblSec2.Font = new Font(ThemeTokens.UiFontFamily, 7.9f, FontStyle.Regular);
+            lblSec2.ForeColor = ThemeTokens.TextSecondary;
+            lblSec2.BackColor = ThemeTokens.CalloutBg;
+            lblSec2.AutoSize = false;
+            lblSec2.Size = new Size(cardWidth - 26, 22);
+            lblSec2.Location = new Point(14, 36);
+            lblSec2.TextAlign = ContentAlignment.MiddleLeft;
+            securityCallout.Controls.Add(lblSec2);
+        }
+
+        private CheckBox CreateSyncToggleRow(RoundedCardPanel parent, int y, int width, string title, string subtitle)
+        {
+            RoundedCardPanel row = new RoundedCardPanel();
+            row.FillColor = ThemeTokens.InputSurface;
+            row.BorderColor = ThemeTokens.CardBorder;
+            row.CornerRadius = 8;
+            row.Location = new Point(14, y);
+            row.Size = new Size(width, 41);
+            parent.Controls.Add(row);
+
+            CheckBox chk = new CheckBox();
+            chk.Text = title;
+            chk.Font = new Font(ThemeTokens.UiFontFamily, 8.8f, FontStyle.Bold);
+            chk.ForeColor = ThemeTokens.TextPrimary;
+            chk.BackColor = ThemeTokens.InputSurface;
+            chk.AutoSize = true;
+            chk.Location = new Point(10, 4);
+            chk.CheckedChanged += delegate { ClearSaveFeedback(); };
+            row.Controls.Add(chk);
+
+            Label sub = new Label();
+            sub.Text = subtitle;
+            sub.Font = new Font(ThemeTokens.UiFontFamily, 7.8f, FontStyle.Regular);
+            sub.ForeColor = ThemeTokens.TextMuted;
+            sub.BackColor = ThemeTokens.InputSurface;
+            sub.AutoSize = false;
+            sub.AutoEllipsis = true;
+            sub.Size = new Size(width - 36, 15);
+            sub.Location = new Point(28, 23);
+            row.Controls.Add(sub);
+
+            return chk;
+        }
+
+        private static ComboBox CreateDarkComboBox(int x, int y, int width)
+        {
+            ComboBox cmb = new ComboBox();
+            cmb.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmb.FlatStyle = FlatStyle.Flat;
+            cmb.DrawMode = DrawMode.OwnerDrawFixed;
+            cmb.ItemHeight = 20;
+            cmb.BackColor = ThemeTokens.InputSurface;
+            cmb.ForeColor = ThemeTokens.TextPrimary;
+            cmb.Font = new Font(ThemeTokens.UiFontFamily, 9.0f, FontStyle.Regular);
+            cmb.Width = width;
+            cmb.Location = new Point(x, y);
+            cmb.DrawItem += OnDarkComboBoxDrawItem;
+            return cmb;
+        }
+
+        private void UpdateDarkComboBoxMetrics()
+        {
+            ComboBox[] combos = new ComboBox[] { _cmbPreWarning, _cmbReminderMode, _cmbTestSeconds };
+            for (int i = 0; i < combos.Length; i++)
+            {
+                ComboBox cmb = combos[i];
+                if (cmb != null && cmb.Font != null)
+                {
+                    int targetItemH = Math.Max(20, (int)Math.Ceiling(cmb.Font.Height + 6f));
+                    if (cmb.ItemHeight != targetItemH)
+                    {
+                        cmb.ItemHeight = targetItemH;
+                    }
+                }
+            }
+        }
+
+        private static void OnDarkComboBoxDrawItem(object sender, DrawItemEventArgs e)
+        {
+            ComboBox cmb = sender as ComboBox;
+            if (cmb == null)
+            {
+                return;
+            }
+
+            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            bool inEditBox = (e.State & DrawItemState.ComboBoxEdit) == DrawItemState.ComboBoxEdit;
+            Color bg = (!inEditBox && selected) ? ThemeTokens.CardElevated : ThemeTokens.InputSurface;
+            Color fg = cmb.Enabled ? ThemeTokens.TextPrimary : ThemeTokens.TextMuted;
+
+            using (SolidBrush bgBrush = new SolidBrush(bg))
+            {
+                e.Graphics.FillRectangle(bgBrush, e.Bounds);
+            }
+
+            if (e.Index >= 0 && e.Index < cmb.Items.Count)
+            {
+                string itemText = Convert.ToString(cmb.Items[e.Index]);
+                using (SolidBrush fgBrush = new SolidBrush(fg))
+                using (StringFormat sf = new StringFormat())
+                {
+                    sf.Alignment = StringAlignment.Near;
+                    sf.LineAlignment = StringAlignment.Center;
+                    sf.Trimming = StringTrimming.EllipsisCharacter;
+                    sf.FormatFlags = StringFormatFlags.NoWrap;
+                    RectangleF textRect = new RectangleF(
+                        e.Bounds.X + 4f,
+                        e.Bounds.Y,
+                        Math.Max(4f, e.Bounds.Width - 6f),
+                        e.Bounds.Height);
+                    e.Graphics.DrawString(itemText, cmb.Font, fgBrush, textRect, sf);
+                }
+            }
+
+            if ((e.State & DrawItemState.Focus) == DrawItemState.Focus && !inEditBox)
+            {
+                using (Pen focusPen = new Pen(ThemeTokens.IceBlue, 1f))
+                {
+                    focusPen.DashStyle = DashStyle.Dot;
+                    e.Graphics.DrawRectangle(
+                        focusPen,
+                        e.Bounds.X,
+                        e.Bounds.Y,
+                        Math.Max(1, e.Bounds.Width - 1),
+                        Math.Max(1, e.Bounds.Height - 1));
+                }
+            }
         }
 
         private NumericUpDown CreateParamNumericUpDown(int min, int max, int increment, int x, int y)
@@ -1415,79 +1931,186 @@ namespace SleepEnforcer
             nud.Increment = increment;
             nud.Width = 66;
             nud.Location = new Point(x, y);
-            nud.Font = new Font("Consolas", 10.5f, FontStyle.Bold);
-            nud.BackColor = InputBgColor;
-            nud.ForeColor = TextPrimary;
+            nud.Font = new Font(ThemeTokens.MonoFontFamily, 10.2f, FontStyle.Bold);
+            nud.BackColor = ThemeTokens.InputSurface;
+            nud.ForeColor = ThemeTokens.TextPrimary;
             nud.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
             return nud;
         }
 
-        private static Button CreateTabButton(string text, int x, int y, int width, int height)
-        {
-            Button btn = new Button();
-            btn.Text = text;
-            btn.Location = new Point(x, y);
-            btn.Size = new Size(width, height);
-            btn.FlatStyle = FlatStyle.Flat;
-            btn.FlatAppearance.BorderColor = TabBorderColor;
-            btn.FlatAppearance.BorderSize = 1;
-            btn.Cursor = Cursors.Hand;
-            return btn;
-        }
-
-        private void StyleTabButton(Button button, bool selected, Color activeColor)
-        {
-            if (selected)
-            {
-                button.BackColor = activeColor;
-                button.ForeColor = Color.White;
-                button.FlatAppearance.BorderSize = 0;
-                button.Font = _tabFontActive;
-            }
-            else
-            {
-                button.BackColor = CardColor;
-                button.ForeColor = TextSecondary;
-                button.FlatAppearance.BorderColor = TabBorderColor;
-                button.FlatAppearance.BorderSize = 1;
-                button.Font = _tabFontInactive;
-            }
-        }
-
-        private static Panel CreateCard(int x, int y, int width, int height)
-        {
-            Panel panel = new Panel();
-            panel.BackColor = CardColor;
-            panel.Location = new Point(x, y);
-            panel.Size = new Size(width, height);
-            return panel;
-        }
-
-        private static Label CreateSectionTitle(string text, int x, int y)
+        private static Label CreateSectionTitle(string text, int x, int y, Color bgColor)
         {
             Label lbl = new Label();
             lbl.Text = text;
-            lbl.Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
-            lbl.ForeColor = TextPrimary;
+            lbl.Font = new Font(ThemeTokens.UiFontFamily, 9.8f, FontStyle.Bold);
+            lbl.ForeColor = ThemeTokens.TextPrimary;
+            lbl.BackColor = bgColor;
             lbl.AutoSize = true;
             lbl.Location = new Point(x, y);
             return lbl;
         }
 
-        private static Button CreateSmallButton(string text, int x, int y, int width, int height)
+        private static Label CreateBodyLabel(string text, int x, int y, Color bgColor)
         {
-            Button btn = new Button();
+            Label lbl = new Label();
+            lbl.Text = text;
+            lbl.Font = new Font(ThemeTokens.UiFontFamily, 8.9f, FontStyle.Regular);
+            lbl.ForeColor = ThemeTokens.TextSecondary;
+            lbl.BackColor = bgColor;
+            lbl.AutoSize = true;
+            lbl.Location = new Point(x, y);
+            return lbl;
+        }
+
+        private static CheckBox CreateStyledCheckBox(string text, int x, int y, Color bgColor)
+        {
+            CheckBox chk = new CheckBox();
+            chk.Text = text;
+            chk.AutoSize = true;
+            chk.ForeColor = ThemeTokens.TextPrimary;
+            chk.BackColor = bgColor;
+            chk.Location = new Point(x, y);
+            return chk;
+        }
+
+        private static RoundedCardPanel CreateCard(int x, int y, int width, int height, bool elevated)
+        {
+            RoundedCardPanel panel = new RoundedCardPanel();
+            panel.FillColor = elevated ? ThemeTokens.CardElevated : ThemeTokens.CardSurface;
+            panel.BorderColor = elevated ? ThemeTokens.CardBorderAccent : ThemeTokens.CardBorder;
+            panel.CornerRadius = 12;
+            panel.Location = new Point(x, y);
+            panel.Size = new Size(width, height);
+            return panel;
+        }
+
+        private static RoundedCardPanel CreateCalloutCard(int x, int y, int width, int height, Color stripeColor)
+        {
+            RoundedCardPanel panel = new RoundedCardPanel();
+            panel.FillColor = ThemeTokens.CalloutBg;
+            panel.BorderColor = ThemeTokens.CalloutBorder;
+            panel.AccentStripeColor = stripeColor;
+            panel.AccentStripeWidth = 4;
+            panel.CornerRadius = 10;
+            panel.Location = new Point(x, y);
+            panel.Size = new Size(width, height);
+            return panel;
+        }
+
+        private static RoundedButton CreateTabButton(string text, int x, int y, int width, int height)
+        {
+            RoundedButton btn = new RoundedButton();
             btn.Text = text;
-            btn.BackColor = InputBgColor;
-            btn.ForeColor = TextPrimary;
-            btn.FlatStyle = FlatStyle.Flat;
-            btn.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
-            btn.FlatAppearance.BorderSize = 1;
-            btn.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
             btn.Location = new Point(x, y);
             btn.Size = new Size(width, height);
-            btn.Cursor = Cursors.Hand;
+            btn.CornerRadius = 10;
             return btn;
+        }
+
+        private static RoundedButton CreatePrimaryButton(string text, int x, int y, int width, int height)
+        {
+            RoundedButton btn = new RoundedButton();
+            btn.Text = text;
+            btn.FillColor = ThemeTokens.IceBlue;
+            btn.HoverColor = ThemeTokens.IceBlueHover;
+            btn.BorderColor = ThemeTokens.IceBlue;
+            btn.BorderWidth = 0f;
+            btn.ForeColor = ThemeTokens.PrimaryButtonText;
+            btn.Font = new Font(ThemeTokens.UiFontFamily, 9.2f, FontStyle.Bold);
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(width, height);
+            btn.CornerRadius = 8;
+            return btn;
+        }
+
+        private static RoundedButton CreateSecondaryButton(string text, int x, int y, int width, int height)
+        {
+            RoundedButton btn = new RoundedButton();
+            btn.Text = text;
+            btn.FillColor = ThemeTokens.SecondaryBtnBg;
+            btn.HoverColor = ThemeTokens.SecondaryBtnHover;
+            btn.BorderColor = ThemeTokens.SecondaryBtnBorder;
+            btn.BorderWidth = 1f;
+            btn.ForeColor = ThemeTokens.TextPrimary;
+            btn.Font = new Font(ThemeTokens.UiFontFamily, 8.8f, FontStyle.Regular);
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(width, height);
+            btn.CornerRadius = 8;
+            return btn;
+        }
+
+        private static RoundedButton CreateAmberButton(string text, int x, int y, int width, int height)
+        {
+            RoundedButton btn = new RoundedButton();
+            btn.Text = text;
+            btn.FillColor = ThemeTokens.AmberButtonBg;
+            btn.HoverColor = ThemeTokens.AmberButtonHover;
+            btn.BorderColor = ThemeTokens.AmberButtonBg;
+            btn.BorderWidth = 0f;
+            btn.ForeColor = Color.White;
+            btn.Font = new Font(ThemeTokens.UiFontFamily, 9.2f, FontStyle.Bold);
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(width, height);
+            btn.CornerRadius = 8;
+            return btn;
+        }
+
+        private static RoundedButton CreateDangerButton(string text, int x, int y, int width, int height)
+        {
+            RoundedButton btn = new RoundedButton();
+            btn.Text = text;
+            btn.FillColor = ThemeTokens.DangerBtnBg;
+            btn.HoverColor = ThemeTokens.AdjustBrightness(ThemeTokens.DangerBtnBg, 14);
+            btn.BorderColor = ThemeTokens.DangerBtnBorder;
+            btn.BorderWidth = 1f;
+            btn.ForeColor = ThemeTokens.PillLockText;
+            btn.Font = new Font(ThemeTokens.UiFontFamily, 8.6f, FontStyle.Bold);
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(width, height);
+            btn.CornerRadius = 8;
+            return btn;
+        }
+
+        private static RoundedButton CreateSmallButton(string text, int x, int y, int width, int height)
+        {
+            RoundedButton btn = new RoundedButton();
+            btn.Text = text;
+            btn.FillColor = ThemeTokens.InputSurface;
+            btn.HoverColor = ThemeTokens.SecondaryBtnHover;
+            btn.BorderColor = ThemeTokens.CardBorderAccent;
+            btn.BorderWidth = 1f;
+            btn.ForeColor = ThemeTokens.TextPrimary;
+            btn.Font = new Font(ThemeTokens.UiFontFamily, 8.4f, FontStyle.Regular);
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(width, height);
+            btn.CornerRadius = 7;
+            return btn;
+        }
+
+        private void StyleTabButton(RoundedButton button, bool selected, Color accentColor)
+        {
+            if (selected)
+            {
+                button.FillColor = ThemeTokens.CardElevated;
+                button.HoverColor = ThemeTokens.SecondaryBtnHover;
+                button.BorderColor = ThemeTokens.CardBorderAccent;
+                button.BorderWidth = 1.2f;
+                button.AccentBottomColor = accentColor;
+                button.AccentBottomHeight = 2;
+                button.ForeColor = ThemeTokens.TextPrimary;
+                button.Font = _tabFontActive;
+            }
+            else
+            {
+                button.FillColor = ThemeTokens.CardSurface;
+                button.HoverColor = ThemeTokens.CardElevated;
+                button.BorderColor = ThemeTokens.CardBorder;
+                button.BorderWidth = 1f;
+                button.AccentBottomColor = Color.Empty;
+                button.AccentBottomHeight = 0;
+                button.ForeColor = ThemeTokens.TextSecondary;
+                button.Font = _tabFontInactive;
+            }
         }
 
         private void ApplyPresetToUi(SedentaryPreset preset)
@@ -1507,7 +2130,8 @@ namespace SleepEnforcer
             _isLoadingSettings = true;
             try
             {
-                AppSettings s = settings.Clone();
+                AppSettings s = (settings != null ? settings.Clone() : new AppSettings());
+                _baseSettings = s.Clone();
 
                 // Night tab
                 _chkScheduleEnabled.Checked = s.ScheduleEnabled;
@@ -1566,6 +2190,12 @@ namespace SleepEnforcer
                 _nudSedentaryMultiplier.Value = s.SedentaryMultiplier;
                 _nudSedentaryBreakMinutes.Value = s.SedentaryBreakMinutes;
 
+                // Sync category toggles
+                _chkSyncNight.Checked = s.SyncNightScheduleEnabled;
+                _chkSyncAudio.Checked = s.SyncAudioPreferencesEnabled;
+                _chkSyncWork.Checked = s.SyncWorkGuardEnabled;
+                _chkSyncActivity.Checked = s.SyncActivityResetEnabled;
+
                 // App updates
                 _chkAutoCheckUpdates.Checked = s.AutoCheckUpdates;
             }
@@ -1577,7 +2207,9 @@ namespace SleepEnforcer
 
         private AppSettings BuildSettingsFromUi()
         {
-            AppSettings s = new AppSettings();
+            // Clone cached baseline so pairing identity, DPAPI key, timestamps, deferred schedule,
+            // and update metadata are never wiped when saving UI changes.
+            AppSettings s = _baseSettings != null ? _baseSettings.Clone() : new AppSettings();
 
             // Night tab
             s.ScheduleEnabled = _chkScheduleEnabled.Checked;
@@ -1624,10 +2256,31 @@ namespace SleepEnforcer
             s.SedentaryMultiplier = (int)_nudSedentaryMultiplier.Value;
             s.SedentaryBreakMinutes = (int)_nudSedentaryBreakMinutes.Value;
 
-            // App updates (background metadata fields are merged safely in AppContext)
+            // Sync category toggles
+            s.SyncNightScheduleEnabled = _chkSyncNight.Checked;
+            s.SyncAudioPreferencesEnabled = _chkSyncAudio.Checked;
+            s.SyncWorkGuardEnabled = _chkSyncWork.Checked;
+            s.SyncActivityResetEnabled = _chkSyncActivity.Checked;
+
+            // App updates
             s.AutoCheckUpdates = _chkAutoCheckUpdates.Checked;
 
             return s.Sanitize();
+        }
+
+        private void OnStatusRefreshTick(object sender, EventArgs e)
+        {
+            UpdateWindowPreview();
+            if (_activeTab == SettingsTab.Sync)
+            {
+                SyncStatusSnapshot snap = (_syncHooks != null && _syncHooks.GetStatusSnapshot != null)
+                    ? _syncHooks.GetStatusSnapshot()
+                    : _lastSyncSnapshot;
+                if (snap != null)
+                {
+                    ApplySyncStatusUi(snap);
+                }
+            }
         }
 
         private void UpdateWindowPreview()
@@ -1636,6 +2289,7 @@ namespace SleepEnforcer
 
             // Night schedule preview
             SchedulePolicy nightPolicy = draft.ToSchedulePolicy();
+            _pillWindowRange.Text = draft.FormatWindowRange();
             _lblWindowPreview.Text = string.Format(
                 "預計鎖定時段：{0}（共 {1} 分鐘）",
                 draft.FormatWindowRange(),
@@ -1645,30 +2299,61 @@ namespace SleepEnforcer
             WorkSchedulePolicy workPolicy = draft.ToWorkSchedulePolicy();
             if (workPolicy.WorkStartTime == workPolicy.WorkEndTime)
             {
-                _lblWorkWindowHint.ForeColor = WarnRed;
-                _lblWorkWindowHint.Text = "開始與結束時間不可相同，請重新設定工作時段";
+                _pillWorkWindow.ApplyTone(PillTone.Lock, "時段不可相同", false);
             }
             else if (workPolicy.IsCrossMidnight)
             {
-                _lblWorkWindowHint.ForeColor = AccentTealBright;
-                _lblWorkWindowHint.Text = "工作時段 " + draft.FormatWorkWindowRange() + "（跨午夜班表）";
+                _pillWorkWindow.ApplyTone(PillTone.Info, draft.FormatWorkWindowRange() + " 跨夜", false);
+                _pillWorkWindow.ForeColor = ThemeTokens.IceBlueLight;
             }
             else
             {
-                _lblWorkWindowHint.ForeColor = AccentTealBright;
-                _lblWorkWindowHint.Text = "工作時段 " + draft.FormatWorkWindowRange();
+                _pillWorkWindow.ApplyTone(PillTone.Info, draft.FormatWorkWindowRange(), false);
+                _pillWorkWindow.ForeColor = ThemeTokens.IceBlueLight;
             }
 
             _lblSedentarySummary.Text = draft.FormatSedentaryRhythmSummary();
+            UpdateRemoteResetIndicator();
 
-            // Shared dynamic status banner reflects the active tab
-            if (!_isWorkTabActive)
+            // Shared dynamic status pill reflects active tab
+            if (_activeTab == SettingsTab.Night)
             {
                 UpdateNightStatusBanner(draft, nightPolicy);
             }
-            else
+            else if (_activeTab == SettingsTab.Work)
             {
                 UpdateWorkStatusBanner(draft, workPolicy);
+            }
+            else
+            {
+                UpdateSyncHeaderStatusPill(_lastSyncSnapshot);
+            }
+        }
+
+        private void UpdateRemoteResetIndicator()
+        {
+            bool recentlyReset = (_syncHooks != null && _syncHooks.IsRecentlyResetByRemote != null)
+                && _syncHooks.IsRecentlyResetByRemote();
+
+            if (_pillRemoteReset != null && _lblWorkDayNote != null)
+            {
+                _isRemoteResetBadgeVisible = recentlyReset;
+                _pillRemoteReset.Visible = recentlyReset;
+                if (recentlyReset)
+                {
+                    int x = _pillRemoteReset.Right + Math.Max(6, (int)Math.Round(8 * _dpiScale));
+                    int avail = Math.Max(80, _pillRemoteReset.Parent.Width - x - Math.Max(10, (int)Math.Round(14 * _dpiScale)));
+                    _lblWorkDayNote.Location = new Point(x, _pillRemoteReset.Top);
+                    _lblWorkDayNote.Width = avail;
+                    _lblWorkDayNote.Text = "手機起身走動達標，本輪久坐計時已重置";
+                }
+                else
+                {
+                    int pad = Math.Max(10, (int)Math.Round(14 * _dpiScale));
+                    _lblWorkDayNote.Location = new Point(pad, _pillRemoteReset.Top);
+                    _lblWorkDayNote.Width = Math.Max(120, _pillRemoteReset.Parent.Width - pad * 2);
+                    _lblWorkDayNote.Text = "支援跨午夜班表（例 22:00 – 06:00），依開始工作時所屬星期判定。";
+                }
             }
         }
 
@@ -1676,30 +2361,29 @@ namespace SleepEnforcer
         {
             if (!draft.ScheduleEnabled)
             {
-                _statusBanner.ForeColor = WarnRed;
-                _statusBanner.Text = "狀態：夜間睡眠排程已暫停（僅可手動測試霸屏）";
+                _statusPill.ApplyTone(PillTone.Lock, "夜間睡眠排程已暫停（僅可手動測試霸屏）", true);
                 return;
             }
 
             TimeSpan? untilNext = policy.GetTimeUntilNextLock(DateTime.Now);
             if (!untilNext.HasValue)
             {
-                _statusBanner.ForeColor = WarnYellow;
-                _statusBanner.Text = "狀態：尚未勾選任何星期，夜間排程不會自動觸發";
+                _statusPill.ApplyTone(PillTone.Warn, "尚未勾選任何星期，夜間排程不會自動觸發", true);
             }
             else if (untilNext.Value == TimeSpan.Zero)
             {
-                _statusBanner.ForeColor = WarnRed;
-                _statusBanner.Text = "狀態：目前正處於夜間睡眠鎖定時段內！";
+                _statusPill.ApplyTone(PillTone.Lock, "目前正處於夜間睡眠鎖定時段內", true);
             }
             else
             {
-                _statusBanner.ForeColor = AccentGreen;
-                _statusBanner.Text = string.Format(
-                    "狀態：夜間守護待命中 — 距離下次鎖定還有 {0} 小時 {1} 分 {2} 秒",
-                    (int)untilNext.Value.TotalHours,
-                    untilNext.Value.Minutes,
-                    untilNext.Value.Seconds);
+                _statusPill.ApplyTone(
+                    PillTone.Active,
+                    string.Format(
+                        "夜間守護待命中 · 距下次鎖定 {0:D2} 小時 {1:D2} 分 {2:D2} 秒",
+                        (int)untilNext.Value.TotalHours,
+                        untilNext.Value.Minutes,
+                        untilNext.Value.Seconds),
+                    true);
             }
         }
 
@@ -1707,22 +2391,27 @@ namespace SleepEnforcer
         {
             if (!draft.SedentaryGuardEnabled)
             {
-                _statusBanner.ForeColor = TextSecondary;
-                _statusBanner.Text = "狀態：工作久坐護眼已停用（勾選上方開關並儲存即可啟用）";
+                _statusPill.ApplyTone(PillTone.Neutral, "工作久坐護眼已停用（勾選上方開關並儲存即可啟用）", true);
                 return;
             }
 
             if (workPolicy.WorkStartTime == workPolicy.WorkEndTime)
             {
-                _statusBanner.ForeColor = WarnRed;
-                _statusBanner.Text = "狀態：開始與結束時間相同，工作護眼不會觸發";
+                _statusPill.ApplyTone(PillTone.Lock, "開始與結束時間相同，工作護眼不會觸發", true);
                 return;
             }
 
             if (!workPolicy.HasAnyEnabledDay())
             {
-                _statusBanner.ForeColor = WarnYellow;
-                _statusBanner.Text = "狀態：尚未勾選任何工作星期，工作護眼不會觸發";
+                _statusPill.ApplyTone(PillTone.Warn, "尚未勾選任何工作星期，工作護眼不會觸發", true);
+                return;
+            }
+
+            bool recentlyReset = (_syncHooks != null && _syncHooks.IsRecentlyResetByRemote != null)
+                && _syncHooks.IsRecentlyResetByRemote();
+            if (recentlyReset)
+            {
+                _statusPill.ApplyTone(PillTone.Active, "已由手機活動重置 · 本輪久坐計時已歸零", true);
                 return;
             }
 
@@ -1736,8 +2425,8 @@ namespace SleepEnforcer
                     {
                         live = live.Substring(prefix.Length);
                     }
-                    _statusBanner.ForeColor = AccentTealBright;
-                    _statusBanner.Text = "狀態：" + live;
+                    _statusPill.ApplyTone(PillTone.Info, live, true);
+                    _statusPill.ForeColor = ThemeTokens.IceBlueLight;
                     return;
                 }
             }
@@ -1745,33 +2434,302 @@ namespace SleepEnforcer
             DateTime now = DateTime.Now;
             if (workPolicy.IsWithinWorkWindow(now))
             {
-                _statusBanner.ForeColor = AccentTealBright;
-                _statusBanner.Text = "狀態：目前位於工作時段內（" + draft.FormatWorkWindowRange() + "），儲存後即開始計時";
+                _statusPill.ApplyTone(
+                    PillTone.Info,
+                    "目前位於工作時段內（" + draft.FormatWorkWindowRange() + "），儲存後即開始計時",
+                    true);
+                _statusPill.ForeColor = ThemeTokens.IceBlueLight;
             }
             else
             {
                 DateTime? nextStart = workPolicy.GetNextWorkStart(now);
-                _statusBanner.ForeColor = AccentGreen;
                 if (nextStart.HasValue)
                 {
                     TimeSpan wait = nextStart.Value - now;
-                    _statusBanner.Text = string.Format(
-                        "狀態：目前非工作時段 — 距離下次工作守護還有 {0} 小時 {1} 分",
-                        (int)wait.TotalHours,
-                        wait.Minutes);
+                    _statusPill.ApplyTone(
+                        PillTone.Active,
+                        string.Format(
+                            "目前非工作時段 · 距下次工作守護 {0} 小時 {1} 分",
+                            (int)wait.TotalHours,
+                            wait.Minutes),
+                        true);
                 }
                 else
                 {
-                    _statusBanner.Text = "狀態：目前非工作時段（" + draft.FormatWorkWindowRange() + "）";
+                    _statusPill.ApplyTone(PillTone.Active, "目前非工作時段（" + draft.FormatWorkWindowRange() + "）", true);
                 }
             }
+        }
+
+        private void UpdateSyncHeaderStatusPill(SyncStatusSnapshot snap)
+        {
+            if (snap == null)
+            {
+                _statusPill.ApplyTone(PillTone.Neutral, "裝置同步尚未配對 · 掃描 QR Code 即可雙端對齊", true);
+                return;
+            }
+
+            switch (snap.State)
+            {
+                case SyncConnectionState.Connected:
+                    _statusPill.ApplyTone(PillTone.Active, "已連線 · " + (string.IsNullOrEmpty(snap.PeerDeviceName) ? "配對裝置" : snap.PeerDeviceName) + "（加密直連中）", true);
+                    break;
+                case SyncConnectionState.Pairing:
+                    _statusPill.ApplyTone(PillTone.Warn, "配對模式開啟中 · 請以手機掃描 QR Code 或輸入 6 位碼", true);
+                    break;
+                case SyncConnectionState.Searching:
+                    _statusPill.ApplyTone(PillTone.Info, "搜尋同區網已配對裝置中...", true);
+                    break;
+                case SyncConnectionState.Offline:
+                    _statusPill.ApplyTone(PillTone.Warn, "目前未在同區網 · 連回 Wi-Fi 後 15 秒內自動補齊", true);
+                    break;
+                case SyncConnectionState.Error:
+                    _statusPill.ApplyTone(PillTone.Lock, string.IsNullOrEmpty(snap.LastErrorMessage) ? "裝置同步發生錯誤" : snap.LastErrorMessage, true);
+                    break;
+                case SyncConnectionState.Unpaired:
+                default:
+                    _statusPill.ApplyTone(PillTone.Neutral, "尚未配對裝置 · 零帳號、零伺服器同區網加密同步", true);
+                    break;
+            }
+        }
+
+        public void ApplySyncStatus(SyncStatusSnapshot snapshot)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action<SyncStatusSnapshot>(ApplySyncStatusUi), snapshot);
+                    }
+                    catch
+                    {
+                    }
+                }
+                return;
+            }
+
+            ApplySyncStatusUi(snapshot);
+        }
+
+        private void ApplySyncStatusUi(SyncStatusSnapshot snapshot)
+        {
+            if (IsDisposed || _pillSyncState == null)
+            {
+                return;
+            }
+
+            _lastSyncSnapshot = snapshot;
+
+            if (_activeTab == SettingsTab.Sync)
+            {
+                UpdateSyncHeaderStatusPill(snapshot);
+            }
+
+            if (snapshot == null)
+            {
+                _pillSyncState.ApplyTone(PillTone.Neutral, "未配對", true);
+                _lblPeerInfo.Text = "本機裝置：" + _baseSettings.DeviceName;
+                _lblPinValue.Text = "--- ---";
+                _lblPinMeta.ForeColor = ThemeTokens.TextMuted;
+                _lblPinMeta.Text = "未啟用";
+                _lblLocalEndpoint.Text = "IP: — : " + _baseSettings.SyncListenPort;
+                _lblLastSync.Text = "上次同步：尚未配對";
+                _lblSyncError.Text = "";
+                _btnStartPairing.Text = "產生配對碼";
+                _btnCancelPairing.Visible = false;
+                _btnUnpair.Visible = false;
+                _btnSyncNow.Enabled = false;
+                _lblFirewallHint.ForeColor = ThemeTokens.TextSecondary;
+                ShowQrPlaceholder(true);
+                return;
+            }
+
+            // State badge
+            switch (snapshot.State)
+            {
+                case SyncConnectionState.Connected:
+                    _pillSyncState.ApplyTone(PillTone.Active, "已連線", true);
+                    break;
+                case SyncConnectionState.Pairing:
+                    _pillSyncState.ApplyTone(PillTone.Warn, "配對中", true);
+                    break;
+                case SyncConnectionState.Searching:
+                    _pillSyncState.ApplyTone(PillTone.Info, "搜尋中", true);
+                    break;
+                case SyncConnectionState.Offline:
+                    _pillSyncState.ApplyTone(PillTone.Warn, "離線", true);
+                    break;
+                case SyncConnectionState.Error:
+                    _pillSyncState.ApplyTone(PillTone.Lock, "異常", true);
+                    break;
+                case SyncConnectionState.Unpaired:
+                default:
+                    _pillSyncState.ApplyTone(PillTone.Neutral, "未配對", true);
+                    break;
+            }
+
+            string localIpText = string.IsNullOrEmpty(snapshot.LocalIp) ? "未偵測到區網 IP" : snapshot.LocalIp;
+            _lblLocalEndpoint.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "IP: {0} : {1}",
+                localIpText,
+                snapshot.ListenPort > 0 ? snapshot.ListenPort : _baseSettings.SyncListenPort);
+
+            if (snapshot.IsPaired)
+            {
+                string peerName = string.IsNullOrEmpty(snapshot.PeerDeviceName) ? "已配對裝置" : snapshot.PeerDeviceName;
+                string peerIp = string.IsNullOrEmpty(snapshot.PeerLastIp) ? "" : " (" + snapshot.PeerLastIp + ")";
+                _lblPeerInfo.Text = "已配對：" + peerName + peerIp;
+                _lblLastSync.Text = "上次同步：" + FormatLastSyncDisplay(snapshot.LastSyncUtc);
+            }
+            else
+            {
+                _lblPeerInfo.Text = "本機裝置：" + _baseSettings.DeviceName;
+                _lblLastSync.Text = "上次同步：尚未配對";
+            }
+
+            _lblSyncError.Text = snapshot.LastErrorMessage ?? "";
+            _lblFirewallHint.ForeColor = snapshot.IsFirewallHintVisible
+                ? ThemeTokens.PillWarnText
+                : ThemeTokens.TextSecondary;
+
+            PairingSessionInfo pairing = snapshot.ActivePairingSession;
+            bool hasActivePairing = (pairing != null && !pairing.IsLockedOut && pairing.GetRemainingSeconds(DateTime.UtcNow) > 0);
+            if (hasActivePairing)
+            {
+                int remSec = pairing.GetRemainingSeconds(DateTime.UtcNow);
+                _lblPinValue.Text = pairing.FormattedPin;
+                _lblPinMeta.ForeColor = remSec <= 60 ? ThemeTokens.PillWarnText : ThemeTokens.IceBlueLight;
+                _lblPinMeta.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "剩 {0:D2}:{1:D2} · 錯 {2}/{3}",
+                    remSec / 60,
+                    remSec % 60,
+                    pairing.FailedAttempts,
+                    SyncConstants.MaxPairingFailures);
+
+                _btnStartPairing.Text = "重新產生";
+                _btnCancelPairing.Visible = true;
+                _btnUnpair.Visible = false;
+                _btnSyncNow.Enabled = false;
+                RefreshQrBitmapIfNeeded();
+            }
+            else
+            {
+                _lblPinValue.Text = "--- ---";
+                if (pairing != null && pairing.IsLockedOut)
+                {
+                    _lblPinMeta.ForeColor = ThemeTokens.PillLockText;
+                    _lblPinMeta.Text = "錯滿 5 次已鎖定";
+                }
+                else
+                {
+                    _lblPinMeta.ForeColor = ThemeTokens.TextMuted;
+                    _lblPinMeta.Text = snapshot.IsPaired ? "已配對" : "未啟用";
+                }
+
+                _btnStartPairing.Text = snapshot.IsPaired ? "重新配對" : "產生配對碼";
+                _btnCancelPairing.Visible = false;
+                _btnUnpair.Visible = snapshot.IsPaired;
+                _btnSyncNow.Enabled = snapshot.IsPaired;
+                ShowQrPlaceholder(true);
+            }
+        }
+
+        private void RefreshQrBitmapIfNeeded()
+        {
+            PairingSessionInfo pairing = (_lastSyncSnapshot != null) ? _lastSyncSnapshot.ActivePairingSession : null;
+            if (pairing == null || string.IsNullOrEmpty(pairing.QrUri) || pairing.IsLockedOut)
+            {
+                ShowQrPlaceholder(true);
+                return;
+            }
+
+            int modulePx = Math.Max(4, (int)Math.Round(4f * _dpiScale));
+            if (string.Equals(_renderedQrUri, pairing.QrUri, StringComparison.Ordinal)
+                && _renderedQrModulePx == modulePx
+                && _picQrCode.Image != null)
+            {
+                ShowQrPlaceholder(false);
+                return;
+            }
+
+            try
+            {
+                Bitmap bmp = QrCodeEncoder.RenderBitmap(pairing.QrUri, modulePx, 4);
+                ClearQrImage();
+                _picQrCode.Image = bmp;
+                _renderedQrUri = pairing.QrUri;
+                _renderedQrModulePx = modulePx;
+                ShowQrPlaceholder(false);
+            }
+            catch
+            {
+                ShowQrPlaceholder(true);
+            }
+        }
+
+        private void ShowQrPlaceholder(bool showPlaceholder)
+        {
+            if (_picQrCode != null)
+            {
+                _picQrCode.Visible = !showPlaceholder;
+            }
+            if (_lblQrPlaceholder != null)
+            {
+                _lblQrPlaceholder.Visible = showPlaceholder;
+            }
+            if (_qrOuterCard != null)
+            {
+                _qrOuterCard.FillColor = showPlaceholder ? ThemeTokens.InputSurface : Color.White;
+            }
+            if (showPlaceholder)
+            {
+                ClearQrImage();
+            }
+        }
+
+        private void ClearQrImage()
+        {
+            _renderedQrUri = "";
+            _renderedQrModulePx = 0;
+            if (_picQrCode != null && _picQrCode.Image != null)
+            {
+                Image old = _picQrCode.Image;
+                _picQrCode.Image = null;
+                old.Dispose();
+            }
+        }
+
+        private static string FormatLastSyncDisplay(string isoUtc)
+        {
+            DateTime utc;
+            if (string.IsNullOrEmpty(isoUtc) || !UpdatePolicy.TryParseIsoUtc(isoUtc, out utc))
+            {
+                return "尚未同步";
+            }
+
+            DateTime local = utc.ToLocalTime();
+            TimeSpan ago = DateTime.UtcNow - utc.ToUniversalTime();
+            if (ago.TotalSeconds >= 0 && ago.TotalSeconds < 60)
+            {
+                return "剛才同步";
+            }
+            return local.ToString("HH:mm", CultureInfo.InvariantCulture);
         }
 
         private void ClearSaveFeedback()
         {
             if (!_isLoadingSettings && _lblSaveFeedback != null)
             {
-                _lblSaveFeedback.ForeColor = TextSecondary;
+                _lblSaveFeedback.ForeColor = ThemeTokens.TextSecondary;
                 _lblSaveFeedback.Text = "設定已修改，請點擊「儲存設定」套用";
             }
         }
@@ -1836,31 +2794,96 @@ namespace SleepEnforcer
             if (isPlaying)
             {
                 _btnPreviewMelody.Text = "■ 停止試聽";
-                _btnPreviewMelody.BackColor = AccentAmber;
+                _btnPreviewMelody.FillColor = ThemeTokens.AmberButtonBg;
+                _btnPreviewMelody.HoverColor = ThemeTokens.AmberButtonHover;
+                _btnPreviewMelody.BorderWidth = 0f;
                 _btnPreviewMelody.ForeColor = Color.White;
-                _btnPreviewMelody.FlatAppearance.BorderSize = 0;
             }
             else
             {
                 _btnPreviewMelody.Text = "♪ 試聽舒眠音樂";
-                _btnPreviewMelody.BackColor = InputBgColor;
-                _btnPreviewMelody.ForeColor = TextPrimary;
-                _btnPreviewMelody.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
-                _btnPreviewMelody.FlatAppearance.BorderSize = 1;
+                _btnPreviewMelody.FillColor = ThemeTokens.SecondaryBtnBg;
+                _btnPreviewMelody.HoverColor = ThemeTokens.SecondaryBtnHover;
+                _btnPreviewMelody.BorderColor = ThemeTokens.SecondaryBtnBorder;
+                _btnPreviewMelody.BorderWidth = 1f;
+                _btnPreviewMelody.ForeColor = ThemeTokens.TextPrimary;
             }
         }
 
         private void OnSaveClick(object sender, EventArgs e)
         {
             AppSettings updated = BuildSettingsFromUi();
+            _baseSettings = updated.Clone();
             if (_onSaveSettings != null)
             {
                 _onSaveSettings(updated);
             }
 
-            _lblSaveFeedback.ForeColor = AccentGreen;
-            _lblSaveFeedback.Text = "✓ 雙分頁設定已儲存並立即生效！";
+            _lblSaveFeedback.ForeColor = ThemeTokens.PillActiveText;
+            _lblSaveFeedback.Text = "✓ 三分頁設定已儲存並立即生效";
             UpdateWindowPreview();
+        }
+
+        private void OnStartPairingClick(object sender, EventArgs e)
+        {
+            if (_syncHooks == null || _syncHooks.StartPairingSession == null)
+            {
+                return;
+            }
+            _syncHooks.StartPairingSession();
+            if (_syncHooks.GetStatusSnapshot != null)
+            {
+                ApplySyncStatusUi(_syncHooks.GetStatusSnapshot());
+            }
+        }
+
+        private void OnCancelPairingClick(object sender, EventArgs e)
+        {
+            if (_syncHooks == null || _syncHooks.CancelPairingSession == null)
+            {
+                return;
+            }
+            _syncHooks.CancelPairingSession();
+            if (_syncHooks.GetStatusSnapshot != null)
+            {
+                ApplySyncStatusUi(_syncHooks.GetStatusSnapshot());
+            }
+        }
+
+        private void OnSyncNowClick(object sender, EventArgs e)
+        {
+            if (_syncHooks == null || _syncHooks.TriggerImmediateSync == null)
+            {
+                return;
+            }
+            bool pushed = _syncHooks.TriggerImmediateSync();
+            _lblSaveFeedback.ForeColor = pushed ? ThemeTokens.IceBlueLight : ThemeTokens.PillWarnText;
+            _lblSaveFeedback.Text = pushed
+                ? "↻ 已送出同步請求"
+                : "目前尚未連線到配對裝置，請確認同一 Wi-Fi";
+        }
+
+        private void OnUnpairClick(object sender, EventArgs e)
+        {
+            if (_syncHooks == null || _syncHooks.Unpair == null)
+            {
+                return;
+            }
+            DialogResult confirm = MessageBox.Show(
+                this,
+                "確定要解除目前的裝置配對嗎？\n\n解除後兩端將停止同步，保留各自目前設定；日後可隨時重新掃描 QR Code 配對。",
+                "確認解除配對",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Question);
+            if (confirm != DialogResult.OK)
+            {
+                return;
+            }
+            _syncHooks.Unpair();
+            if (_syncHooks.GetStatusSnapshot != null)
+            {
+                ApplySyncStatusUi(_syncHooks.GetStatusSnapshot());
+            }
         }
 
         private void OnRunTestClick(object sender, EventArgs e)
@@ -1911,7 +2934,7 @@ namespace SleepEnforcer
             DialogResult confirm = MessageBox.Show(
                 this,
                 "即將啟動 15 秒工作久坐霸屏測試：\n\n" +
-                "• 所有螢幕將以深靛藍護眼畫面覆蓋並置頂 15 秒\n" +
+                "• 所有螢幕將以午夜藍黑護眼畫面覆蓋並置頂 15 秒\n" +
                 "• 背景運行中的程式與系統音量皆不受影響（人休息，機器不停工）\n" +
                 "• 滑鼠游標保持可見，您可實測長按畫面底部「緊急解鎖」按鈕 3 秒解除霸屏\n" +
                 "• 或等待 15 秒自然倒數歸零自動歸還桌面與鍵盤控制權\n\n" +
@@ -1974,7 +2997,7 @@ namespace SleepEnforcer
                 _btnCheckUpdate.Enabled = true;
                 _btnUpdateAction.Visible = false;
                 _lblUpdateStatus.Width = _panelUpdateStatusRow.Width;
-                _lblUpdateStatus.ForeColor = TextSecondary;
+                _lblUpdateStatus.ForeColor = ThemeTokens.TextSecondary;
                 _lblUpdateStatus.Text = "目前版本：" + _currentVersionText;
                 return;
             }
@@ -1999,9 +3022,9 @@ namespace SleepEnforcer
                     ? "包含穩定性改善與功能更新。"
                     : candidate.ReleaseSummary.Replace('\n', ' ');
                 _lblUpdateBannerSummary.Text = singleLineSummary;
-                if (_updateToolTip != null)
+                if (_toolTip != null)
                 {
-                    _updateToolTip.SetToolTip(_lblUpdateBannerSummary, candidate.ReleaseSummary);
+                    _toolTip.SetToolTip(_lblUpdateBannerSummary, candidate.ReleaseSummary);
                 }
 
                 _btnBannerUpdateNow.Text = snapshot.State == UpdateState.ReadyToInstall ? "立即套用" : "立即更新";
@@ -2017,7 +3040,8 @@ namespace SleepEnforcer
                 _panelUpdateProgressRow.Visible = true;
 
                 int pct = Math.Max(0, Math.Min(100, snapshot.ProgressPercent));
-                _progressFill.Width = (int)Math.Round(_progressTrack.Width * (pct / 100.0));
+                int innerTrackW = Math.Max(0, _progressTrack.Width - 2);
+                _progressFill.Width = (int)Math.Round(innerTrackW * (pct / 100.0));
 
                 if (snapshot.State == UpdateState.Downloading)
                 {
@@ -2046,51 +3070,53 @@ namespace SleepEnforcer
             switch (snapshot.State)
             {
                 case UpdateState.Checking:
-                    _lblUpdateStatus.ForeColor = UpdateBannerTitleColor;
+                    _lblUpdateStatus.ForeColor = ThemeTokens.IceBlueLight;
                     _lblUpdateStatus.Text = "● 正在檢查更新...";
                     break;
                 case UpdateState.UpToDate:
-                    _lblUpdateStatus.ForeColor = AccentGreen;
+                    _lblUpdateStatus.ForeColor = ThemeTokens.PillActiveText;
                     _lblUpdateStatus.Text = "✓ " + (string.IsNullOrEmpty(snapshot.StatusMessage) ? "目前已是最新版本" : snapshot.StatusMessage);
                     break;
                 case UpdateState.UpdateAvailable:
-                    _lblUpdateStatus.ForeColor = UpdateBannerTitleColor;
+                    _lblUpdateStatus.ForeColor = ThemeTokens.IceBlueLight;
                     _lblUpdateStatus.Text = "● " + (string.IsNullOrEmpty(snapshot.StatusMessage) ? "發現新版本，可點上方「立即更新」" : snapshot.StatusMessage);
                     break;
                 case UpdateState.ReadyToInstall:
-                    _lblUpdateStatus.ForeColor = AccentGreen;
+                    _lblUpdateStatus.ForeColor = ThemeTokens.PillActiveText;
                     _lblUpdateStatus.Text = "✓ 檔案已通過 SHA-256 校驗，準備套用更新";
                     _btnUpdateAction.Text = "立即套用更新";
-                    _btnUpdateAction.BackColor = AccentBlue;
-                    _btnUpdateAction.ForeColor = Color.White;
-                    _btnUpdateAction.FlatAppearance.BorderSize = 0;
+                    _btnUpdateAction.FillColor = ThemeTokens.IceBlue;
+                    _btnUpdateAction.HoverColor = ThemeTokens.IceBlueHover;
+                    _btnUpdateAction.ForeColor = ThemeTokens.PrimaryButtonText;
+                    _btnUpdateAction.BorderWidth = 0f;
                     showActionButton = true;
                     _btnUpdateAction.Visible = true;
                     break;
                 case UpdateState.Error:
-                    _lblUpdateStatus.ForeColor = WarnRed;
+                    _lblUpdateStatus.ForeColor = ThemeTokens.PillLockText;
                     _lblUpdateStatus.Text = string.IsNullOrEmpty(snapshot.ErrorMessage)
                         ? UpdatePolicy.GetFriendlyErrorMessage(snapshot.ErrorKind)
                         : snapshot.ErrorMessage;
-                    if (_updateToolTip != null)
+                    if (_toolTip != null)
                     {
-                        _updateToolTip.SetToolTip(_lblUpdateStatus, _lblUpdateStatus.Text);
+                        _toolTip.SetToolTip(_lblUpdateStatus, _lblUpdateStatus.Text);
                     }
                     if (UpdatePolicy.ShouldShowWebFallbackButton(snapshot.ErrorKind))
                     {
                         _isActionButtonWebFallback = true;
                         _btnUpdateAction.Text = "網頁查看";
-                        _btnUpdateAction.BackColor = InputBgColor;
-                        _btnUpdateAction.ForeColor = TextPrimary;
-                        _btnUpdateAction.FlatAppearance.BorderColor = Color.FromArgb(72, 84, 108);
-                        _btnUpdateAction.FlatAppearance.BorderSize = 1;
+                        _btnUpdateAction.FillColor = ThemeTokens.SecondaryBtnBg;
+                        _btnUpdateAction.HoverColor = ThemeTokens.SecondaryBtnHover;
+                        _btnUpdateAction.ForeColor = ThemeTokens.TextPrimary;
+                        _btnUpdateAction.BorderColor = ThemeTokens.SecondaryBtnBorder;
+                        _btnUpdateAction.BorderWidth = 1f;
                         showActionButton = true;
                         _btnUpdateAction.Visible = true;
                     }
                     break;
                 case UpdateState.Idle:
                 default:
-                    _lblUpdateStatus.ForeColor = TextSecondary;
+                    _lblUpdateStatus.ForeColor = ThemeTokens.TextSecondary;
                     _lblUpdateStatus.Text = string.IsNullOrEmpty(snapshot.StatusMessage)
                         ? "目前版本：" + _currentVersionText
                         : snapshot.StatusMessage;
@@ -2155,7 +3181,7 @@ namespace SleepEnforcer
             {
                 _onRequestSnoozeUpdate();
             }
-            _lblUpdateStatus.ForeColor = TextSecondary;
+            _lblUpdateStatus.ForeColor = ThemeTokens.TextSecondary;
             _lblUpdateStatus.Text = "已設為 24 小時內不主動提醒，您仍可隨時點擊上方更新。";
         }
 
@@ -2170,7 +3196,7 @@ namespace SleepEnforcer
             {
                 _onRequestSkipUpdate();
             }
-            _lblUpdateStatus.ForeColor = TextSecondary;
+            _lblUpdateStatus.ForeColor = ThemeTokens.TextSecondary;
             _lblUpdateStatus.Text = "已略過此版本提醒；之後按「檢查更新」仍可安裝。";
         }
 

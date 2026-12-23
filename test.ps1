@@ -10,6 +10,7 @@ if (-not (Test-Path $cscPath)) {
 $testExe = Join-Path $projectRoot "tests\SleepEnforcerTests.exe"
 $updateTestExe = Join-Path $projectRoot "tests\UpdateTests.exe"
 $syncTestExe = Join-Path $projectRoot "tests\SyncAndQrTests.exe"
+$uiTestExe = Join-Path $projectRoot "tests\UiOffscreenRenderTests.exe"
 $sources = @(
     (Join-Path $projectRoot "src\ReminderMode.cs")
     (Join-Path $projectRoot "src\UpdateModels.cs")
@@ -61,6 +62,32 @@ $syncSources = @(
     (Join-Path $projectRoot "tests\SyncAndQrTests.cs")
 )
 
+$uiSources = @(
+    (Join-Path $projectRoot "src\AssemblyInfo.cs")
+    (Join-Path $projectRoot "src\ReminderMode.cs")
+    (Join-Path $projectRoot "src\UpdateModels.cs")
+    (Join-Path $projectRoot "src\UpdatePolicy.cs")
+    (Join-Path $projectRoot "src\SchedulePolicy.cs")
+    (Join-Path $projectRoot "src\WorkSchedulePolicy.cs")
+    (Join-Path $projectRoot "src\AppSettings.cs")
+    (Join-Path $projectRoot "src\SleepMelodySynthesizer.cs")
+    (Join-Path $projectRoot "src\WindowsSleepMelodyPlayer.cs")
+    (Join-Path $projectRoot "src\SedentaryBreakStateMachine.cs")
+    (Join-Path $projectRoot "src\HoldToUnlockTracker.cs")
+    (Join-Path $projectRoot "src\DisplayLayoutHelper.cs")
+    (Join-Path $projectRoot "src\NativeMethods.cs")
+    (Join-Path $projectRoot "src\SyncModels.cs")
+    (Join-Path $projectRoot "src\SyncCrypto.cs")
+    (Join-Path $projectRoot "src\SyncProtocol.cs")
+    (Join-Path $projectRoot "src\QrCodeEncoder.cs")
+    (Join-Path $projectRoot "src\ThemeTokens.cs")
+    (Join-Path $projectRoot "src\FloatingCareBannerForm.cs")
+    (Join-Path $projectRoot "src\LockOverlayForm.cs")
+    (Join-Path $projectRoot "src\SedentaryBreakOverlayForm.cs")
+    (Join-Path $projectRoot "src\SettingsForm.cs")
+    (Join-Path $projectRoot "tests\UiOffscreenRenderTests.cs")
+)
+
 $commonArgs = @(
     "/nologo"
     "/utf8output"
@@ -78,6 +105,7 @@ $commonArgs = @(
 $argsList = $commonArgs + @("/out:$testExe") + $sources
 $updateArgsList = $commonArgs + @("/out:$updateTestExe") + $updateSources
 $syncArgsList = $commonArgs + @("/out:$syncTestExe") + $syncSources
+$uiArgsList = $commonArgs + @("/out:$uiTestExe") + $uiSources
 
 Write-Host "Compiling unit tests..."
 & $cscPath @argsList
@@ -95,6 +123,12 @@ Write-Host "Compiling sync and QR unit tests..."
 & $cscPath @syncArgsList
 if ($LASTEXITCODE -ne 0) {
     throw "Sync and QR test compilation failed with exit code $LASTEXITCODE"
+}
+
+Write-Host "Compiling UI offscreen render tests..."
+& $cscPath @uiArgsList
+if ($LASTEXITCODE -ne 0) {
+    throw "UI offscreen render test compilation failed with exit code $LASTEXITCODE"
 }
 
 try {
@@ -117,6 +151,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Sync and QR unit tests failed with exit code $LASTEXITCODE"
     }
+
+    Write-Host ""
+    Write-Host "Running UI offscreen render tests..."
+    & $uiTestExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "UI offscreen render tests failed with exit code $LASTEXITCODE"
+    }
 }
 finally {
     if (Test-Path $testExe) {
@@ -127,5 +168,8 @@ finally {
     }
     if (Test-Path $syncTestExe) {
         Remove-Item $syncTestExe -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $uiTestExe) {
+        Remove-Item $uiTestExe -Force -ErrorAction SilentlyContinue
     }
 }
