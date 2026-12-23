@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 深色護眼啟動主題，避免開啟 App 瞬間閃白 -->
+    <!-- 午夜藍黑啟動主題（BgMidnight），避免開啟 App 瞬間閃白或跳色 -->
     <style name="Theme.SleepEnforcer" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0B0D11</item>
-        <item name="android:colorBackground">#0B0D11</item>
+        <item name="android:windowBackground">#0B0F1A</item>
+        <item name="android:colorBackground">#0B0F1A</item>
     </style>
 
     <!-- 鎖屏專用純黑底色主題（OLED 省電護眼） -->

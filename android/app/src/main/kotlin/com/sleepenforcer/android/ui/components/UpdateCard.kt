@@ -70,20 +70,21 @@ fun UpdateAvailableBannerChip(
 
     AnimatedVisibility(visible = isVisible, modifier = modifier.fillMaxWidth()) {
         val isReady = snapshot.state == UpdateState.ReadyToInstall
-        val accentColor = if (isReady) SleepColors.Emerald else SleepColors.Indigo
-        val containerColor = if (isReady) SleepColors.EmeraldContainer else SleepColors.IndigoContainer
+        val accentColor = if (isReady) SleepColors.PillActiveText else SleepColors.IceBlueLight
+        val containerColor = if (isReady) SleepColors.PillActiveBg else SleepColors.PillInfoBg
+        val borderColor = if (isReady) SleepColors.PillActiveBorder else SleepColors.PillInfoBorder
         val bannerText = if (isReady) {
-            "新版本 $versionTag 已就緒・點此安裝"
+            "\u2713 新版本 $versionTag 已就緒 · 點此安裝"
         } else {
-            "發現新版本 $versionTag・點此更新"
+            "\u2605 發現新版本 $versionTag · 點此更新"
         }
 
         Surface(
             onClick = onClick,
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(12.dp),
             color = containerColor,
-            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f))
+            border = BorderStroke(1.dp, borderColor)
         ) {
             Row(
                 modifier = Modifier
@@ -127,21 +128,21 @@ fun UpdateCard(
     modifier: Modifier = Modifier
 ) {
     val cardBorderColor = when (snapshot.state) {
-        UpdateState.ReadyToInstall -> SleepColors.Emerald.copy(alpha = 0.45f)
-        UpdateState.UpdateAvailable -> SleepColors.Indigo.copy(alpha = 0.45f)
+        UpdateState.ReadyToInstall -> SleepColors.PillActiveBorder
+        UpdateState.UpdateAvailable -> SleepColors.CardBorderAccent
         else -> SleepColors.CardBorder
     }
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
         border = BorderStroke(1.dp, cardBorderColor)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp)
+                .padding(18.dp)
         ) {
             // 標題列：「版本與更新」+ 目前版本膠囊
             Row(
@@ -156,18 +157,13 @@ fun UpdateCard(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = SleepColors.InputSurface,
-                    border = BorderStroke(1.dp, SleepColors.CardBorder)
-                ) {
-                    Text(
-                        text = "v${snapshot.currentVersionName}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = SleepColors.TextSecondary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                }
+                SemanticPill(
+                    text = "v${snapshot.currentVersionName}",
+                    bgColor = SleepColors.InputSurface,
+                    borderColor = SleepColors.CardBorder,
+                    textColor = SleepColors.IceBlueLight,
+                    monospace = true
+                )
             }
 
             Spacer(modifier = Modifier.height(14.dp))

@@ -10,65 +10,102 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * SleepEnforcer 深色低藍光護眼設計色票（對齊 design.md §6.1）。
+ * SleepEnforcer 午夜質感統一設計色票（對標 design.md §3.1 與 BarneyDevSocial 參考圖）。
+ * 保留既有語意別名常數以確保零破壞相容。
  */
 object SleepColors {
-    val Background = Color(0xFF0B0D11)
-    val CardSurface = Color(0xFF161A22)
-    val CardBorder = Color(0xFF262C38)
-    val InputSurface = Color(0xFF1E2430)
+    // 核心背景層次
+    val BgMidnight = Color(0xFF0B0F1A)
+    val BgAmbientIndigo = Color(0xFF0F1426)
+    val BgLockPure = Color(0xFF000000)
+    val BgLockCard = Color(0xFF070A12)
 
-    val TextPrimary = Color(0xFFF2F4F8)
-    val TextSecondary = Color(0xFF9BA4B5)
-    val TextMuted = Color(0xFF6B7280)
+    // 卡片與輸入框層次
+    val CardSurface = Color(0xFF13192B)
+    val CardElevated = Color(0xFF171E38)
+    val InputSurface = Color(0xFF0C1120)
+    val CardBorder = Color(0xFF232D47)
+    val CardBorderAccent = Color(0xFF384375)
+    val Divider = Color(0xFF1E273E)
 
-    val Emerald = Color(0xFF4CC38A)
-    val EmeraldContainer = Color(0x244CC38A)
+    // 雙主色（冰藍 ＋ 薰衣草紫）
+    val IceBlue = Color(0xFF38BDF8)
+    val IceBlueLight = Color(0xFF7DD3FC)
+    val Lavender = Color(0xFF818CF8)
+    val LavenderLight = Color(0xFFA5B4FC)
 
-    val Indigo = Color(0xFF6382FF)
-    val IndigoContainer = Color(0x286382FF)
+    // 文字層級
+    val TextPrimary = Color(0xFFF8FAFC)
+    val TextSecondary = Color(0xFF94A3B8)
+    val TextMuted = Color(0xFF64748B)
 
-    val Amber = Color(0xFFFFC450)
-    val AmberContainer = Color(0x26FFC450)
+    // 語意狀態膠囊（Pill）
+    val PillActiveBg = Color(0xFF0E2922)
+    val PillActiveBorder = Color(0xFF1B4D3E)
+    val PillActiveText = Color(0xFF4ADE80)
+
+    val PillLockBg = Color(0xFF2D141C)
+    val PillLockBorder = Color(0xFF5A2433)
+    val PillLockText = Color(0xFFFB7185)
+
+    val PillWarnBg = Color(0xFF2A200E)
+    val PillWarnBorder = Color(0xFF5C4518)
+    val PillWarnText = Color(0xFFFBBF24)
+
+    val PillInfoBg = Color(0xFF1B2240)
+    val PillInfoBorder = Color(0xFF2D3860)
+    val PillInfoText = Color(0xFFA5B4FC)
+
+    // 左豎條摘要卡（對標 ig-card-2 底部）
+    val CalloutBg = Color(0xFF0F1C2C)
+    val CalloutBorder = Color(0xFF1E3550)
+    val CalloutStripe = Color(0xFF38BDF8)
+
+    // 向下相容別名
+    val Background = BgMidnight
+    val Emerald = PillActiveText
+    val EmeraldContainer = PillActiveBg
+    val Indigo = IceBlue
+    val IndigoContainer = PillInfoBg
+    val Amber = PillWarnText
+    val AmberContainer = PillWarnBg
     val OnAmber = Color(0xFF1A1404)
-
-    val CoralRed = Color(0xFFF87171)
-    val CoralRedContainer = Color(0x26F87171)
-
-    val PureBlack = Color(0xFF000000)
-    val CountdownIvory = Color(0xFFFFF2D6)
+    val CoralRed = PillLockText
+    val CoralRedContainer = PillLockBg
+    val PureBlack = BgLockPure
+    val CountdownIvory = LavenderLight
 }
 
 private val SleepDarkColorScheme = darkColorScheme(
-    primary = SleepColors.Indigo,
-    onPrimary = Color(0xFF0A1024),
-    primaryContainer = SleepColors.IndigoContainer,
+    primary = SleepColors.IceBlue,
+    onPrimary = SleepColors.BgMidnight,
+    primaryContainer = SleepColors.PillInfoBg,
     onPrimaryContainer = SleepColors.TextPrimary,
-    secondary = SleepColors.Emerald,
-    onSecondary = Color(0xFF062114),
-    secondaryContainer = SleepColors.EmeraldContainer,
-    onSecondaryContainer = SleepColors.Emerald,
-    tertiary = SleepColors.Amber,
+    secondary = SleepColors.Lavender,
+    onSecondary = SleepColors.BgMidnight,
+    secondaryContainer = SleepColors.PillActiveBg,
+    onSecondaryContainer = SleepColors.PillActiveText,
+    tertiary = SleepColors.PillWarnText,
     onTertiary = SleepColors.OnAmber,
-    tertiaryContainer = SleepColors.AmberContainer,
-    onTertiaryContainer = SleepColors.Amber,
-    background = SleepColors.Background,
+    tertiaryContainer = SleepColors.PillWarnBg,
+    onTertiaryContainer = SleepColors.PillWarnText,
+    background = SleepColors.BgMidnight,
     onBackground = SleepColors.TextPrimary,
     surface = SleepColors.CardSurface,
     onSurface = SleepColors.TextPrimary,
     surfaceVariant = SleepColors.InputSurface,
     onSurfaceVariant = SleepColors.TextSecondary,
-    surfaceContainerLowest = SleepColors.Background,
+    surfaceContainerLowest = SleepColors.BgMidnight,
     surfaceContainerLow = SleepColors.CardSurface,
     surfaceContainer = SleepColors.CardSurface,
-    surfaceContainerHigh = SleepColors.InputSurface,
-    surfaceContainerHighest = Color(0xFF252C3A),
+    surfaceContainerHigh = SleepColors.CardElevated,
+    surfaceContainerHighest = SleepColors.PillInfoBg,
     outline = SleepColors.CardBorder,
-    outlineVariant = SleepColors.CardBorder,
-    error = SleepColors.CoralRed,
+    outlineVariant = SleepColors.Divider,
+    error = SleepColors.PillLockText,
     onError = Color(0xFF290909),
-    errorContainer = SleepColors.CoralRedContainer,
-    onErrorContainer = SleepColors.CoralRed
+    errorContainer = SleepColors.PillLockBg,
+    onErrorContainer = SleepColors.PillLockText
 )
 
 private val SleepTypography = Typography(
@@ -76,47 +113,55 @@ private val SleepTypography = Typography(
         fontSize = 22.sp,
         lineHeight = 28.sp,
         fontWeight = FontWeight.Bold,
+        fontFeatureSettings = "tnum",
         color = SleepColors.TextPrimary
     ),
     titleLarge = TextStyle(
         fontSize = 18.sp,
         lineHeight = 24.sp,
         fontWeight = FontWeight.Bold,
+        fontFeatureSettings = "tnum",
         color = SleepColors.TextPrimary
     ),
     titleMedium = TextStyle(
-        fontSize = 16.sp,
+        fontSize = 15.sp,
         lineHeight = 22.sp,
         fontWeight = FontWeight.SemiBold,
+        fontFeatureSettings = "tnum",
         color = SleepColors.TextPrimary
     ),
     bodyLarge = TextStyle(
         fontSize = 15.sp,
         lineHeight = 22.sp,
         fontWeight = FontWeight.Normal,
+        fontFeatureSettings = "tnum",
         color = SleepColors.TextPrimary
     ),
     bodyMedium = TextStyle(
         fontSize = 14.sp,
         lineHeight = 20.sp,
         fontWeight = FontWeight.Normal,
+        fontFeatureSettings = "tnum",
         color = SleepColors.TextSecondary
     ),
     bodySmall = TextStyle(
         fontSize = 12.sp,
         lineHeight = 18.sp,
         fontWeight = FontWeight.Normal,
+        fontFeatureSettings = "tnum",
         color = SleepColors.TextSecondary
     ),
     labelLarge = TextStyle(
         fontSize = 14.sp,
         lineHeight = 20.sp,
-        fontWeight = FontWeight.SemiBold
+        fontWeight = FontWeight.SemiBold,
+        fontFeatureSettings = "tnum"
     ),
     labelMedium = TextStyle(
         fontSize = 12.sp,
         lineHeight = 16.sp,
-        fontWeight = FontWeight.SemiBold
+        fontWeight = FontWeight.SemiBold,
+        fontFeatureSettings = "tnum"
     )
 )
 

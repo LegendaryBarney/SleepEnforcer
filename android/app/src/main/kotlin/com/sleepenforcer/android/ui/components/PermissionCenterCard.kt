@@ -68,14 +68,14 @@ fun PermissionCenterCard(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
         border = BorderStroke(1.dp, SleepColors.CardBorder)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp)
+                .padding(18.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -89,25 +89,18 @@ fun PermissionCenterCard(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = progressBadgeBg,
-                    border = BorderStroke(1.dp, progressBadgeColor.copy(alpha = 0.45f))
-                ) {
-                    Text(
-                        text = progressBadgeText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = progressBadgeColor,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
-                }
+                SemanticPill(
+                    text = progressBadgeText,
+                    bgColor = progressBadgeBg,
+                    borderColor = if (allRequiredReady) SleepColors.PillActiveBorder else SleepColors.PillWarnBorder,
+                    textColor = progressBadgeColor,
+                    showDot = true
+                )
             }
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "從系統設定頁返回後會自動刷新狀態・核心守護離線運作，僅在檢查更新時單向連線 GitHub",
+                text = "從系統設定頁返回後會自動刷新狀態 · 核心守護離線運作，更新與同步僅限核准邊界",
                 style = MaterialTheme.typography.bodySmall,
                 color = SleepColors.TextSecondary
             )
@@ -124,7 +117,7 @@ fun PermissionCenterCard(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
-            HorizontalDivider(color = SleepColors.CardBorder)
+            HorizontalDivider(color = SleepColors.Divider)
             Spacer(modifier = Modifier.height(8.dp))
 
             Row(

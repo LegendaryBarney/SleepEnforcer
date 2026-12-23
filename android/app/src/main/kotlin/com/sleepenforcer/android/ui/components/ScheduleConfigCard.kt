@@ -114,14 +114,14 @@ fun ScheduleConfigCard(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
         border = BorderStroke(1.dp, SleepColors.CardBorder)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp)
+                .padding(18.dp)
         ) {
             Text(
                 text = "睡眠排程設定",
@@ -210,10 +210,11 @@ fun ScheduleConfigCard(
                         Text(
                             text = formattedStartTime,
                             style = MaterialTheme.typography.headlineSmall.copy(
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                                 fontSize = 26.sp,
                                 fontFeatureSettings = "tnum"
                             ),
-                            color = SleepColors.TextPrimary
+                            color = SleepColors.IceBlueLight
                         )
                         Text(
                             text = "支援跨午夜排程（例：23:30 開始持續 90 分鐘）",
@@ -638,11 +639,25 @@ fun ScheduleConfigCard(
                 shape = RoundedCornerShape(12.dp)
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+            CalloutStrip(
+                text = when {
+                    draftSettings.preWarningMinutes <= 0 ->
+                        "\u25CF 已關閉睡前預警，鎖定時間到達時將直接進入全螢幕黑屏守護。"
+                    draftSettings.reminderMode == ReminderMode.AudioOnly ->
+                        "\u266A 睡前 ${draftSettings.preWarningMinutes} 分鐘與最後 1 分鐘播放舒眠旋律（不彈通知）。"
+                    draftSettings.reminderMode == ReminderMode.AudioAndNotification ->
+                        "\u266A 睡前 ${draftSettings.preWarningMinutes} 分鐘同時播放舒眠旋律並發送收尾通知。"
+                    else ->
+                        "\u25CF 睡前 ${draftSettings.preWarningMinutes} 分鐘僅發送系統通知（完全不出聲）。"
+                }
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             if (hasUnsavedChanges) {
                 Text(
-                    text = "有尚未儲存的排程變更",
+                    text = "\u25CF 有尚未儲存的排程變更",
                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                     color = SleepColors.Amber,
                     modifier = Modifier.padding(bottom = 8.dp)
@@ -656,10 +671,10 @@ fun ScheduleConfigCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = SleepColors.Indigo,
-                    contentColor = SleepColors.TextPrimary
+                    containerColor = SleepColors.IceBlue,
+                    contentColor = SleepColors.BgMidnight
                 )
             ) {
                 Text(
@@ -700,13 +715,13 @@ fun ScheduleConfigCard(
                         state = timePickerState,
                         colors = TimePickerDefaults.colors(
                             clockDialColor = SleepColors.InputSurface,
-                            clockDialSelectedContentColor = SleepColors.TextPrimary,
+                            clockDialSelectedContentColor = SleepColors.BgMidnight,
                             clockDialUnselectedContentColor = SleepColors.TextSecondary,
-                            selectorColor = SleepColors.Indigo,
+                            selectorColor = SleepColors.IceBlue,
                             containerColor = SleepColors.CardSurface,
-                            timeSelectorSelectedContainerColor = SleepColors.IndigoContainer,
+                            timeSelectorSelectedContainerColor = SleepColors.PillInfoBg,
                             timeSelectorUnselectedContainerColor = SleepColors.InputSurface,
-                            timeSelectorSelectedContentColor = SleepColors.TextPrimary,
+                            timeSelectorSelectedContentColor = SleepColors.IceBlueLight,
                             timeSelectorUnselectedContentColor = SleepColors.TextSecondary
                         )
                     )

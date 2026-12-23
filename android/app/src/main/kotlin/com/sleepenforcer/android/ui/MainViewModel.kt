@@ -8,13 +8,25 @@ import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.engine.TriggerSource
 import com.sleepenforcer.android.platform.PermissionItemStatus
 import com.sleepenforcer.android.platform.PermissionSnapshot
+import com.sleepenforcer.android.sync.SyncCoordinator
+import com.sleepenforcer.android.sync.SyncPairOutcome
+import com.sleepenforcer.android.sync.SyncStatusSnapshot
 import com.sleepenforcer.android.update.UpdateCoordinator
 import com.sleepenforcer.android.update.UpdateUiSnapshot
+import com.sleepenforcer.android.work.WorkGuardCoordinator
+import com.sleepenforcer.android.work.WorkSensorStatus
 import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepGuardState
 import com.sleepenforcer.domain.SleepSettings
+import com.sleepenforcer.domain.sync.QrPayloadParser
+import com.sleepenforcer.domain.sync.SyncFlags
+import com.sleepenforcer.domain.sync.SyncProtocol
 import com.sleepenforcer.domain.update.UpdateCheckResult
 import com.sleepenforcer.domain.update.UpdateState
+import com.sleepenforcer.domain.work.SedentaryPreset
+import com.sleepenforcer.domain.work.WorkGuardSettings
+import com.sleepenforcer.domain.work.WorkGuardSnapshot
+import com.sleepenforcer.domain.work.WorkGuardState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,7 +36,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.DayOfWeek
+import java.time.Duration
 import java.time.LocalDateTime
+
+/**
+ * 雙平台對稱 3 分頁：夜間守護 / 久坐護眼 / 裝置同步。
+ */
+enum class MainTab {
+    Night,
+    Work,
+    Sync
+}
 
 /**
  * 協調層介面抽象，讓 MainViewModel 與 Android Framework 解耦，可直接於純 JVM 單元測試完整互動流程。
@@ -149,7 +171,134 @@ private object NoOpUpdateGateway : UpdateGateway {
     override suspend fun setAutoCheckUpdates(enabled: Boolean) = Unit
 }
 
+/**
+ * 亮屏護眼／久坐守護協調層介面抽象，讓純 JVM 單元測試可直接注入 Fake。
+ */
+interface WorkGuardGateway {
+    val settingsFlow: Flow<WorkGuardSettings>
+    val snapshot: StateFlow<WorkGuardSnapshot>
+    val sensorStatus: StateFlow<WorkSensorStatus>
+    suspend fun saveSettings(settings: WorkGuardSettings): WorkGuardSettings
+    fun startEyeCarePreview(durationSeconds: Int = WorkGuardSettings.DEFAULT_EYE_CARE_PREVIEW_SECONDS): Boolean
+    fun startSedentaryBreakTest(durationSeconds: Int = WorkGuardSettings.DEFAULT_SEDENTARY_TEST_SECONDS): Boolean
+    fun refreshPermissionAndSensorState()
+}
+
+/**
+ * 實際執行期轉接至全域單例 WorkGuardCoordinator。
+ */
+class CoordinatorWorkGuardGateway(
+    private val coordinator: WorkGuardCoordinator
+) : WorkGuardGateway {
+    override val settingsFlow: Flow<WorkGuardSettings>
+        get() = coordinator.workSettingsFlow
+
+    override val snapshot: StateFlow<WorkGuardSnapshot>
+        get() = coordinator.snapshot
+
+    override val sensorStatus: StateFlow<WorkSensorStatus>
+        get() = coordinator.sensorStatus
+
+    override suspend fun saveSettings(settings: WorkGuardSettings): WorkGuardSettings =
+        coordinator.saveSettings(settings)
+
+    override fun startEyeCarePreview(durationSeconds: Int): Boolean =
+        coordinator.startEyeCarePreview(durationSeconds)
+
+    override fun startSedentaryBreakTest(durationSeconds: Int): Boolean =
+        coordinator.startSedentaryBreakTest(durationSeconds)
+
+    override fun refreshPermissionAndSensorState() =
+        coordinator.refreshPermissionAndSensorState()
+}
+
+private object NoOpWorkGuardGateway : WorkGuardGateway {
+    private val settings = MutableStateFlow(WorkGuardSettings())
+    override val settingsFlow: Flow<WorkGuardSettings> = settings
+    override val snapshot: StateFlow<WorkGuardSnapshot> = MutableStateFlow(defaultWorkGuardSnapshot())
+    override val sensorStatus: StateFlow<WorkSensorStatus> = MutableStateFlow(WorkSensorStatus())
+    override suspend fun saveSettings(settings: WorkGuardSettings): WorkGuardSettings = settings.sanitized()
+    override fun startEyeCarePreview(durationSeconds: Int): Boolean = false
+    override fun startSedentaryBreakTest(durationSeconds: Int): Boolean = false
+    override fun refreshPermissionAndSensorState() = Unit
+}
+
+/**
+ * 同區網加密同步協調層介面抽象，讓純 JVM 單元測試可直接注入 Fake。
+ */
+interface SyncGateway {
+    val statusSnapshot: StateFlow<SyncStatusSnapshot>
+    suspend fun pairByQrUri(uri: String): SyncPairOutcome
+    suspend fun pairByPin(ip: String, port: Int, pin6: String): SyncPairOutcome
+    suspend fun updateSyncFlags(flags: SyncFlags): SyncStatusSnapshot
+    suspend fun triggerImmediateSync(): SyncStatusSnapshot
+    suspend fun unpair(): SyncStatusSnapshot
+    fun setForegroundActive(active: Boolean)
+}
+
+/**
+ * 實際執行期轉接至全域單例 SyncCoordinator。
+ */
+class CoordinatorSyncGateway(
+    private val coordinator: SyncCoordinator
+) : SyncGateway {
+    override val statusSnapshot: StateFlow<SyncStatusSnapshot>
+        get() = coordinator.statusSnapshot
+
+    override suspend fun pairByQrUri(uri: String): SyncPairOutcome =
+        coordinator.pairByQrUri(uri)
+
+    override suspend fun pairByPin(ip: String, port: Int, pin6: String): SyncPairOutcome =
+        coordinator.pairByPin(ip, port, pin6)
+
+    override suspend fun updateSyncFlags(flags: SyncFlags): SyncStatusSnapshot =
+        coordinator.updateSyncFlags(flags)
+
+    override suspend fun triggerImmediateSync(): SyncStatusSnapshot =
+        coordinator.triggerImmediateSync()
+
+    override suspend fun unpair(): SyncStatusSnapshot =
+        coordinator.unpair()
+
+    override fun setForegroundActive(active: Boolean) =
+        coordinator.setForegroundActive(active)
+}
+
+private object NoOpSyncGateway : SyncGateway {
+    private val idle = MutableStateFlow(SyncStatusSnapshot())
+    override val statusSnapshot: StateFlow<SyncStatusSnapshot> = idle
+    override suspend fun pairByQrUri(uri: String): SyncPairOutcome =
+        SyncPairOutcome.Failure("尚未初始化同步服務")
+    override suspend fun pairByPin(ip: String, port: Int, pin6: String): SyncPairOutcome =
+        SyncPairOutcome.Failure("尚未初始化同步服務")
+    override suspend fun updateSyncFlags(flags: SyncFlags): SyncStatusSnapshot =
+        idle.value.copy(flags = flags)
+    override suspend fun triggerImmediateSync(): SyncStatusSnapshot = idle.value
+    override suspend fun unpair(): SyncStatusSnapshot = idle.value
+    override fun setForegroundActive(active: Boolean) = Unit
+}
+
+internal fun defaultWorkGuardSnapshot(): WorkGuardSnapshot = WorkGuardSnapshot(
+    state = WorkGuardState.Disabled,
+    previousState = WorkGuardState.Disabled,
+    phaseRemaining = Duration.ZERO,
+    timeUntilNextCycle = Duration.ZERO,
+    timeUntilNextSedentaryBreak = Duration.ZERO,
+    isNextCycleSedentaryBreak = false,
+    completedEyeCycles = 0,
+    sedentaryMultiplier = WorkGuardSettings.DEFAULT_SEDENTARY_MULTIPLIER,
+    sedentaryBreakMinutes = WorkGuardSettings.DEFAULT_SEDENTARY_BREAK_MINUTES,
+    isScreenOffResting = false,
+    isPreBreakBannerDismissed = false,
+    isAllDayEyeCareOnlyMode = false,
+    isRecentlyResetByRemote = false,
+    remoteResetStatusText = null,
+    shouldEmitEyeCareStartEvent = false,
+    shouldEmitPreBreakWarningEvent = false
+)
+
 data class MainUiState(
+    val selectedTab: MainTab = MainTab.Night,
     val savedSettings: SleepSettings = SleepSettings(),
     val draftSettings: SleepSettings = SleepSettings(),
     val durationInputText: String = SleepSettings.DEFAULT_DURATION_MINUTES.toString(),
@@ -180,7 +329,21 @@ data class MainUiState(
     val isMelodyPreviewPlaying: Boolean = false,
     val updateSnapshot: UpdateUiSnapshot = UpdateUiSnapshot(),
     val showInstallPermissionDialog: Boolean = false,
-    val scrollToUpdateSectionNonce: Long = 0L
+    val scrollToUpdateSectionNonce: Long = 0L,
+    val workSavedSettings: WorkGuardSettings = WorkGuardSettings(),
+    val workDraftSettings: WorkGuardSettings = WorkGuardSettings(),
+    val workHasUnsavedChanges: Boolean = false,
+    val workIsSaving: Boolean = false,
+    val workSnapshot: WorkGuardSnapshot = defaultWorkGuardSnapshot(),
+    val workSensorStatus: WorkSensorStatus = WorkSensorStatus(),
+    val syncSnapshot: SyncStatusSnapshot = SyncStatusSnapshot(),
+    val syncIsPairing: Boolean = false,
+    val syncIsSyncing: Boolean = false,
+    val showQrScannerDialog: Boolean = false,
+    val syncManualIpInput: String = "",
+    val syncManualPortInput: String = SyncProtocol.DEFAULT_TCP_PORT.toString(),
+    val syncManualPinInput: String = "",
+    val syncPairErrorMessage: String? = null
 ) {
     /**
      * 當輸入欄空白或數值超出 5～480 分鐘合法範圍時為 true，提供即時友善提示。
@@ -209,11 +372,17 @@ class MainViewModel(
     private val gateway: SleepEngineGateway,
     private val nowProvider: () -> LocalDateTime = { LocalDateTime.now() },
     private val startClockTicker: Boolean = true,
-    updateGateway: UpdateGateway? = null
+    updateGateway: UpdateGateway? = null,
+    workGuardGateway: WorkGuardGateway? = null,
+    syncGateway: SyncGateway? = null
 ) : ViewModel() {
 
     private val effectiveUpdateGateway: UpdateGateway = updateGateway ?: NoOpUpdateGateway
+    private val effectiveWorkGateway: WorkGuardGateway = workGuardGateway ?: NoOpWorkGuardGateway
+    private val effectiveSyncGateway: SyncGateway = syncGateway ?: NoOpSyncGateway
+
     private var hasInitializedSettings: Boolean = false
+    private var hasInitializedWorkSettings: Boolean = false
     private var lastShownTestCompletedEventId: Long = 0L
 
     private val _uiState = MutableStateFlow(
@@ -222,7 +391,10 @@ class MainViewModel(
             permissionSnapshot = gateway.currentPermissionSnapshot(),
             nowLocal = nowProvider(),
             isMelodyPreviewPlaying = gateway.isMelodyPreviewPlaying.value,
-            updateSnapshot = effectiveUpdateGateway.snapshot.value
+            updateSnapshot = effectiveUpdateGateway.snapshot.value,
+            workSnapshot = effectiveWorkGateway.snapshot.value,
+            workSensorStatus = effectiveWorkGateway.sensorStatus.value,
+            syncSnapshot = effectiveSyncGateway.statusSnapshot.value
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -232,6 +404,10 @@ class MainViewModel(
         observeRuntimeSnapshot()
         observeMelodyPreview()
         observeUpdateSnapshot()
+        observeWorkSettings()
+        observeWorkSnapshot()
+        observeWorkSensorStatus()
+        observeSyncSnapshot()
         if (startClockTicker) {
             startClockUpdates()
         }
@@ -243,6 +419,53 @@ class MainViewModel(
                 _uiState.update { current ->
                     current.copy(updateSnapshot = snapshot)
                 }
+            }
+        }
+    }
+
+    private fun observeWorkSettings() {
+        viewModelScope.launch {
+            effectiveWorkGateway.settingsFlow.collect { loaded ->
+                val clean = loaded.sanitized()
+                _uiState.update { current ->
+                    if (!hasInitializedWorkSettings || !current.workHasUnsavedChanges) {
+                        hasInitializedWorkSettings = true
+                        current.copy(
+                            workSavedSettings = clean,
+                            workDraftSettings = clean,
+                            workHasUnsavedChanges = false
+                        )
+                    } else {
+                        current.copy(
+                            workSavedSettings = clean,
+                            workHasUnsavedChanges = current.workDraftSettings != clean
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeWorkSnapshot() {
+        viewModelScope.launch {
+            effectiveWorkGateway.snapshot.collect { snap ->
+                _uiState.update { it.copy(workSnapshot = snap) }
+            }
+        }
+    }
+
+    private fun observeWorkSensorStatus() {
+        viewModelScope.launch {
+            effectiveWorkGateway.sensorStatus.collect { status ->
+                _uiState.update { it.copy(workSensorStatus = status) }
+            }
+        }
+    }
+
+    private fun observeSyncSnapshot() {
+        viewModelScope.launch {
+            effectiveSyncGateway.statusSnapshot.collect { snap ->
+                _uiState.update { it.copy(syncSnapshot = snap) }
             }
         }
     }
@@ -317,6 +540,10 @@ class MainViewModel(
         }
     }
 
+    fun onSelectTab(tab: MainTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
     fun tickClock() {
         _uiState.update { it.copy(nowLocal = nowProvider()) }
     }
@@ -334,10 +561,13 @@ class MainViewModel(
                 missingPermissions = if (keepMissingDialog) updatedMissing else emptyList()
             )
         }
+        effectiveWorkGateway.refreshPermissionAndSensorState()
         viewModelScope.launch {
             gateway.evaluateNow(TriggerSource.MANUAL_REFRESH)
         }
     }
+
+    // region 夜間守護設定
 
     fun onScheduleEnabledChanged(enabled: Boolean) {
         updateDraft { it.copy(scheduleEnabled = enabled) }
@@ -581,6 +811,325 @@ class MainViewModel(
         }
     }
 
+    // endregion
+
+    // region 久坐護眼設定
+
+    fun onWorkEnabledChanged(enabled: Boolean) {
+        updateWorkDraft { it.copy(enabled = enabled) }
+    }
+
+    fun onWorkAllDayEyeCareChanged(enabled: Boolean) {
+        updateWorkDraft { it.copy(allDayEyeCare = enabled) }
+    }
+
+    fun onWorkStartTimeChanged(hour: Int, minute: Int) {
+        val safeHour = hour.coerceIn(0, 23)
+        val safeMinute = minute.coerceIn(0, 59)
+        updateWorkDraft { it.copy(workStartHour = safeHour, workStartMinute = safeMinute) }
+    }
+
+    fun onWorkEndTimeChanged(hour: Int, minute: Int) {
+        val safeHour = hour.coerceIn(0, 23)
+        val safeMinute = minute.coerceIn(0, 59)
+        updateWorkDraft { it.copy(workEndHour = safeHour, workEndMinute = safeMinute) }
+    }
+
+    fun onWorkDayToggled(day: DayOfWeek) {
+        updateWorkDraft { current ->
+            val nextDays = if (day in current.workDays) {
+                current.workDays - day
+            } else {
+                current.workDays + day
+            }
+            current.copy(workDays = nextDays)
+        }
+    }
+
+    fun onWorkSelectWeekdays() {
+        updateWorkDraft { it.copy(workDays = SleepSettings.WEEKDAYS) }
+    }
+
+    fun onWorkSelectEveryDay() {
+        updateWorkDraft { it.copy(workDays = SleepSettings.EVERY_DAY) }
+    }
+
+    fun onWorkPresetSelected(preset: SedentaryPreset) {
+        updateWorkDraft { it.applyPreset(preset) }
+    }
+
+    fun onWorkEyeIntervalChanged(minutes: Int) {
+        val clamped = minutes.coerceIn(
+            WorkGuardSettings.MIN_EYE_INTERVAL_MINUTES,
+            WorkGuardSettings.MAX_EYE_INTERVAL_MINUTES
+        )
+        updateWorkDraft { it.copy(eyeIntervalMinutes = clamped) }
+    }
+
+    fun onWorkEyeDurationChanged(seconds: Int) {
+        val clamped = seconds.coerceIn(
+            WorkGuardSettings.MIN_EYE_DURATION_SECONDS,
+            WorkGuardSettings.MAX_EYE_DURATION_SECONDS
+        )
+        updateWorkDraft { it.copy(eyeDurationSeconds = clamped) }
+    }
+
+    fun onWorkSedentaryMultiplierChanged(multiplier: Int) {
+        val clamped = multiplier.coerceIn(
+            WorkGuardSettings.MIN_SEDENTARY_MULTIPLIER,
+            WorkGuardSettings.MAX_SEDENTARY_MULTIPLIER
+        )
+        updateWorkDraft { it.copy(sedentaryMultiplier = clamped) }
+    }
+
+    fun onWorkSedentaryBreakMinutesChanged(minutes: Int) {
+        val clamped = minutes.coerceIn(
+            WorkGuardSettings.MIN_SEDENTARY_BREAK_MINUTES,
+            WorkGuardSettings.MAX_SEDENTARY_BREAK_MINUTES
+        )
+        updateWorkDraft { it.copy(sedentaryBreakMinutes = clamped) }
+    }
+
+    fun onWorkStepDetectionChanged(enabled: Boolean) {
+        updateWorkDraft { it.copy(stepDetectionEnabled = enabled) }
+    }
+
+    fun onWorkStepThresholdChanged(threshold: Int) {
+        val clamped = threshold.coerceIn(
+            WorkGuardSettings.MIN_STEP_THRESHOLD,
+            WorkGuardSettings.MAX_STEP_THRESHOLD
+        )
+        updateWorkDraft { it.copy(stepThreshold = clamped) }
+    }
+
+    fun onWorkLocationMoveChanged(enabled: Boolean) {
+        updateWorkDraft { it.copy(locationMoveEnabled = enabled) }
+    }
+
+    fun saveWorkDraftSettings() {
+        val clean = _uiState.value.workDraftSettings.sanitized()
+        _uiState.update { it.copy(workIsSaving = true) }
+        viewModelScope.launch {
+            val saved = effectiveWorkGateway.saveSettings(clean).sanitized()
+            hasInitializedWorkSettings = true
+            _uiState.update { current ->
+                current.copy(
+                    workSavedSettings = saved,
+                    workDraftSettings = saved,
+                    workHasUnsavedChanges = false,
+                    workIsSaving = false,
+                    snackbarMessage = MSG_WORK_SETTINGS_SAVED
+                )
+            }
+        }
+    }
+
+    fun onPreviewEyeCareBanner() {
+        val started = effectiveWorkGateway.startEyeCarePreview()
+        _uiState.update { current ->
+            current.copy(
+                snackbarMessage = if (started) {
+                    MSG_EYE_PREVIEW_STARTED
+                } else {
+                    MSG_WORK_BLOCKED_BY_NIGHT_LOCK
+                }
+            )
+        }
+    }
+
+    fun onStartSedentaryBreakTest() {
+        val started = effectiveWorkGateway.startSedentaryBreakTest()
+        if (!started) {
+            _uiState.update { current ->
+                current.copy(snackbarMessage = MSG_WORK_BLOCKED_BY_NIGHT_LOCK)
+            }
+        }
+    }
+
+    fun onRefreshWorkSensors() {
+        effectiveWorkGateway.refreshPermissionAndSensorState()
+    }
+
+    // endregion
+
+    // region 裝置同步
+
+    fun onSyncNightFlagChanged(enabled: Boolean) {
+        updateSyncFlags { it.copy(night = enabled) }
+    }
+
+    fun onSyncAudioFlagChanged(enabled: Boolean) {
+        updateSyncFlags { it.copy(audio = enabled) }
+    }
+
+    fun onSyncWorkFlagChanged(enabled: Boolean) {
+        updateSyncFlags { it.copy(work = enabled) }
+    }
+
+    fun onSyncActivityFlagChanged(enabled: Boolean) {
+        updateSyncFlags { it.copy(activity = enabled) }
+    }
+
+    private fun updateSyncFlags(transform: (SyncFlags) -> SyncFlags) {
+        val nextFlags = transform(_uiState.value.syncSnapshot.flags)
+        _uiState.update { current ->
+            current.copy(syncSnapshot = current.syncSnapshot.copy(flags = nextFlags))
+        }
+        viewModelScope.launch {
+            val updated = effectiveSyncGateway.updateSyncFlags(nextFlags)
+            _uiState.update { it.copy(syncSnapshot = updated) }
+        }
+    }
+
+    fun onOpenQrScanner() {
+        _uiState.update {
+            it.copy(
+                showQrScannerDialog = true,
+                syncPairErrorMessage = null
+            )
+        }
+    }
+
+    fun onDismissQrScanner() {
+        _uiState.update { it.copy(showQrScannerDialog = false) }
+    }
+
+    fun onQrCodeScanned(uri: String) {
+        _uiState.update {
+            it.copy(
+                showQrScannerDialog = false,
+                syncIsPairing = true,
+                syncPairErrorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val outcome = effectiveSyncGateway.pairByQrUri(uri)
+            handlePairOutcome(outcome)
+        }
+    }
+
+    fun onManualIpChanged(text: String) {
+        val filtered = text.filter { it in '0'..'9' || it == '.' }.take(15)
+        _uiState.update {
+            it.copy(
+                syncManualIpInput = filtered,
+                syncPairErrorMessage = null
+            )
+        }
+    }
+
+    fun onManualPortChanged(text: String) {
+        val filtered = text.filter { it in '0'..'9' }.take(5)
+        _uiState.update {
+            it.copy(
+                syncManualPortInput = filtered,
+                syncPairErrorMessage = null
+            )
+        }
+    }
+
+    fun onManualPinChanged(text: String) {
+        val filtered = text.filter { it in '0'..'9' || it == ' ' || it == '-' }.take(8)
+        _uiState.update {
+            it.copy(
+                syncManualPinInput = filtered,
+                syncPairErrorMessage = null
+            )
+        }
+    }
+
+    fun onPairByPinClick() {
+        val state = _uiState.value
+        val ip = state.syncManualIpInput.trim()
+        val port = state.syncManualPortInput.toIntOrNull()
+        val normalizedPin = QrPayloadParser.normalizePin6(state.syncManualPinInput)
+        if (ip.isEmpty()) {
+            _uiState.update { it.copy(syncPairErrorMessage = "請輸入電腦區網 IP 位址（例如 192.168.1.10）") }
+            return
+        }
+        if (port == null || port !in SyncProtocol.MIN_TCP_PORT..SyncProtocol.MAX_TCP_PORT) {
+            _uiState.update { it.copy(syncPairErrorMessage = "請輸入有效的 TCP 埠號（1024–65535）") }
+            return
+        }
+        if (normalizedPin == null) {
+            _uiState.update { it.copy(syncPairErrorMessage = "請輸入電腦畫面上的 6 位數配對碼") }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                syncIsPairing = true,
+                syncPairErrorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val outcome = effectiveSyncGateway.pairByPin(ip, port, normalizedPin)
+            handlePairOutcome(outcome)
+        }
+    }
+
+    private fun handlePairOutcome(outcome: SyncPairOutcome) {
+        when (outcome) {
+            is SyncPairOutcome.Success -> {
+                _uiState.update {
+                    it.copy(
+                        syncIsPairing = false,
+                        syncPairErrorMessage = null,
+                        syncManualPinInput = "",
+                        snackbarMessage = "已與「${outcome.peerDeviceName}」完成加密配對"
+                    )
+                }
+            }
+
+            is SyncPairOutcome.Failure -> {
+                _uiState.update {
+                    it.copy(
+                        syncIsPairing = false,
+                        syncPairErrorMessage = outcome.message,
+                        snackbarMessage = outcome.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun onTriggerImmediateSync() {
+        _uiState.update { it.copy(syncIsSyncing = true) }
+        viewModelScope.launch {
+            val updated = effectiveSyncGateway.triggerImmediateSync()
+            _uiState.update {
+                it.copy(
+                    syncSnapshot = updated,
+                    syncIsSyncing = false,
+                    snackbarMessage = updated.lastErrorMessage ?: MSG_SYNC_COMPLETED
+                )
+            }
+        }
+    }
+
+    fun onUnpairClick() {
+        viewModelScope.launch {
+            val updated = effectiveSyncGateway.unpair()
+            _uiState.update {
+                it.copy(
+                    syncSnapshot = updated,
+                    syncPairErrorMessage = null,
+                    snackbarMessage = MSG_SYNC_UNPAIRED
+                )
+            }
+        }
+    }
+
+    fun onSyncForegroundChanged(active: Boolean) {
+        effectiveSyncGateway.setForegroundActive(active)
+    }
+
+    // endregion
+
+    fun showSnackbar(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
     fun consumeSnackbarMessage() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
@@ -690,6 +1239,16 @@ class MainViewModel(
         }
     }
 
+    private fun updateWorkDraft(transform: (WorkGuardSettings) -> WorkGuardSettings) {
+        _uiState.update { current ->
+            val updatedDraft = transform(current.workDraftSettings)
+            current.copy(
+                workDraftSettings = updatedDraft,
+                workHasUnsavedChanges = updatedDraft != current.workSavedSettings
+            )
+        }
+    }
+
     private fun computeHasUnsavedChanges(
         saved: SleepSettings,
         draft: SleepSettings,
@@ -703,21 +1262,30 @@ class MainViewModel(
         private const val MAX_DURATION_DIGITS = 4
 
         const val MSG_SETTINGS_SAVED = "排程已儲存並更新提醒"
+        const val MSG_WORK_SETTINGS_SAVED = "護眼與久坐設定已儲存"
+        const val MSG_EYE_PREVIEW_STARTED = "已啟動護眼提示條預覽（將於螢幕底部顯示 10 秒）"
+        const val MSG_WORK_BLOCKED_BY_NIGHT_LOCK = "目前處於正式夜間睡眠鎖定期間，暫停護眼與久坐預覽"
         const val MSG_CANNOT_TEST_DURING_SCHEDULED_LOCK =
             "目前正處於正式睡眠鎖定時段中，無法啟動測試模式"
         const val MSG_MELODY_PREVIEW_BLOCKED_IN_CALL =
             "目前正在通話或來電中，暫停播放試聽音樂"
+        const val MSG_SYNC_COMPLETED = "已完成同步狀態交換"
+        const val MSG_SYNC_UNPAIRED = "已解除裝置配對"
 
         fun factory(
             coordinator: SleepEngineCoordinator,
-            updateCoordinator: UpdateCoordinator? = null
+            updateCoordinator: UpdateCoordinator? = null,
+            workGuardCoordinator: WorkGuardCoordinator? = null,
+            syncCoordinator: SyncCoordinator? = null
         ): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     return MainViewModel(
                         gateway = CoordinatorSleepEngineGateway(coordinator),
-                        updateGateway = updateCoordinator?.let { CoordinatorUpdateGateway(it) }
+                        updateGateway = updateCoordinator?.let { CoordinatorUpdateGateway(it) },
+                        workGuardGateway = workGuardCoordinator?.let { CoordinatorWorkGuardGateway(it) },
+                        syncGateway = syncCoordinator?.let { CoordinatorSyncGateway(it) }
                     ) as T
                 }
             }

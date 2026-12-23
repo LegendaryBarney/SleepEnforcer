@@ -46,28 +46,38 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.platform.NotificationHelper
 import com.sleepenforcer.android.platform.PermissionId
+import com.sleepenforcer.android.sync.SyncCoordinator
+import com.sleepenforcer.android.ui.components.DeviceSyncTab
 import com.sleepenforcer.android.ui.components.InstallPermissionGuideDialog
 import com.sleepenforcer.android.ui.components.MissingPermissionsDialog
 import com.sleepenforcer.android.ui.components.PermissionCenterCard
+import com.sleepenforcer.android.ui.components.QrScannerDialog
 import com.sleepenforcer.android.ui.components.SafeTestCard
 import com.sleepenforcer.android.ui.components.ScheduleConfigCard
+import com.sleepenforcer.android.ui.components.SegmentedTabBar
 import com.sleepenforcer.android.ui.components.StatusHeroCard
 import com.sleepenforcer.android.ui.components.TestCompletedDialog
 import com.sleepenforcer.android.ui.components.TestConfirmDialog
 import com.sleepenforcer.android.ui.components.UpdateAvailableBannerChip
 import com.sleepenforcer.android.ui.components.UpdateCard
+import com.sleepenforcer.android.ui.components.WorkGuardTab
 import com.sleepenforcer.android.ui.theme.SleepColors
 import com.sleepenforcer.android.ui.theme.SleepEnforcerTheme
 import com.sleepenforcer.android.update.ApkInstaller
 import com.sleepenforcer.android.update.UpdateCoordinator
+import com.sleepenforcer.android.work.WorkGuardCoordinator
 import com.sleepenforcer.domain.ReminderMode
+import com.sleepenforcer.domain.work.SedentaryPreset
 import kotlinx.coroutines.launch
+import java.time.DayOfWeek
 
 /**
  * SleepEnforcer Android 主設定與權限檢核畫面。
  * - 遵守 Android 16/17 強制 Edge-to-Edge（enableEdgeToEdge + WindowInsets.safeDrawing）。
  * - 遵守 Android 17 大螢幕／摺疊機自適應（寬度上限 600dp 置中、不鎖螢幕方向）。
- * - 每次 ON_RESUME 自動刷新系統權限狀態與排程狀態。
+ * - 對稱 3 分頁：`☾ 夜間守護` ｜ `☀ 久坐護眼` ｜ `⇄ 裝置同步`，底部共用 `UpdateCard`。
+ * - 選配權限（CAMERA / ACTIVITY_RECOGNITION / ACCESS_COARSE_LOCATION）僅在使用者主動點擊開啟時申請，
+ *   拒權立即優雅降級並提示友善訊息，絕不閃退。
  */
 class MainActivity : ComponentActivity() {
 
@@ -79,8 +89,21 @@ class MainActivity : ComponentActivity() {
         UpdateCoordinator.getInstance(applicationContext)
     }
 
+    private val workGuardCoordinator: WorkGuardCoordinator by lazy {
+        WorkGuardCoordinator.getInstance(applicationContext)
+    }
+
+    private val syncCoordinator: SyncCoordinator by lazy {
+        SyncCoordinator.getInstance(applicationContext)
+    }
+
     private val viewModel: MainViewModel by viewModels {
-        MainViewModel.factory(coordinator, updateCoordinator)
+        MainViewModel.factory(
+            coordinator = coordinator,
+            updateCoordinator = updateCoordinator,
+            workGuardCoordinator = workGuardCoordinator,
+            syncCoordinator = syncCoordinator
+        )
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -88,11 +111,46 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         viewModel.refreshPermissionsAndState()
         if (!granted) {
-            // 若遭使用者拒絕或系統不再彈窗，安全降級導向系統通知設定頁
             coordinator.permissionChecker.openPermissionSettings(
                 hostContext = this,
                 id = PermissionId.NOTIFICATION
             )
+        }
+    }
+
+    private val activityRecognitionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.onWorkStepDetectionChanged(true)
+            viewModel.onRefreshWorkSensors()
+        } else {
+            viewModel.onWorkStepDetectionChanged(false)
+            viewModel.onRefreshWorkSensors()
+            viewModel.showSnackbar("未授權「身體活動」，已維持關閉計步偵測（不影響其他守護功能）")
+        }
+    }
+
+    private val coarseLocationLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.onWorkLocationMoveChanged(true)
+            viewModel.onRefreshWorkSensors()
+        } else {
+            viewModel.onWorkLocationMoveChanged(false)
+            viewModel.onRefreshWorkSensors()
+            viewModel.showSnackbar("未授權「約略位置」，已維持關閉定位移動偵測（可正常改用計步偵測）")
+        }
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.onOpenQrScanner()
+        } else {
+            viewModel.showSnackbar("未授權相機權限，請改用下方「手動輸入 6 位數配對碼」完成配對")
         }
     }
 
@@ -113,14 +171,18 @@ class MainActivity : ComponentActivity() {
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                     viewModel.refreshPermissionsAndState()
                     viewModel.onResumeRefreshUpdatePermission()
+                    viewModel.onRefreshWorkSensors()
+                    viewModel.onSyncForegroundChanged(true)
                 }
 
                 LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
                     viewModel.onStopMelodyPreview()
+                    viewModel.onSyncForegroundChanged(false)
                 }
 
                 MainScreen(
                     uiState = uiState,
+                    onSelectTab = viewModel::onSelectTab,
                     onRequestPermission = ::handlePermissionRequest,
                     onScheduleEnabledChanged = viewModel::onScheduleEnabledChanged,
                     onStartTimeChanged = viewModel::onStartTimeChanged,
@@ -142,6 +204,37 @@ class MainActivity : ComponentActivity() {
                     onDismissTestConfirmDialog = viewModel::onDismissTestConfirmDialog,
                     onConfirmStartTest = viewModel::onConfirmStartTest,
                     onDismissTestCompletedDialog = viewModel::onDismissTestCompletedDialog,
+                    onWorkEnabledChanged = viewModel::onWorkEnabledChanged,
+                    onWorkAllDayEyeCareChanged = viewModel::onWorkAllDayEyeCareChanged,
+                    onWorkStartTimeChanged = viewModel::onWorkStartTimeChanged,
+                    onWorkEndTimeChanged = viewModel::onWorkEndTimeChanged,
+                    onWorkDayToggled = viewModel::onWorkDayToggled,
+                    onWorkSelectWeekdays = viewModel::onWorkSelectWeekdays,
+                    onWorkSelectEveryDay = viewModel::onWorkSelectEveryDay,
+                    onWorkPresetSelected = viewModel::onWorkPresetSelected,
+                    onWorkEyeIntervalChanged = viewModel::onWorkEyeIntervalChanged,
+                    onWorkEyeDurationChanged = viewModel::onWorkEyeDurationChanged,
+                    onWorkSedentaryMultiplierChanged = viewModel::onWorkSedentaryMultiplierChanged,
+                    onWorkSedentaryBreakMinutesChanged = viewModel::onWorkSedentaryBreakMinutesChanged,
+                    onWorkStepDetectionToggleRequested = ::handleStepDetectionToggle,
+                    onWorkStepThresholdChanged = viewModel::onWorkStepThresholdChanged,
+                    onWorkLocationMoveToggleRequested = ::handleLocationMoveToggle,
+                    onWorkSaveClick = viewModel::saveWorkDraftSettings,
+                    onPreviewEyeCareClick = viewModel::onPreviewEyeCareBanner,
+                    onTestSedentaryBreakClick = viewModel::onStartSedentaryBreakTest,
+                    onScanQrClick = ::handleScanQrClick,
+                    onQrCodeScanned = viewModel::onQrCodeScanned,
+                    onDismissQrScanner = viewModel::onDismissQrScanner,
+                    onManualIpChanged = viewModel::onManualIpChanged,
+                    onManualPortChanged = viewModel::onManualPortChanged,
+                    onManualPinChanged = viewModel::onManualPinChanged,
+                    onPairByPinClick = viewModel::onPairByPinClick,
+                    onTriggerImmediateSync = viewModel::onTriggerImmediateSync,
+                    onUnpairClick = viewModel::onUnpairClick,
+                    onSyncNightFlagChanged = viewModel::onSyncNightFlagChanged,
+                    onSyncAudioFlagChanged = viewModel::onSyncAudioFlagChanged,
+                    onSyncWorkFlagChanged = viewModel::onSyncWorkFlagChanged,
+                    onSyncActivityFlagChanged = viewModel::onSyncActivityFlagChanged,
                     onConsumeSnackbar = viewModel::consumeSnackbarMessage,
                     onAutoCheckUpdatesChanged = viewModel::onAutoCheckUpdatesChanged,
                     onCheckForUpdatesClick = viewModel::onCheckForUpdatesClick,
@@ -181,6 +274,40 @@ class MainActivity : ComponentActivity() {
             id = id
         )
     }
+
+    private fun handleStepDetectionToggle(enabled: Boolean) {
+        if (!enabled) {
+            viewModel.onWorkStepDetectionChanged(false)
+            return
+        }
+        if (coordinator.permissionChecker.isActivityRecognitionGranted()) {
+            viewModel.onWorkStepDetectionChanged(true)
+            viewModel.onRefreshWorkSensors()
+        } else {
+            activityRecognitionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+        }
+    }
+
+    private fun handleLocationMoveToggle(enabled: Boolean) {
+        if (!enabled) {
+            viewModel.onWorkLocationMoveChanged(false)
+            return
+        }
+        if (coordinator.permissionChecker.isCoarseLocationGranted()) {
+            viewModel.onWorkLocationMoveChanged(true)
+            viewModel.onRefreshWorkSensors()
+        } else {
+            coarseLocationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+    }
+
+    private fun handleScanQrClick() {
+        if (coordinator.permissionChecker.isCameraPermissionGranted()) {
+            viewModel.onOpenQrScanner()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 }
 
 @Composable
@@ -191,7 +318,7 @@ fun MainScreen(
     onStartTimeChanged: (hour: Int, minute: Int) -> Unit,
     onDurationPresetSelected: (Int) -> Unit,
     onDurationInputChanged: (String) -> Unit,
-    onDayToggled: (java.time.DayOfWeek) -> Unit,
+    onDayToggled: (DayOfWeek) -> Unit,
     onSelectEveryDay: () -> Unit,
     onSelectWeekdays: () -> Unit,
     onPreWarningSelected: (Int) -> Unit,
@@ -208,6 +335,38 @@ fun MainScreen(
     onConfirmStartTest: () -> Unit,
     onDismissTestCompletedDialog: () -> Unit,
     onConsumeSnackbar: () -> Unit,
+    onSelectTab: (MainTab) -> Unit = {},
+    onWorkEnabledChanged: (Boolean) -> Unit = {},
+    onWorkAllDayEyeCareChanged: (Boolean) -> Unit = {},
+    onWorkStartTimeChanged: (hour: Int, minute: Int) -> Unit = { _, _ -> },
+    onWorkEndTimeChanged: (hour: Int, minute: Int) -> Unit = { _, _ -> },
+    onWorkDayToggled: (DayOfWeek) -> Unit = {},
+    onWorkSelectWeekdays: () -> Unit = {},
+    onWorkSelectEveryDay: () -> Unit = {},
+    onWorkPresetSelected: (SedentaryPreset) -> Unit = {},
+    onWorkEyeIntervalChanged: (Int) -> Unit = {},
+    onWorkEyeDurationChanged: (Int) -> Unit = {},
+    onWorkSedentaryMultiplierChanged: (Int) -> Unit = {},
+    onWorkSedentaryBreakMinutesChanged: (Int) -> Unit = {},
+    onWorkStepDetectionToggleRequested: (Boolean) -> Unit = {},
+    onWorkStepThresholdChanged: (Int) -> Unit = {},
+    onWorkLocationMoveToggleRequested: (Boolean) -> Unit = {},
+    onWorkSaveClick: () -> Unit = {},
+    onPreviewEyeCareClick: () -> Unit = {},
+    onTestSedentaryBreakClick: () -> Unit = {},
+    onScanQrClick: () -> Unit = {},
+    onQrCodeScanned: (String) -> Unit = {},
+    onDismissQrScanner: () -> Unit = {},
+    onManualIpChanged: (String) -> Unit = {},
+    onManualPortChanged: (String) -> Unit = {},
+    onManualPinChanged: (String) -> Unit = {},
+    onPairByPinClick: () -> Unit = {},
+    onTriggerImmediateSync: () -> Unit = {},
+    onUnpairClick: () -> Unit = {},
+    onSyncNightFlagChanged: (Boolean) -> Unit = {},
+    onSyncAudioFlagChanged: (Boolean) -> Unit = {},
+    onSyncWorkFlagChanged: (Boolean) -> Unit = {},
+    onSyncActivityFlagChanged: (Boolean) -> Unit = {},
     onAutoCheckUpdatesChanged: (Boolean) -> Unit = {},
     onCheckForUpdatesClick: () -> Unit = {},
     onStartOrInstallUpdateClick: () -> Unit = {},
@@ -236,6 +395,7 @@ fun MainScreen(
         onConsumeSnackbar()
     }
 
+    // 無論目前停留於哪一個分頁，點擊更新通知皆會捲動至底部共用 UpdateCard
     LaunchedEffect(uiState.scrollToUpdateSectionNonce) {
         if (uiState.scrollToUpdateSectionNonce > 0L) {
             withFrameNanos { }
@@ -246,15 +406,15 @@ fun MainScreen(
     }
 
     Scaffold(
-        containerColor = SleepColors.Background,
+        containerColor = SleepColors.BgMidnight,
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState) { data ->
                 Snackbar(
                     snackbarData = data,
-                    containerColor = SleepColors.CardSurface,
+                    containerColor = SleepColors.CardElevated,
                     contentColor = SleepColors.TextPrimary,
-                    actionColor = SleepColors.Emerald
+                    actionColor = SleepColors.IceBlueLight
                 )
             }
         }
@@ -270,8 +430,8 @@ fun MainScreen(
                     .widthIn(max = 600.dp)
                     .fillMaxWidth()
                     .verticalScroll(scrollState)
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 StatusHeroCard(
                     runtimeSnapshot = uiState.runtimeSnapshot,
@@ -285,39 +445,99 @@ fun MainScreen(
                     onClick = scrollToUpdateCard
                 )
 
-                PermissionCenterCard(
-                    permissionSnapshot = uiState.permissionSnapshot,
-                    onRequestPermission = onRequestPermission
+                SegmentedTabBar(
+                    selectedTab = uiState.selectedTab,
+                    onSelectTab = onSelectTab
                 )
 
-                ScheduleConfigCard(
-                    draftSettings = uiState.draftSettings,
-                    durationInputText = uiState.durationInputText,
-                    isDurationOutOfRange = uiState.isDurationInputOutOfRange,
-                    hasUnsavedChanges = uiState.hasUnsavedChanges,
-                    isSaving = uiState.isSaving,
-                    isMelodyPreviewPlaying = uiState.isMelodyPreviewPlaying,
-                    onScheduleEnabledChanged = onScheduleEnabledChanged,
-                    onStartTimeChanged = onStartTimeChanged,
-                    onDurationPresetSelected = onDurationPresetSelected,
-                    onDurationInputChanged = onDurationInputChanged,
-                    onDayToggled = onDayToggled,
-                    onSelectEveryDay = onSelectEveryDay,
-                    onSelectWeekdays = onSelectWeekdays,
-                    onPreWarningSelected = onPreWarningSelected,
-                    onReminderModeSelected = onReminderModeSelected,
-                    onMusicVolumeChanged = onMusicVolumeChanged,
-                    onAutoMuteOnLockChanged = onAutoMuteOnLockChanged,
-                    onToggleMelodyPreview = onToggleMelodyPreview,
-                    onReminderMessageChanged = onReminderMessageChanged,
-                    onSaveClick = onSaveClick
-                )
+                when (uiState.selectedTab) {
+                    MainTab.Night -> {
+                        PermissionCenterCard(
+                            permissionSnapshot = uiState.permissionSnapshot,
+                            onRequestPermission = onRequestPermission
+                        )
 
-                SafeTestCard(
-                    selectedTestSeconds = uiState.selectedTestSeconds,
-                    onSelectTestSeconds = onSelectTestSeconds,
-                    onRequestRunTest = onRequestRunTest
-                )
+                        ScheduleConfigCard(
+                            draftSettings = uiState.draftSettings,
+                            durationInputText = uiState.durationInputText,
+                            isDurationOutOfRange = uiState.isDurationInputOutOfRange,
+                            hasUnsavedChanges = uiState.hasUnsavedChanges,
+                            isSaving = uiState.isSaving,
+                            isMelodyPreviewPlaying = uiState.isMelodyPreviewPlaying,
+                            onScheduleEnabledChanged = onScheduleEnabledChanged,
+                            onStartTimeChanged = onStartTimeChanged,
+                            onDurationPresetSelected = onDurationPresetSelected,
+                            onDurationInputChanged = onDurationInputChanged,
+                            onDayToggled = onDayToggled,
+                            onSelectEveryDay = onSelectEveryDay,
+                            onSelectWeekdays = onSelectWeekdays,
+                            onPreWarningSelected = onPreWarningSelected,
+                            onReminderModeSelected = onReminderModeSelected,
+                            onMusicVolumeChanged = onMusicVolumeChanged,
+                            onAutoMuteOnLockChanged = onAutoMuteOnLockChanged,
+                            onToggleMelodyPreview = onToggleMelodyPreview,
+                            onReminderMessageChanged = onReminderMessageChanged,
+                            onSaveClick = onSaveClick
+                        )
+
+                        SafeTestCard(
+                            selectedTestSeconds = uiState.selectedTestSeconds,
+                            onSelectTestSeconds = onSelectTestSeconds,
+                            onRequestRunTest = onRequestRunTest
+                        )
+                    }
+
+                    MainTab.Work -> {
+                        WorkGuardTab(
+                            draftSettings = uiState.workDraftSettings,
+                            hasUnsavedChanges = uiState.workHasUnsavedChanges,
+                            isSaving = uiState.workIsSaving,
+                            workSnapshot = uiState.workSnapshot,
+                            sensorStatus = uiState.workSensorStatus,
+                            onWorkEnabledChanged = onWorkEnabledChanged,
+                            onAllDayEyeCareChanged = onWorkAllDayEyeCareChanged,
+                            onWorkStartTimeChanged = onWorkStartTimeChanged,
+                            onWorkEndTimeChanged = onWorkEndTimeChanged,
+                            onWorkDayToggled = onWorkDayToggled,
+                            onSelectWeekdays = onWorkSelectWeekdays,
+                            onSelectEveryDay = onWorkSelectEveryDay,
+                            onPresetSelected = onWorkPresetSelected,
+                            onEyeIntervalChanged = onWorkEyeIntervalChanged,
+                            onEyeDurationChanged = onWorkEyeDurationChanged,
+                            onSedentaryMultiplierChanged = onWorkSedentaryMultiplierChanged,
+                            onSedentaryBreakMinutesChanged = onWorkSedentaryBreakMinutesChanged,
+                            onStepDetectionToggleRequested = onWorkStepDetectionToggleRequested,
+                            onStepThresholdChanged = onWorkStepThresholdChanged,
+                            onLocationMoveToggleRequested = onWorkLocationMoveToggleRequested,
+                            onSaveClick = onWorkSaveClick,
+                            onPreviewEyeCareClick = onPreviewEyeCareClick,
+                            onTestSedentaryBreakClick = onTestSedentaryBreakClick
+                        )
+                    }
+
+                    MainTab.Sync -> {
+                        DeviceSyncTab(
+                            syncSnapshot = uiState.syncSnapshot,
+                            isPairing = uiState.syncIsPairing,
+                            isSyncing = uiState.syncIsSyncing,
+                            manualIpInput = uiState.syncManualIpInput,
+                            manualPortInput = uiState.syncManualPortInput,
+                            manualPinInput = uiState.syncManualPinInput,
+                            pairErrorMessage = uiState.syncPairErrorMessage,
+                            onScanQrClick = onScanQrClick,
+                            onManualIpChanged = onManualIpChanged,
+                            onManualPortChanged = onManualPortChanged,
+                            onManualPinChanged = onManualPinChanged,
+                            onPairByPinClick = onPairByPinClick,
+                            onTriggerImmediateSync = onTriggerImmediateSync,
+                            onUnpairClick = onUnpairClick,
+                            onSyncNightFlagChanged = onSyncNightFlagChanged,
+                            onSyncAudioFlagChanged = onSyncAudioFlagChanged,
+                            onSyncWorkFlagChanged = onSyncWorkFlagChanged,
+                            onSyncActivityFlagChanged = onSyncActivityFlagChanged
+                        )
+                    }
+                }
 
                 UpdateCard(
                     snapshot = uiState.updateSnapshot,
@@ -336,6 +556,14 @@ fun MainScreen(
                 Spacer(modifier = Modifier.height(12.dp))
             }
         }
+    }
+
+    if (uiState.showQrScannerDialog) {
+        QrScannerDialog(
+            onValidQrScanned = onQrCodeScanned,
+            onDismiss = onDismissQrScanner,
+            onSwitchToManualPin = onDismissQrScanner
+        )
     }
 
     if (uiState.showMissingPermissionDialog) {

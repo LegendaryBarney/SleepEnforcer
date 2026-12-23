@@ -71,10 +71,12 @@ class OverlayShieldController(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var rootView: ShieldRootFrameLayout? = null
-    private var testBadgeView: TextView? = null
+    private var statusBadgeView: TextView? = null
+    private var statusBadgeBg: GradientDrawable? = null
     private var headlineView: TextView? = null
     private var countdownView: TextView? = null
     private var subtitleView: TextView? = null
+    private var badgeStrokePx: Int = 1
 
     @Volatile
     private var isAttached: Boolean = false
@@ -124,7 +126,8 @@ class OverlayShieldController(
             }
             isAttached = false
             rootView = null
-            testBadgeView = null
+            statusBadgeView = null
+            statusBadgeBg = null
             headlineView = null
             countdownView = null
             subtitleView = null
@@ -163,7 +166,18 @@ class OverlayShieldController(
     }
 
     private fun bindModelInternal(model: OverlayDisplayModel) {
-        testBadgeView?.visibility = if (model.isTestMode) View.VISIBLE else View.GONE
+        val bgColor = if (model.isTestMode) PILL_WARN_BG else PILL_LOCK_BG
+        val borderColor = if (model.isTestMode) PILL_WARN_BORDER else PILL_LOCK_BORDER
+        val textColor = if (model.isTestMode) PILL_WARN_TEXT else PILL_LOCK_TEXT
+        val label = if (model.isTestMode) LABEL_TEST else LABEL_LOCKED
+
+        statusBadgeBg?.setColor(bgColor)
+        statusBadgeBg?.setStroke(badgeStrokePx, borderColor)
+        statusBadgeView?.apply {
+            text = label
+            setTextColor(textColor)
+            visibility = View.VISIBLE
+        }
         headlineView?.text = model.headline
         countdownView?.text = model.countdownHms
         subtitleView?.text = model.subtitle
@@ -172,6 +186,7 @@ class OverlayShieldController(
     private fun buildShieldView(): ShieldRootFrameLayout {
         val density = windowContext.resources.displayMetrics.density
         fun dp(value: Int): Int = (value * density).toInt()
+        badgeStrokePx = dp(1).coerceAtLeast(1)
 
         val root = ShieldRootFrameLayout(windowContext).apply {
             setBackgroundColor(Color.BLACK)
@@ -204,19 +219,19 @@ class OverlayShieldController(
         }
 
         val badgeBackground = GradientDrawable().apply {
-            setColor("#2BFFC450".toColorInt())
-            setStroke(dp(1), "#FFC450".toColorInt())
+            setColor(PILL_LOCK_BG)
+            setStroke(badgeStrokePx, PILL_LOCK_BORDER)
             cornerRadius = dp(999).toFloat()
         }
         val badge = TextView(windowContext).apply {
-            text = "【測試霸屏中】倒數結束將自動歸還控制權"
-            setTextColor("#FFC450".toColorInt())
+            text = LABEL_LOCKED
+            setTextColor(PILL_LOCK_TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             background = badgeBackground
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(16), dp(7), dp(16), dp(7))
             gravity = Gravity.CENTER
-            visibility = View.GONE
+            visibility = View.VISIBLE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -226,9 +241,24 @@ class OverlayShieldController(
         }
 
         val headline = TextView(windowContext).apply {
-            setTextColor("#F2F4F8".toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
+            setTextColor(TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(22)
+            }
+        }
+
+        val countdown = TextView(windowContext).apply {
+            setTextColor(LAVENDER_LIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 56f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            maxLines = 1
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -238,22 +268,8 @@ class OverlayShieldController(
             }
         }
 
-        val countdown = TextView(windowContext).apply {
-            setTextColor("#FFF2D6".toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 54f)
-            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            fontFeatureSettings = "tnum"
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(18)
-            }
-        }
-
         val subtitle = TextView(windowContext).apply {
-            setTextColor("#9BA4B5".toColorInt())
+            setTextColor(TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
@@ -266,7 +282,7 @@ class OverlayShieldController(
 
         val safetyHint = TextView(windowContext).apply {
             text = "來電、緊急撥號與系統鬧鐘可正常使用"
-            setTextColor("#6B7280".toColorInt())
+            setTextColor(TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
@@ -282,7 +298,8 @@ class OverlayShieldController(
         contentColumn.addView(safetyHint)
         root.addView(contentColumn)
 
-        testBadgeView = badge
+        statusBadgeView = badge
+        statusBadgeBg = badgeBackground
         headlineView = headline
         countdownView = countdown
         subtitleView = subtitle
@@ -307,5 +324,20 @@ class OverlayShieldController(
             }
             return super.dispatchKeyEvent(event)
         }
+    }
+
+    companion object {
+        private const val LABEL_LOCKED = "● 霸屏鎖定中"
+        private const val LABEL_TEST = "● 測試模式 · 倒數結束自動還原"
+        private val PILL_LOCK_BG = "#2D141C".toColorInt()
+        private val PILL_LOCK_BORDER = "#5A2433".toColorInt()
+        private val PILL_LOCK_TEXT = "#FB7185".toColorInt()
+        private val PILL_WARN_BG = "#2A200E".toColorInt()
+        private val PILL_WARN_BORDER = "#5C4518".toColorInt()
+        private val PILL_WARN_TEXT = "#FBBF24".toColorInt()
+        private val TEXT_PRIMARY = "#F8FAFC".toColorInt()
+        private val TEXT_SECONDARY = "#94A3B8".toColorInt()
+        private val TEXT_MUTED = "#64748B".toColorInt()
+        private val LAVENDER_LIGHT = "#A5B4FC".toColorInt()
     }
 }

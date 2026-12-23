@@ -8,22 +8,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,6 +35,7 @@ import java.util.Locale
 private data class HeroStatusDisplay(
     val badgeText: String,
     val badgeBg: Color,
+    val badgeBorder: Color,
     val badgeTextColor: Color,
     val windowText: String,
     val countdownHeadline: String,
@@ -46,7 +43,8 @@ private data class HeroStatusDisplay(
 )
 
 /**
- * 守護狀態總覽卡：呈現目前鎖定狀態膠囊、預計鎖定時段與距離下次鎖定即時倒數。
+ * 精簡午夜質感狀態總覽卡（對標 design.md §3.3 D 與 ig-card-1.png）：
+ * 品牌膠囊 `● SleepEnforcer` ＋ 語意狀態膠囊 ＋ 預計時段與等寬倒數。
  */
 @Composable
 fun StatusHeroCard(
@@ -65,101 +63,78 @@ fun StatusHeroCard(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
-        border = BorderStroke(1.dp, SleepColors.CardBorder)
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = SleepColors.CardElevated),
+        border = BorderStroke(1.dp, SleepColors.CardBorderAccent)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp)
+                .padding(horizontal = 18.dp, vertical = 16.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = SleepColors.IndigoContainer,
-                        border = BorderStroke(1.dp, SleepColors.Indigo.copy(alpha = 0.4f))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = SleepColors.Indigo,
-                            modifier = Modifier
-                                .padding(8.dp)
-                                .size(20.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = "SleepEnforcer",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = SleepColors.TextPrimary
-                        )
-                        Text(
-                            text = "強制睡眠守護",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SleepColors.TextSecondary
-                        )
-                    }
-                }
+                SemanticPill(
+                    text = "SLEEPENFORCER",
+                    bgColor = SleepColors.PillInfoBg,
+                    borderColor = SleepColors.PillInfoBorder,
+                    textColor = SleepColors.IceBlueLight,
+                    showDot = true
+                )
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = display.badgeBg,
-                    border = BorderStroke(1.dp, display.badgeTextColor.copy(alpha = 0.45f))
-                ) {
-                    Text(
-                        text = display.badgeText,
-                        color = display.badgeTextColor,
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
-                }
+                SemanticPill(
+                    text = display.badgeText,
+                    bgColor = display.badgeBg,
+                    borderColor = display.badgeBorder,
+                    textColor = display.badgeTextColor,
+                    showDot = true
+                )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider(color = SleepColors.CardBorder)
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Text(
-                text = "預計鎖定時段",
-                style = MaterialTheme.typography.bodySmall,
-                color = SleepColors.TextSecondary
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = display.windowText,
-                style = MaterialTheme.typography.headlineSmall.copy(
-                    fontFeatureSettings = "tnum",
-                    fontSize = 21.sp
-                ),
-                color = SleepColors.TextPrimary
-            )
-
             Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = SleepColors.Divider)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "全天候健康守護",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SleepColors.TextPrimary
+                )
+                Text(
+                    text = display.windowText,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
+                        fontSize = 14.sp
+                    ),
+                    color = SleepColors.IceBlueLight
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
 
             Text(
                 text = display.countdownHeadline,
                 style = MaterialTheme.typography.titleMedium.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    fontFeatureSettings = "tnum"
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
+                    fontSize = 15.sp
                 ),
                 color = display.badgeTextColor
             )
 
             if (!display.detailHint.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = display.detailHint,
                     style = MaterialTheme.typography.bodySmall,
@@ -169,20 +144,13 @@ fun StatusHeroCard(
 
             if (hasUnsavedChanges && !runtimeSnapshot.isLocked) {
                 Spacer(modifier = Modifier.height(10.dp))
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = SleepColors.AmberContainer,
-                    border = BorderStroke(1.dp, SleepColors.Amber.copy(alpha = 0.35f))
-                ) {
-                    Text(
-                        text = "以上為目前草稿之即時預覽，請點擊下方「儲存排程設定」以套用生效",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SleepColors.Amber,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
-                }
+                CalloutStrip(
+                    text = "以上為目前草稿之即時預覽，請點擊「儲存排程設定」以套用生效。",
+                    stripeColor = SleepColors.PillWarnText,
+                    bgColor = SleepColors.PillWarnBg,
+                    borderColor = SleepColors.PillWarnBorder,
+                    textColor = SleepColors.PillWarnText
+                )
             }
         }
     }
@@ -198,9 +166,10 @@ private fun computeHeroStatus(
         is SleepGuardState.TestLock -> {
             HeroStatusDisplay(
                 badgeText = "測試霸屏中",
-                badgeBg = SleepColors.AmberContainer,
-                badgeTextColor = SleepColors.Amber,
-                windowText = "${state.settings.formatWindowRange()}（共 ${state.settings.durationMinutes} 分鐘）",
+                badgeBg = SleepColors.PillWarnBg,
+                badgeBorder = SleepColors.PillWarnBorder,
+                badgeTextColor = SleepColors.PillWarnText,
+                windowText = state.settings.formatWindowRange(),
                 countdownHeadline = "測試倒數剩餘：${CountdownFormatter.formatHms(state.remaining)}",
                 detailHint = "倒數結束將立即歸還手機操作控制權"
             )
@@ -208,10 +177,11 @@ private fun computeHeroStatus(
 
         is SleepGuardState.ScheduledLock -> {
             HeroStatusDisplay(
-                badgeText = "鎖定守護中",
-                badgeBg = SleepColors.IndigoContainer,
-                badgeTextColor = SleepColors.Indigo,
-                windowText = "${state.settings.formatWindowRange()}（共 ${state.settings.durationMinutes} 分鐘）",
+                badgeText = "霸屏鎖定中",
+                badgeBg = SleepColors.PillLockBg,
+                badgeBorder = SleepColors.PillLockBorder,
+                badgeTextColor = SleepColors.PillLockText,
+                windowText = state.settings.formatWindowRange(),
                 countdownHeadline = "距離結束尚餘：${CountdownFormatter.formatHms(state.remaining)}",
                 detailHint = "來電、緊急撥號與系統鬧鐘不受阻擋"
             )
@@ -219,28 +189,30 @@ private fun computeHeroStatus(
 
         else -> {
             val clean = previewSettings.sanitized()
-            val windowText = "${clean.formatWindowRange()}（共 ${clean.durationMinutes} 分鐘）"
+            val windowText = clean.formatWindowRange()
 
             when {
                 !clean.scheduleEnabled -> {
                     HeroStatusDisplay(
                         badgeText = "排程已暫停",
-                        badgeBg = SleepColors.CoralRedContainer,
-                        badgeTextColor = SleepColors.CoralRed,
+                        badgeBg = SleepColors.PillLockBg,
+                        badgeBorder = SleepColors.PillLockBorder,
+                        badgeTextColor = SleepColors.PillLockText,
                         windowText = windowText,
-                        countdownHeadline = "排程已暫停，不會自動觸發睡眠鎖定",
-                        detailHint = "開啟下方「排程總開關」即可恢復自動守護"
+                        countdownHeadline = "夜間排程已暫停，不會自動觸發睡眠鎖定",
+                        detailHint = "開啟「夜間守護」內的排程總開關即可恢復"
                     )
                 }
 
                 clean.enabledDays.isEmpty() -> {
                     HeroStatusDisplay(
                         badgeText = "未勾選星期",
-                        badgeBg = SleepColors.AmberContainer,
-                        badgeTextColor = SleepColors.Amber,
+                        badgeBg = SleepColors.PillWarnBg,
+                        badgeBorder = SleepColors.PillWarnBorder,
+                        badgeTextColor = SleepColors.PillWarnText,
                         windowText = windowText,
                         countdownHeadline = "尚未勾選任何星期，排程不會自動觸發",
-                        detailHint = "請於下方至少選擇一天啟用星期"
+                        detailHint = "請於「夜間守護」至少選擇一天啟用星期"
                     )
                 }
 
@@ -249,9 +221,10 @@ private fun computeHeroStatus(
                     if (policy.isWithinLockWindow(nowLocal)) {
                         val remaining = policy.getRemainingLockDuration(nowLocal)
                         HeroStatusDisplay(
-                            badgeText = if (hasUnsavedChanges) "待命中" else "鎖定守護中",
-                            badgeBg = SleepColors.IndigoContainer,
-                            badgeTextColor = SleepColors.Indigo,
+                            badgeText = if (hasUnsavedChanges) "待命中" else "霸屏鎖定中",
+                            badgeBg = if (hasUnsavedChanges) SleepColors.PillInfoBg else SleepColors.PillLockBg,
+                            badgeBorder = if (hasUnsavedChanges) SleepColors.PillInfoBorder else SleepColors.PillLockBorder,
+                            badgeTextColor = if (hasUnsavedChanges) SleepColors.IceBlueLight else SleepColors.PillLockText,
                             windowText = windowText,
                             countdownHeadline = if (hasUnsavedChanges) {
                                 "儲存後將立即進入鎖定（剩餘約 ${CountdownFormatter.formatUntilNext(remaining)}）"
@@ -277,16 +250,17 @@ private fun computeHeroStatus(
                                 target.minute
                             )
                             val warningNote = if (clean.preWarningMinutes > 0) {
-                                "・鎖定前 ${clean.preWarningMinutes} 分鐘及最後 1 分鐘提醒"
+                                " · 前 ${clean.preWarningMinutes} 分鐘及最後 1 分鐘提醒"
                             } else {
-                                "・睡前預警已關閉"
+                                " · 睡前預警已關閉"
                             }
-                            "下次啟動：$dayLabel $timeStr$warningNote"
+                            "下次啟動：$dayLabel $timeStr（共 ${clean.durationMinutes} 分鐘）$warningNote"
                         }
                         HeroStatusDisplay(
                             badgeText = "待命中",
-                            badgeBg = SleepColors.EmeraldContainer,
-                            badgeTextColor = SleepColors.Emerald,
+                            badgeBg = SleepColors.PillActiveBg,
+                            badgeBorder = SleepColors.PillActiveBorder,
+                            badgeTextColor = SleepColors.PillActiveText,
                             windowText = windowText,
                             countdownHeadline = untilText,
                             detailHint = nextHint

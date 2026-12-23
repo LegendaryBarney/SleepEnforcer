@@ -55,20 +55,33 @@ fun SafeTestCard(
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
-        border = BorderStroke(1.dp, SleepColors.Amber.copy(alpha = 0.35f))
+        border = BorderStroke(1.dp, SleepColors.PillWarnBorder)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp)
+                .padding(18.dp)
         ) {
-            Text(
-                text = "安全一鍵測試霸屏",
-                style = MaterialTheme.typography.titleLarge,
-                color = SleepColors.TextPrimary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "安全一鍵測試霸屏",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = SleepColors.TextPrimary
+                )
+                SemanticPill(
+                    text = "自動還原",
+                    bgColor = SleepColors.PillWarnBg,
+                    borderColor = SleepColors.PillWarnBorder,
+                    textColor = SleepColors.PillWarnText,
+                    showDot = true
+                )
+            }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = "免等半夜，立即驗證黑屏鎖定、防切出與倒數自動歸還（若已開啟鎖屏自動靜音，將一併驗證暫時靜音媒體聲道並於結束後自動恢復原音量，來電與鬧鐘完全不受影響）",
@@ -97,14 +110,23 @@ fun SafeTestCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            CalloutStrip(
+                text = "測試模式絕不會觸發同步 LockAlign 影響電腦，請安心驗證黑屏覆蓋與自動還原。",
+                stripeColor = SleepColors.PillWarnText,
+                bgColor = SleepColors.PillWarnBg,
+                borderColor = SleepColors.PillWarnBorder,
+                textColor = SleepColors.TextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             Button(
                 onClick = onRequestRunTest,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp),
-                shape = RoundedCornerShape(14.dp),
+                    .height(48.dp),
+                shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SleepColors.Amber,
                     contentColor = SleepColors.OnAmber
