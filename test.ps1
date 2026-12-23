@@ -11,6 +11,7 @@ $testExe = Join-Path $projectRoot "tests\SleepEnforcerTests.exe"
 $updateTestExe = Join-Path $projectRoot "tests\UpdateTests.exe"
 $syncTestExe = Join-Path $projectRoot "tests\SyncAndQrTests.exe"
 $uiTestExe = Join-Path $projectRoot "tests\UiOffscreenRenderTests.exe"
+$bug39TestExe = Join-Path $projectRoot "tests\FullscreenAndGuardTests.exe"
 $sources = @(
     (Join-Path $projectRoot "src\ReminderMode.cs")
     (Join-Path $projectRoot "src\UpdateModels.cs")
@@ -27,6 +28,7 @@ $sources = @(
     (Join-Path $projectRoot "src\KeyboardFilterPolicy.cs")
     (Join-Path $projectRoot "src\DisplayLayoutHelper.cs")
     (Join-Path $projectRoot "src\NativeMethods.cs")
+    (Join-Path $projectRoot "src\ActiveInputDetector.cs")
     (Join-Path $projectRoot "src\TrayIconFactory.cs")
     (Join-Path $projectRoot "tests\SleepEnforcerTests.cs")
 )
@@ -76,6 +78,7 @@ $uiSources = @(
     (Join-Path $projectRoot "src\HoldToUnlockTracker.cs")
     (Join-Path $projectRoot "src\DisplayLayoutHelper.cs")
     (Join-Path $projectRoot "src\NativeMethods.cs")
+    (Join-Path $projectRoot "src\ActiveInputDetector.cs")
     (Join-Path $projectRoot "src\SyncModels.cs")
     (Join-Path $projectRoot "src\SyncCrypto.cs")
     (Join-Path $projectRoot "src\SyncProtocol.cs")
@@ -86,6 +89,32 @@ $uiSources = @(
     (Join-Path $projectRoot "src\SedentaryBreakOverlayForm.cs")
     (Join-Path $projectRoot "src\SettingsForm.cs")
     (Join-Path $projectRoot "tests\UiOffscreenRenderTests.cs")
+)
+
+$bug39Sources = @(
+    (Join-Path $projectRoot "src\AssemblyInfo.cs")
+    (Join-Path $projectRoot "src\ReminderMode.cs")
+    (Join-Path $projectRoot "src\UpdateModels.cs")
+    (Join-Path $projectRoot "src\UpdatePolicy.cs")
+    (Join-Path $projectRoot "src\SchedulePolicy.cs")
+    (Join-Path $projectRoot "src\WorkSchedulePolicy.cs")
+    (Join-Path $projectRoot "src\AppSettings.cs")
+    (Join-Path $projectRoot "src\SleepMelodySynthesizer.cs")
+    (Join-Path $projectRoot "src\WindowsSleepMelodyPlayer.cs")
+    (Join-Path $projectRoot "src\SedentaryBreakStateMachine.cs")
+    (Join-Path $projectRoot "src\HoldToUnlockTracker.cs")
+    (Join-Path $projectRoot "src\DisplayLayoutHelper.cs")
+    (Join-Path $projectRoot "src\NativeMethods.cs")
+    (Join-Path $projectRoot "src\ActiveInputDetector.cs")
+    (Join-Path $projectRoot "src\SyncModels.cs")
+    (Join-Path $projectRoot "src\SyncCrypto.cs")
+    (Join-Path $projectRoot "src\SyncProtocol.cs")
+    (Join-Path $projectRoot "src\QrCodeEncoder.cs")
+    (Join-Path $projectRoot "src\ThemeTokens.cs")
+    (Join-Path $projectRoot "src\FloatingCareBannerForm.cs")
+    (Join-Path $projectRoot "src\SedentaryBreakOverlayForm.cs")
+    (Join-Path $projectRoot "src\SettingsForm.cs")
+    (Join-Path $projectRoot "tests\FullscreenAndGuardTests.cs")
 )
 
 $commonArgs = @(
@@ -106,6 +135,7 @@ $argsList = $commonArgs + @("/out:$testExe") + $sources
 $updateArgsList = $commonArgs + @("/out:$updateTestExe") + $updateSources
 $syncArgsList = $commonArgs + @("/out:$syncTestExe") + $syncSources
 $uiArgsList = $commonArgs + @("/out:$uiTestExe") + $uiSources
+$bug39ArgsList = $commonArgs + @("/out:$bug39TestExe") + $bug39Sources
 
 Write-Host "Compiling unit tests..."
 & $cscPath @argsList
@@ -129,6 +159,12 @@ Write-Host "Compiling UI offscreen render tests..."
 & $cscPath @uiArgsList
 if ($LASTEXITCODE -ne 0) {
     throw "UI offscreen render test compilation failed with exit code $LASTEXITCODE"
+}
+
+Write-Host "Compiling fullscreen and guard tests..."
+& $cscPath @bug39ArgsList
+if ($LASTEXITCODE -ne 0) {
+    throw "Fullscreen and guard test compilation failed with exit code $LASTEXITCODE"
 }
 
 try {
@@ -158,6 +194,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "UI offscreen render tests failed with exit code $LASTEXITCODE"
     }
+
+    Write-Host ""
+    Write-Host "Running fullscreen and guard tests..."
+    & $bug39TestExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "Fullscreen and guard tests failed with exit code $LASTEXITCODE"
+    }
 }
 finally {
     if (Test-Path $testExe) {
@@ -171,5 +214,8 @@ finally {
     }
     if (Test-Path $uiTestExe) {
         Remove-Item $uiTestExe -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $bug39TestExe) {
+        Remove-Item $bug39TestExe -Force -ErrorAction SilentlyContinue
     }
 }

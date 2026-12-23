@@ -471,6 +471,28 @@ namespace SleepEnforcer
                 AssertPillTextFits(form.WorkWindowPillInternal, "22:00 – 06:00 跨夜", "Cross-midnight pill 100%");
                 RenderFormToPng(form, "settings_work_crossmidnight_1920x1080_100.png");
             }
+
+            // 7. Disabled Work tab warning banner renders @ 100% and 150% DPI
+            AppSettings disabledWork = CreateSeededPairedSettings();
+            disabledWork.SedentaryGuardEnabled = false;
+            using (SettingsForm form = new SettingsForm(
+                disabledWork, null, null, null, null, null, null,
+                delegate { return "工作護眼：已停用"; },
+                null, null, null, null, null, null, null))
+            {
+                form.CreateControl();
+                form.SelectTab(SettingsTab.Work);
+                AssertEqual(true, form.IsWorkDisabledBannerVisibleInternal, "Disabled banner must be visible when SedentaryGuardEnabled=false");
+                form.ApplyWorkingAreaConstraint(new Rectangle(0, 0, 1920, 1040));
+                form.PerformLayout();
+                AssertFooterAndInputs(form, "work_disabled_100");
+                RenderFormToPng(form, "settings_work_disabled_1920x1080_100.png");
+
+                form.ApplySimulatedDpiForOffscreenTest(1.50f, new Rectangle(0, 0, 1920, 1020));
+                AssertFooterAndInputs(form, "work_disabled_150");
+                AssertUniformFontScaling(form, 1.50f, "work_disabled_150");
+                RenderFormToPng(form, "settings_work_disabled_1920x1080_150.png");
+            }
         }
 
         private static void TestSettingsAllSevenViewports()

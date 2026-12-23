@@ -43,7 +43,7 @@ namespace SleepEnforcer
                 bool wantsTestMode = (snapshot.State == SedentaryGuardState.TestSedentaryBreak);
                 if (_overlayForm != null && !_overlayForm.IsDisposed && _overlayIsTestMode != wantsTestMode)
                 {
-                    CloseOverlaySafely();
+                    CloseOverlaySafely(false, false);
                 }
 
                 if (_overlayForm == null || _overlayForm.IsDisposed)
@@ -53,13 +53,12 @@ namespace SleepEnforcer
                     _overlayForm.EmergencyUnlocked += OnOverlayEmergencyUnlocked;
                     _overlayForm.UpdateCountdown(snapshot.PhaseRemaining);
                     _overlayForm.Show();
-                    _overlayForm.ApplyVirtualScreenBoundsAndTopmost();
-                    _overlayForm.Activate();
+                    _overlayForm.EnsureTopmostForegroundOverFullscreen(DateTime.UtcNow, true);
                 }
                 else
                 {
                     _overlayForm.UpdateCountdown(snapshot.PhaseRemaining);
-                    _overlayForm.ApplyVirtualScreenBoundsAndTopmost();
+                    _overlayForm.EnsureTopmostForegroundOverFullscreen(DateTime.UtcNow, false);
                 }
 
                 if (!_keyboardHook.IsInstalled)
@@ -75,7 +74,9 @@ namespace SleepEnforcer
                     _keyboardHook.Uninstall();
                 }
 
-                CloseOverlaySafely();
+                bool preemptedByNightLock = (snapshot.State == SedentaryGuardState.YieldedToNightLock);
+                bool exitedNormally = !preemptedByNightLock;
+                CloseOverlaySafely(exitedNormally, preemptedByNightLock);
 
                 if (snapshot.ShouldShowBanner)
                 {
@@ -132,6 +133,11 @@ namespace SleepEnforcer
         /// </summary>
         public void ForceReleaseAll()
         {
+            ForceReleaseAll(false, true);
+        }
+
+        public void ForceReleaseAll(bool exitedNormally, bool preemptedByNightLock)
+        {
             try
             {
                 _keyboardHook.Uninstall();
@@ -140,7 +146,7 @@ namespace SleepEnforcer
             {
             }
 
-            CloseOverlaySafely();
+            CloseOverlaySafely(exitedNormally, preemptedByNightLock);
             CloseBannerSafely();
         }
 
@@ -197,7 +203,7 @@ namespace SleepEnforcer
             }
         }
 
-        private void CloseOverlaySafely()
+        private void CloseOverlaySafely(bool exitedNormally, bool preemptedByNightLock)
         {
             if (_overlayForm == null)
             {
@@ -211,6 +217,7 @@ namespace SleepEnforcer
             {
                 form.EmergencyUnlocked -= OnOverlayEmergencyUnlocked;
                 form.AllowCloseAndClose();
+                form.RestorePreviousWindowIfNeeded(exitedNormally, preemptedByNightLock);
                 form.Dispose();
             }
             catch

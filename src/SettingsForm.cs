@@ -62,6 +62,7 @@ namespace SleepEnforcer
         private readonly Action _onRequestSnoozeUpdate;
         private readonly Action _onRequestSkipUpdate;
         private readonly SettingsSyncHooks _syncHooks;
+        private readonly Func<string, bool> _confirmEnableWorkGuard;
 
         // Cached baseline preserves non-UI fields (device identity, pairing keys, timestamps, metadata)
         private AppSettings _baseSettings;
@@ -135,6 +136,12 @@ namespace SleepEnforcer
         private RoundedButton _btnRunTest;
 
         // Work sedentary/eye-care tab controls
+        private RoundedCardPanel _workDisabledBanner;
+        private bool _isWorkDisabledBannerVisible;
+        private bool _workParamsDirtyWhileDisabled;
+        private RoundedCardPanel _cardWorkWindow;
+        private RoundedCardPanel _cardWorkRhythm;
+        private RoundedCardPanel _cardWorkTest;
         private CheckBox _chkSedentaryEnabled;
         private DateTimePicker _dtpWorkStart;
         private DateTimePicker _dtpWorkEnd;
@@ -233,6 +240,21 @@ namespace SleepEnforcer
             get { return _picQrCode != null && _picQrCode.Image != null; }
         }
 
+        internal bool IsWorkDisabledBannerVisibleInternal
+        {
+            get { return _isWorkDisabledBannerVisible; }
+        }
+
+        internal bool IsWorkParamsDirtyWhileDisabledInternal
+        {
+            get { return _workParamsDirtyWhileDisabled; }
+        }
+
+        public static bool ShouldPromptEnableWorkGuard(bool currentEnabled, bool workParamsDirtyWhileDisabled)
+        {
+            return !currentEnabled && workParamsDirtyWhileDisabled;
+        }
+
         public SettingsForm(
             AppSettings initialSettings,
             Icon windowIcon,
@@ -311,6 +333,43 @@ namespace SleepEnforcer
             Action onRequestSnoozeUpdate,
             Action onRequestSkipUpdate,
             SettingsSyncHooks syncHooks)
+            : this(
+                initialSettings,
+                windowIcon,
+                onSaveSettings,
+                onRequestTestLock,
+                melodyPlayer,
+                onRequestPreviewEyeCare,
+                onRequestTestSedentaryBreak,
+                getWorkStatusSummary,
+                getUpdateSnapshot,
+                onRequestCheckUpdate,
+                onRequestStartOrApplyUpdate,
+                onRequestCancelUpdate,
+                onRequestSnoozeUpdate,
+                onRequestSkipUpdate,
+                syncHooks,
+                null)
+        {
+        }
+
+        public SettingsForm(
+            AppSettings initialSettings,
+            Icon windowIcon,
+            Action<AppSettings> onSaveSettings,
+            Action<int, AppSettings> onRequestTestLock,
+            ISleepMelodyPlayer melodyPlayer,
+            Action onRequestPreviewEyeCare,
+            Action<int> onRequestTestSedentaryBreak,
+            Func<string> getWorkStatusSummary,
+            Func<UpdateStatusSnapshot> getUpdateSnapshot,
+            Action onRequestCheckUpdate,
+            Action onRequestStartOrApplyUpdate,
+            Action onRequestCancelUpdate,
+            Action onRequestSnoozeUpdate,
+            Action onRequestSkipUpdate,
+            SettingsSyncHooks syncHooks,
+            Func<string, bool> confirmEnableWorkGuard)
         {
             _onSaveSettings = onSaveSettings;
             _onRequestTestLock = onRequestTestLock;
@@ -325,6 +384,7 @@ namespace SleepEnforcer
             _onRequestSnoozeUpdate = onRequestSnoozeUpdate;
             _onRequestSkipUpdate = onRequestSkipUpdate;
             _syncHooks = syncHooks;
+            _confirmEnableWorkGuard = confirmEnableWorkGuard;
             _currentVersionText = ResolveDisplayVersion();
             _baseSettings = (initialSettings != null ? initialSettings.Clone() : new AppSettings());
 
@@ -536,6 +596,26 @@ namespace SleepEnforcer
         internal Font TabFontInactiveInternal
         {
             get { return _tabFontInactive; }
+        }
+
+        internal void ClickPresetForTest(SedentaryPreset preset)
+        {
+            ApplyPresetToUi(preset);
+        }
+
+        internal void SetWorkGuardEnabledForTest(bool enabled)
+        {
+            _chkSedentaryEnabled.Checked = enabled;
+        }
+
+        internal void SetEyeIntervalForTest(int minutes)
+        {
+            _nudEyeInterval.Value = minutes;
+        }
+
+        internal void TriggerSaveForTest()
+        {
+            OnSaveClick(this, EventArgs.Empty);
         }
 
         internal void ApplySimulatedDpiForOffscreenTest(float targetDpiScale, Rectangle workingArea)
@@ -828,6 +908,8 @@ namespace SleepEnforcer
 
             // Always reset scroll offset before shifting child Tops to avoid WinForms AutoScroll displacement.
             _scrollHost.AutoScrollPosition = Point.Empty;
+
+            ReflowWorkTabLayout();
 
             int gap = Math.Max(4, (int)Math.Round(8.0 * _dpiScale));
             int y = _btnTabNight.Bottom + gap;
@@ -1383,41 +1465,132 @@ namespace SleepEnforcer
             cardTest.Controls.Add(_btnRunTest);
         }
 
+        private void ReflowWorkTabLayout()
+        {
+            if (_panelWorkTab == null || _workDisabledBanner == null || _cardWorkWindow == null
+                || _cardWorkRhythm == null || _cardWorkTest == null)
+            {
+                return;
+            }
+
+            int bannerGap = Math.Max(4, (int)Math.Round(6.0 * _dpiScale));
+            int cardGap = Math.Max(4, (int)Math.Round(8.0 * _dpiScale));
+            int y = 0;
+
+            if (_isWorkDisabledBannerVisible)
+            {
+                _workDisabledBanner.Top = y;
+                y = _workDisabledBanner.Bottom + bannerGap;
+            }
+
+            _cardWorkWindow.Top = y;
+            y = _cardWorkWindow.Bottom + cardGap;
+
+            _cardWorkRhythm.Top = y;
+            y = _cardWorkRhythm.Bottom + cardGap;
+
+            _cardWorkTest.Top = y;
+
+            int baseHeight = (int)Math.Round(LogicalTabHeight * _dpiScale);
+            int neededHeight = _cardWorkTest.Bottom + Math.Max(4, (int)Math.Round(8.0 * _dpiScale));
+            _panelWorkTab.Height = Math.Max(baseHeight, neededHeight);
+        }
+
+        private void MarkWorkParamsDirtyIfDisabled()
+        {
+            if (!_isLoadingSettings && _chkSedentaryEnabled != null && !_chkSedentaryEnabled.Checked)
+            {
+                _workParamsDirtyWhileDisabled = true;
+            }
+        }
+
+        private void UpdateWorkDisabledBannerState()
+        {
+            if (_workDisabledBanner == null || _chkSedentaryEnabled == null)
+            {
+                return;
+            }
+
+            bool show = !_chkSedentaryEnabled.Checked;
+            if (_isWorkDisabledBannerVisible == show && _workDisabledBanner.Visible == show)
+            {
+                return;
+            }
+
+            _isWorkDisabledBannerVisible = show;
+            _workDisabledBanner.Visible = show;
+            ReflowWorkTabLayout();
+        }
+
         private void BuildWorkTabContent(Panel container, int cardWidth)
         {
-            // Card A: Work Window (y = 0, h = 172)
-            RoundedCardPanel cardWorkWindow = CreateCard(0, 0, cardWidth, 172, false);
-            container.Controls.Add(cardWorkWindow);
+            // Amber warning banner shown at top of Tab 2 while SedentaryGuardEnabled == false
+            _workDisabledBanner = new RoundedCardPanel();
+            _workDisabledBanner.FillColor = ThemeTokens.PillWarnBg;
+            _workDisabledBanner.BorderColor = ThemeTokens.PillWarnBorder;
+            _workDisabledBanner.AccentStripeColor = ThemeTokens.PillWarnText;
+            _workDisabledBanner.AccentStripeWidth = 4;
+            _workDisabledBanner.CornerRadius = 9;
+            _workDisabledBanner.Location = new Point(0, 0);
+            _workDisabledBanner.Size = new Size(cardWidth, 34);
+            _workDisabledBanner.Visible = false;
+            _isWorkDisabledBannerVisible = false;
+            container.Controls.Add(_workDisabledBanner);
 
-            cardWorkWindow.Controls.Add(CreateSectionTitle("1. 工作時間區間", 14, 12, ThemeTokens.CardSurface));
+            Label lblDisabledBanner = new Label();
+            lblDisabledBanner.Text = "● 目前為關閉狀態（不會觸發護眼提醒與久坐霸屏）";
+            lblDisabledBanner.Font = new Font(ThemeTokens.UiFontFamily, 8.6f, FontStyle.Bold);
+            lblDisabledBanner.ForeColor = ThemeTokens.PillWarnText;
+            lblDisabledBanner.BackColor = ThemeTokens.PillWarnBg;
+            lblDisabledBanner.AutoSize = false;
+            lblDisabledBanner.AutoEllipsis = true;
+            lblDisabledBanner.Size = new Size(cardWidth - 26, 26);
+            lblDisabledBanner.Location = new Point(14, 4);
+            lblDisabledBanner.TextAlign = ContentAlignment.MiddleLeft;
+            _workDisabledBanner.Controls.Add(lblDisabledBanner);
 
-            _chkSedentaryEnabled = CreateStyledCheckBox("啟用工作時段久坐與護眼守護", 296, 12, ThemeTokens.CardSurface);
-            _chkSedentaryEnabled.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
-            cardWorkWindow.Controls.Add(_chkSedentaryEnabled);
+            // Card A: Work Window (h = 150)
+            _cardWorkWindow = CreateCard(0, 0, cardWidth, 150, false);
+            container.Controls.Add(_cardWorkWindow);
 
-            cardWorkWindow.Controls.Add(CreateBodyLabel("開始工作：", 14, 48, ThemeTokens.CardSurface));
+            _cardWorkWindow.Controls.Add(CreateSectionTitle("1. 工作時間區間", 14, 10, ThemeTokens.CardSurface));
+
+            _chkSedentaryEnabled = CreateStyledCheckBox("啟用工作時段久坐與護眼守護", 296, 10, ThemeTokens.CardSurface);
+            _chkSedentaryEnabled.CheckedChanged += delegate
+            {
+                if (!_isLoadingSettings && _chkSedentaryEnabled.Checked)
+                {
+                    _workParamsDirtyWhileDisabled = false;
+                }
+                UpdateWorkDisabledBannerState();
+                UpdateWindowPreview();
+                ClearSaveFeedback();
+            };
+            _cardWorkWindow.Controls.Add(_chkSedentaryEnabled);
+
+            _cardWorkWindow.Controls.Add(CreateBodyLabel("開始工作：", 14, 46, ThemeTokens.CardSurface));
 
             _dtpWorkStart = new DateTimePicker();
             _dtpWorkStart.Format = DateTimePickerFormat.Custom;
             _dtpWorkStart.CustomFormat = "HH:mm";
             _dtpWorkStart.ShowUpDown = true;
             _dtpWorkStart.Width = 80;
-            _dtpWorkStart.Location = new Point(82, 44);
+            _dtpWorkStart.Location = new Point(82, 42);
             _dtpWorkStart.Font = new Font(ThemeTokens.MonoFontFamily, 10.5f, FontStyle.Bold);
-            _dtpWorkStart.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
-            cardWorkWindow.Controls.Add(_dtpWorkStart);
+            _dtpWorkStart.ValueChanged += delegate { MarkWorkParamsDirtyIfDisabled(); UpdateWindowPreview(); ClearSaveFeedback(); };
+            _cardWorkWindow.Controls.Add(_dtpWorkStart);
 
-            cardWorkWindow.Controls.Add(CreateBodyLabel("～ 結束工作：", 168, 48, ThemeTokens.CardSurface));
+            _cardWorkWindow.Controls.Add(CreateBodyLabel("～ 結束工作：", 168, 46, ThemeTokens.CardSurface));
 
             _dtpWorkEnd = new DateTimePicker();
             _dtpWorkEnd.Format = DateTimePickerFormat.Custom;
             _dtpWorkEnd.CustomFormat = "HH:mm";
             _dtpWorkEnd.ShowUpDown = true;
             _dtpWorkEnd.Width = 80;
-            _dtpWorkEnd.Location = new Point(256, 44);
+            _dtpWorkEnd.Location = new Point(256, 42);
             _dtpWorkEnd.Font = new Font(ThemeTokens.MonoFontFamily, 10.5f, FontStyle.Bold);
-            _dtpWorkEnd.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
-            cardWorkWindow.Controls.Add(_dtpWorkEnd);
+            _dtpWorkEnd.ValueChanged += delegate { MarkWorkParamsDirtyIfDisabled(); UpdateWindowPreview(); ClearSaveFeedback(); };
+            _cardWorkWindow.Controls.Add(_dtpWorkEnd);
 
             _pillWorkWindow = new PillBadgeControl();
             _pillWorkWindow.ApplyTone(PillTone.Info, "09:00 – 18:00", false);
@@ -1425,41 +1598,43 @@ namespace SleepEnforcer
             _pillWorkWindow.Font = new Font(ThemeTokens.MonoFontFamily, 8.4f, FontStyle.Bold);
             _pillWorkWindow.ForeColor = ThemeTokens.IceBlueLight;
             _pillWorkWindow.Size = new Size(176, 26);
-            _pillWorkWindow.Location = new Point(cardWidth - 190, 44);
-            cardWorkWindow.Controls.Add(_pillWorkWindow);
+            _pillWorkWindow.Location = new Point(cardWidth - 190, 42);
+            _cardWorkWindow.Controls.Add(_pillWorkWindow);
 
-            cardWorkWindow.Controls.Add(CreateBodyLabel("啟用星期：", 14, 88, ThemeTokens.CardSurface));
+            _cardWorkWindow.Controls.Add(CreateBodyLabel("啟用星期：", 14, 82, ThemeTokens.CardSurface));
 
             for (int i = 0; i < DayDisplayOrder.Length; i++)
             {
                 int dayIndex = DayDisplayOrder[i];
-                CheckBox chk = CreateStyledCheckBox(DayLabels[dayIndex], 102 + (i * 44), 86, ThemeTokens.CardSurface);
-                chk.CheckedChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
+                CheckBox chk = CreateStyledCheckBox(DayLabels[dayIndex], 102 + (i * 44), 80, ThemeTokens.CardSurface);
+                chk.CheckedChanged += delegate { MarkWorkParamsDirtyIfDisabled(); UpdateWindowPreview(); ClearSaveFeedback(); };
                 _workDayCheckBoxes[dayIndex] = chk;
-                cardWorkWindow.Controls.Add(chk);
+                _cardWorkWindow.Controls.Add(chk);
             }
 
-            RoundedButton btnWorkWeekdays = CreateSmallButton("平日", 418, 83, 52, 26);
+            RoundedButton btnWorkWeekdays = CreateSmallButton("平日", 418, 77, 52, 26);
             btnWorkWeekdays.Click += delegate
             {
                 for (int d = 0; d < 7; d++) _workDayCheckBoxes[d].Checked = (d >= 1 && d <= 5);
+                MarkWorkParamsDirtyIfDisabled();
             };
-            cardWorkWindow.Controls.Add(btnWorkWeekdays);
+            _cardWorkWindow.Controls.Add(btnWorkWeekdays);
 
-            RoundedButton btnWorkAllDays = CreateSmallButton("每天", 476, 83, 52, 26);
+            RoundedButton btnWorkAllDays = CreateSmallButton("每天", 476, 77, 52, 26);
             btnWorkAllDays.Click += delegate
             {
                 for (int d = 0; d < 7; d++) _workDayCheckBoxes[d].Checked = true;
+                MarkWorkParamsDirtyIfDisabled();
             };
-            cardWorkWindow.Controls.Add(btnWorkAllDays);
+            _cardWorkWindow.Controls.Add(btnWorkAllDays);
 
             _pillRemoteReset = new PillBadgeControl();
             _pillRemoteReset.ApplyTone(PillTone.Active, "已由手機活動重置", true);
             _pillRemoteReset.Font = new Font(ThemeTokens.UiFontFamily, 8.0f, FontStyle.Bold);
             _pillRemoteReset.Size = new Size(140, 22);
-            _pillRemoteReset.Location = new Point(14, 128);
+            _pillRemoteReset.Location = new Point(14, 114);
             _pillRemoteReset.Visible = false;
-            cardWorkWindow.Controls.Add(_pillRemoteReset);
+            _cardWorkWindow.Controls.Add(_pillRemoteReset);
 
             _lblWorkDayNote = new Label();
             _lblWorkDayNote.Text = "支援跨午夜班表（例 22:00 – 06:00），依開始工作時所屬星期判定。";
@@ -1470,74 +1645,74 @@ namespace SleepEnforcer
             _lblWorkDayNote.AutoEllipsis = true;
             _lblWorkDayNote.Size = new Size(cardWidth - 28, 22);
             _lblWorkDayNote.TextAlign = ContentAlignment.MiddleLeft;
-            _lblWorkDayNote.Location = new Point(14, 128);
-            cardWorkWindow.Controls.Add(_lblWorkDayNote);
+            _lblWorkDayNote.Location = new Point(14, 114);
+            _cardWorkWindow.Controls.Add(_lblWorkDayNote);
 
-            // Card B: Dual-track rhythm, callout & 15s/30s pre-warning notes (y = 182, h = 326)
-            RoundedCardPanel cardRhythm = CreateCard(0, 182, cardWidth, 326, false);
-            container.Controls.Add(cardRhythm);
+            // Card B: Dual-track rhythm, callout & 15s/30s pre-warning notes (h = 304)
+            _cardWorkRhythm = CreateCard(0, 158, cardWidth, 304, false);
+            container.Controls.Add(_cardWorkRhythm);
 
-            cardRhythm.Controls.Add(CreateSectionTitle("2. 雙軌休息節奏與預告提示", 14, 12, ThemeTokens.CardSurface));
+            _cardWorkRhythm.Controls.Add(CreateSectionTitle("2. 雙軌休息節奏與預告提示", 14, 10, ThemeTokens.CardSurface));
 
-            cardRhythm.Controls.Add(CreateBodyLabel("推薦：", 14, 48, ThemeTokens.CardSurface));
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("推薦：", 14, 43, ThemeTokens.CardSurface));
 
-            RoundedButton btnFlowBalanced = CreateSmallButton("心流平衡 (25/×2)", 68, 43, 148, 28);
+            RoundedButton btnFlowBalanced = CreateSmallButton("心流平衡 (25/×2)", 68, 38, 148, 28);
             btnFlowBalanced.Click += delegate { ApplyPresetToUi(SedentaryPreset.FlowBalanced); };
-            cardRhythm.Controls.Add(btnFlowBalanced);
+            _cardWorkRhythm.Controls.Add(btnFlowBalanced);
 
-            RoundedButton btnStrictHealth = CreateSmallButton("嚴格衛教 (20/×3)", 224, 43, 148, 28);
+            RoundedButton btnStrictHealth = CreateSmallButton("嚴格衛教 (20/×3)", 224, 38, 148, 28);
             btnStrictHealth.Click += delegate { ApplyPresetToUi(SedentaryPreset.StrictHealth); };
-            cardRhythm.Controls.Add(btnStrictHealth);
+            _cardWorkRhythm.Controls.Add(btnStrictHealth);
 
-            RoundedButton btnDeepFlow = CreateSmallButton("深度心流 (50/×1)", 380, 43, 148, 28);
+            RoundedButton btnDeepFlow = CreateSmallButton("深度心流 (50/×1)", 380, 38, 148, 28);
             btnDeepFlow.Click += delegate { ApplyPresetToUi(SedentaryPreset.DeepFlow); };
-            cardRhythm.Controls.Add(btnDeepFlow);
+            _cardWorkRhythm.Controls.Add(btnDeepFlow);
 
             // 2x2 parameter grid
-            cardRhythm.Controls.Add(CreateBodyLabel("護眼間隔：", 14, 92, ThemeTokens.CardSurface));
-            _nudEyeInterval = CreateParamNumericUpDown(AppSettings.MinEyeCareIntervalMinutes, AppSettings.MaxEyeCareIntervalMinutes, 5, 92, 88);
-            cardRhythm.Controls.Add(_nudEyeInterval);
-            cardRhythm.Controls.Add(CreateBodyLabel("分鐘 (10–120)", 164, 92, ThemeTokens.CardSurface));
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("護眼間隔：", 14, 80, ThemeTokens.CardSurface));
+            _nudEyeInterval = CreateParamNumericUpDown(AppSettings.MinEyeCareIntervalMinutes, AppSettings.MaxEyeCareIntervalMinutes, 5, 92, 76);
+            _cardWorkRhythm.Controls.Add(_nudEyeInterval);
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("分鐘 (10–120)", 164, 80, ThemeTokens.CardSurface));
 
-            cardRhythm.Controls.Add(CreateBodyLabel("護眼時長：", 282, 92, ThemeTokens.CardSurface));
-            _nudEyeDuration = CreateParamNumericUpDown(AppSettings.MinEyeCareDurationSeconds, AppSettings.MaxEyeCareDurationSeconds, 5, 360, 88);
-            cardRhythm.Controls.Add(_nudEyeDuration);
-            cardRhythm.Controls.Add(CreateBodyLabel("秒 (15–180)", 432, 92, ThemeTokens.CardSurface));
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("護眼時長：", 282, 80, ThemeTokens.CardSurface));
+            _nudEyeDuration = CreateParamNumericUpDown(AppSettings.MinEyeCareDurationSeconds, AppSettings.MaxEyeCareDurationSeconds, 5, 360, 76);
+            _cardWorkRhythm.Controls.Add(_nudEyeDuration);
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("秒 (15–180)", 432, 80, ThemeTokens.CardSurface));
 
-            cardRhythm.Controls.Add(CreateBodyLabel("久坐倍率：", 14, 132, ThemeTokens.CardSurface));
-            _nudSedentaryMultiplier = CreateParamNumericUpDown(AppSettings.MinSedentaryMultiplier, AppSettings.MaxSedentaryMultiplier, 1, 92, 128);
-            cardRhythm.Controls.Add(_nudSedentaryMultiplier);
-            cardRhythm.Controls.Add(CreateBodyLabel("倍 (每第 N 次)", 164, 132, ThemeTokens.CardSurface));
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("久坐倍率：", 14, 118, ThemeTokens.CardSurface));
+            _nudSedentaryMultiplier = CreateParamNumericUpDown(AppSettings.MinSedentaryMultiplier, AppSettings.MaxSedentaryMultiplier, 1, 92, 114);
+            _cardWorkRhythm.Controls.Add(_nudSedentaryMultiplier);
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("倍 (每第 N 次)", 164, 118, ThemeTokens.CardSurface));
 
-            cardRhythm.Controls.Add(CreateBodyLabel("久坐休息：", 282, 132, ThemeTokens.CardSurface));
-            _nudSedentaryBreakMinutes = CreateParamNumericUpDown(AppSettings.MinSedentaryBreakMinutes, AppSettings.MaxSedentaryBreakMinutes, 1, 360, 128);
-            cardRhythm.Controls.Add(_nudSedentaryBreakMinutes);
-            cardRhythm.Controls.Add(CreateBodyLabel("分鐘 (1–30)", 432, 132, ThemeTokens.CardSurface));
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("久坐休息：", 282, 118, ThemeTokens.CardSurface));
+            _nudSedentaryBreakMinutes = CreateParamNumericUpDown(AppSettings.MinSedentaryBreakMinutes, AppSettings.MaxSedentaryBreakMinutes, 1, 360, 114);
+            _cardWorkRhythm.Controls.Add(_nudSedentaryBreakMinutes);
+            _cardWorkRhythm.Controls.Add(CreateBodyLabel("分鐘 (1–30)", 432, 118, ThemeTokens.CardSurface));
 
             // Left-stripe callout summary box (ig-card-2 style)
-            RoundedCardPanel summaryBox = CreateCalloutCard(14, 172, cardWidth - 28, 46, ThemeTokens.IceBlue);
-            cardRhythm.Controls.Add(summaryBox);
+            RoundedCardPanel summaryBox = CreateCalloutCard(14, 154, cardWidth - 28, 44, ThemeTokens.IceBlue);
+            _cardWorkRhythm.Controls.Add(summaryBox);
 
             _lblSedentarySummary = new Label();
             _lblSedentarySummary.Font = new Font(ThemeTokens.UiFontFamily, 9.2f, FontStyle.Bold);
             _lblSedentarySummary.ForeColor = ThemeTokens.IceBlueLight;
             _lblSedentarySummary.BackColor = ThemeTokens.CalloutBg;
             _lblSedentarySummary.AutoSize = false;
-            _lblSedentarySummary.Size = new Size(cardWidth - 52, 34);
+            _lblSedentarySummary.Size = new Size(cardWidth - 52, 32);
             _lblSedentarySummary.Location = new Point(12, 6);
             _lblSedentarySummary.TextAlign = ContentAlignment.MiddleLeft;
             summaryBox.Controls.Add(_lblSedentarySummary);
 
             // Structured rule notes with monospace pills
-            AddWorkRuleRow(cardRhythm, 232, "15s", PillTone.Warn, "護眼微休息前 15 秒先於 Windows 右下角冒出通知預告（不搶焦點）。");
-            AddWorkRuleRow(cardRhythm, 260, "30s", PillTone.Warn, "久坐大休息前 30 秒先於右下角通知存檔或暫停遊戲，避免突然切出。");
-            AddWorkRuleRow(cardRhythm, 288, "●", PillTone.Info, "離座超時、鎖屏休眠或手機起身達標皆重置計時；夜間鎖優先權最高。");
+            AddWorkRuleRow(_cardWorkRhythm, 210, "15s", PillTone.Warn, "護眼微休息前 15 秒先於 Windows 右下角冒出通知預告（不搶焦點）。");
+            AddWorkRuleRow(_cardWorkRhythm, 238, "30s", PillTone.Warn, "久坐大休息前 30 秒先於右下角通知存檔或暫停遊戲，避免突然切出。");
+            AddWorkRuleRow(_cardWorkRhythm, 266, "●", PillTone.Info, "離座超時、鎖屏休眠或手機起身達標皆重置計時；夜間鎖優先權最高。");
 
-            // Card C: Instant preview & safe test (y = 518, h = 128)
-            RoundedCardPanel cardWorkTest = CreateCard(0, 518, cardWidth, 128, true);
-            container.Controls.Add(cardWorkTest);
+            // Card C: Instant preview & safe test (h = 124)
+            _cardWorkTest = CreateCard(0, 470, cardWidth, 124, true);
+            container.Controls.Add(_cardWorkTest);
 
-            cardWorkTest.Controls.Add(CreateSectionTitle("3. 即時預覽與安全測試（免等 50 分鐘）", 14, 12, ThemeTokens.CardElevated));
+            _cardWorkTest.Controls.Add(CreateSectionTitle("3. 即時預覽與安全測試（免等 50 分鐘）", 14, 10, ThemeTokens.CardElevated));
 
             Label lblWorkTestDesc = new Label();
             lblWorkTestDesc.Text = "立即驗證護眼懸浮條底部正中央位置與不搶焦點效果，或啟動 15 秒久坐霸屏實測「長按 3 秒緊急解鎖」（絕不關閉任何背景程式、不動系統音量）。";
@@ -1546,18 +1721,20 @@ namespace SleepEnforcer
             lblWorkTestDesc.BackColor = ThemeTokens.CardElevated;
             lblWorkTestDesc.AutoSize = false;
             lblWorkTestDesc.Size = new Size(cardWidth - 28, 36);
-            lblWorkTestDesc.Location = new Point(14, 38);
-            cardWorkTest.Controls.Add(lblWorkTestDesc);
+            lblWorkTestDesc.Location = new Point(14, 34);
+            _cardWorkTest.Controls.Add(lblWorkTestDesc);
 
-            _btnPreviewEyeCare = CreatePrimaryButton("◉ 預覽護眼懸浮條（10 秒）", 14, 82, 250, 34);
+            _btnPreviewEyeCare = CreatePrimaryButton("◉ 預覽護眼懸浮條（10 秒）", 14, 78, 250, 34);
             _btnPreviewEyeCare.Font = new Font(ThemeTokens.UiFontFamily, 9.1f, FontStyle.Bold);
             _btnPreviewEyeCare.Click += OnPreviewEyeCareClick;
-            cardWorkTest.Controls.Add(_btnPreviewEyeCare);
+            _cardWorkTest.Controls.Add(_btnPreviewEyeCare);
 
-            _btnTestSedentaryBreak = CreateAmberButton("▶ 立即測試久坐霸屏（15 秒）", 278, 82, 250, 34);
+            _btnTestSedentaryBreak = CreateAmberButton("▶ 立即測試久坐霸屏（15 秒）", 278, 78, 250, 34);
             _btnTestSedentaryBreak.Font = new Font(ThemeTokens.UiFontFamily, 9.1f, FontStyle.Bold);
             _btnTestSedentaryBreak.Click += OnTestSedentaryBreakClick;
-            cardWorkTest.Controls.Add(_btnTestSedentaryBreak);
+            _cardWorkTest.Controls.Add(_btnTestSedentaryBreak);
+
+            ReflowWorkTabLayout();
         }
 
         private static void AddWorkRuleRow(RoundedCardPanel parent, int y, string badgeText, PillTone tone, string text)
@@ -1934,7 +2111,7 @@ namespace SleepEnforcer
             nud.Font = new Font(ThemeTokens.MonoFontFamily, 10.2f, FontStyle.Bold);
             nud.BackColor = ThemeTokens.InputSurface;
             nud.ForeColor = ThemeTokens.TextPrimary;
-            nud.ValueChanged += delegate { UpdateWindowPreview(); ClearSaveFeedback(); };
+            nud.ValueChanged += delegate { MarkWorkParamsDirtyIfDisabled(); UpdateWindowPreview(); ClearSaveFeedback(); };
             return nud;
         }
 
@@ -2121,6 +2298,7 @@ namespace SleepEnforcer
             _nudEyeDuration.Value = temp.EyeCareDurationSeconds;
             _nudSedentaryMultiplier.Value = temp.SedentaryMultiplier;
             _nudSedentaryBreakMinutes.Value = temp.SedentaryBreakMinutes;
+            MarkWorkParamsDirtyIfDisabled();
             UpdateWindowPreview();
             ClearSaveFeedback();
         }
@@ -2198,6 +2376,8 @@ namespace SleepEnforcer
 
                 // App updates
                 _chkAutoCheckUpdates.Checked = s.AutoCheckUpdates;
+                _workParamsDirtyWhileDisabled = false;
+                UpdateWorkDisabledBannerState();
             }
             finally
             {
@@ -2812,6 +2992,35 @@ namespace SleepEnforcer
 
         private void OnSaveClick(object sender, EventArgs e)
         {
+            if (ShouldPromptEnableWorkGuard(_chkSedentaryEnabled.Checked, _workParamsDirtyWhileDisabled))
+            {
+                string promptText =
+                    "您已調整工作久坐／護眼參數，但總開關目前仍為「關閉」狀態。\n\n" +
+                    "是否要立即啟用「工作時段久坐與護眼守護」並套用設定？\n\n" +
+                    "選「是」：自動開啟總開關並儲存\n" +
+                    "選「否」：維持關閉並僅儲存參數";
+                bool shouldEnable;
+                if (_confirmEnableWorkGuard != null)
+                {
+                    shouldEnable = _confirmEnableWorkGuard(promptText);
+                }
+                else
+                {
+                    shouldEnable = (MessageBox.Show(
+                        this,
+                        promptText,
+                        "工作久坐護眼尚未啟用",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question) == DialogResult.Yes);
+                }
+
+                if (shouldEnable)
+                {
+                    _chkSedentaryEnabled.Checked = true;
+                }
+            }
+
+            _workParamsDirtyWhileDisabled = false;
             AppSettings updated = BuildSettingsFromUi();
             _baseSettings = updated.Clone();
             if (_onSaveSettings != null)
@@ -2821,6 +3030,7 @@ namespace SleepEnforcer
 
             _lblSaveFeedback.ForeColor = ThemeTokens.PillActiveText;
             _lblSaveFeedback.Text = "✓ 三分頁設定已儲存並立即生效";
+            UpdateWorkDisabledBannerState();
             UpdateWindowPreview();
         }
 

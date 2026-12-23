@@ -24,6 +24,9 @@ namespace SleepEnforcer
         private string _countdownText = "05:00";
         private bool _allowClose;
         private bool _isUnlockHovered;
+        private IntPtr _previousForegroundHwnd = IntPtr.Zero;
+        private IntPtr _minimizedFullscreenHwnd = IntPtr.Zero;
+        private DateTime _lastReclaimAttemptUtc = DateTime.MinValue;
 
         public event Action EmergencyUnlocked;
 
@@ -83,22 +86,68 @@ namespace SleepEnforcer
 
         public void ApplyVirtualScreenBoundsAndTopmost()
         {
+            EnsureTopmostForegroundOverFullscreen(DateTime.UtcNow, false);
+        }
+
+        public void EnsureTopmostForegroundOverFullscreen(DateTime nowUtc, bool isInitialOpen)
+        {
             Rectangle prevVirtual = _virtualBounds;
             Rectangle prevPrimary = _primaryBounds;
             RefreshMonitorGeometry();
 
-            if (IsHandleCreated)
+            if (IsHandleCreated && !IsDisposed)
             {
-                NativeMethods.SetWindowPos(
-                    Handle,
-                    NativeMethods.HWND_TOPMOST,
-                    _virtualBounds.X,
-                    _virtualBounds.Y,
-                    _virtualBounds.Width,
-                    _virtualBounds.Height,
-                    NativeMethods.SWP_SHOWWINDOW |
-                    NativeMethods.SWP_NOACTIVATE |
-                    NativeMethods.SWP_NOSENDCHANGING);
+                IntPtr fgHwnd = IntPtr.Zero;
+                uint fgPid = 0;
+                uint ownPid = NativeMethods.GetCurrentProcessId();
+                try
+                {
+                    fgHwnd = NativeMethods.GetForegroundWindow();
+                    if (fgHwnd != IntPtr.Zero)
+                    {
+                        NativeMethods.GetWindowThreadProcessId(fgHwnd, out fgPid);
+                    }
+                }
+                catch
+                {
+                    fgHwnd = IntPtr.Zero;
+                    fgPid = 0;
+                }
+
+                if (isInitialOpen && _previousForegroundHwnd == IntPtr.Zero
+                    && fgHwnd != IntPtr.Zero && fgPid != ownPid
+                    && !NativeMethods.IsShellOrDesktopWindow(fgHwnd))
+                {
+                    _previousForegroundHwnd = fgHwnd;
+                }
+
+                bool isOwnForeground = (fgHwnd != IntPtr.Zero && fgPid == ownPid);
+                bool shouldReclaim = isInitialOpen || OverlayTopmostPolicy.ShouldReclaimForeground(
+                    Visible,
+                    isOwnForeground,
+                    fgHwnd,
+                    nowUtc,
+                    _lastReclaimAttemptUtc,
+                    OverlayTopmostPolicy.DefaultReclaimCooldownMs);
+
+                if (shouldReclaim)
+                {
+                    _lastReclaimAttemptUtc = nowUtc;
+                    BringOverlayToTopmostForeground(fgHwnd, ownPid);
+                }
+                else if (prevVirtual != _virtualBounds || prevPrimary != _primaryBounds)
+                {
+                    NativeMethods.SetWindowPos(
+                        Handle,
+                        NativeMethods.HWND_TOPMOST,
+                        _virtualBounds.X,
+                        _virtualBounds.Y,
+                        _virtualBounds.Width,
+                        _virtualBounds.Height,
+                        NativeMethods.SWP_SHOWWINDOW |
+                        NativeMethods.SWP_NOACTIVATE |
+                        NativeMethods.SWP_NOSENDCHANGING);
+                }
             }
             else
             {
@@ -108,6 +157,142 @@ namespace SleepEnforcer
             if (prevVirtual != _virtualBounds || prevPrimary != _primaryBounds)
             {
                 Invalidate();
+            }
+        }
+
+        private void BringOverlayToTopmostForeground(IntPtr fgHwnd, uint ownPid)
+        {
+            NativeMethods.SetWindowPos(
+                Handle,
+                NativeMethods.HWND_TOPMOST,
+                _virtualBounds.X,
+                _virtualBounds.Y,
+                _virtualBounds.Width,
+                _virtualBounds.Height,
+                NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_NOSENDCHANGING);
+
+            if (NativeMethods.IsIconic(Handle))
+            {
+                NativeMethods.ShowWindow(Handle, NativeMethods.SW_RESTORE);
+            }
+            else
+            {
+                NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOW);
+            }
+
+            uint currentThreadId = NativeMethods.GetCurrentThreadId();
+            uint fgThreadId = 0;
+            if (fgHwnd != IntPtr.Zero)
+            {
+                uint unusedPid;
+                fgThreadId = NativeMethods.GetWindowThreadProcessId(fgHwnd, out unusedPid);
+            }
+
+            bool attached = false;
+            if (fgThreadId != 0 && fgThreadId != currentThreadId)
+            {
+                try
+                {
+                    attached = NativeMethods.AttachThreadInput(fgThreadId, currentThreadId, true);
+                }
+                catch
+                {
+                    attached = false;
+                }
+            }
+
+            try
+            {
+                NativeMethods.BringWindowToTop(Handle);
+                NativeMethods.SetForegroundWindow(Handle);
+                Activate();
+            }
+            finally
+            {
+                if (attached)
+                {
+                    try
+                    {
+                        NativeMethods.AttachThreadInput(fgThreadId, currentThreadId, false);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            // Exclusive D3D/Vulkan fallback: if another process's fullscreen window still owns foreground,
+            // gently minimize ONLY that fullscreen window (never terminating or touching volume).
+            try
+            {
+                IntPtr afterFg = NativeMethods.GetForegroundWindow();
+                if (afterFg != IntPtr.Zero && afterFg != Handle && !NativeMethods.IsShellOrDesktopWindow(afterFg))
+                {
+                    uint afterPid;
+                    NativeMethods.GetWindowThreadProcessId(afterFg, out afterPid);
+                    if (afterPid != 0 && afterPid != ownPid && ActiveInputDetector.IsFullscreenOtherProcessWindow(afterFg))
+                    {
+                        NativeMethods.ShowWindow(afterFg, NativeMethods.SW_MINIMIZE);
+                        _minimizedFullscreenHwnd = afterFg;
+                        if (_previousForegroundHwnd == IntPtr.Zero)
+                        {
+                            _previousForegroundHwnd = afterFg;
+                        }
+
+                        NativeMethods.SetWindowPos(
+                            Handle,
+                            NativeMethods.HWND_TOPMOST,
+                            _virtualBounds.X,
+                            _virtualBounds.Y,
+                            _virtualBounds.Width,
+                            _virtualBounds.Height,
+                            NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_NOSENDCHANGING);
+                        NativeMethods.BringWindowToTop(Handle);
+                        NativeMethods.SetForegroundWindow(Handle);
+                        Activate();
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public void RestorePreviousWindowIfNeeded(bool exitedNormally, bool preemptedByNightLock)
+        {
+            IntPtr targetHwnd = (_minimizedFullscreenHwnd != IntPtr.Zero)
+                ? _minimizedFullscreenHwnd
+                : _previousForegroundHwnd;
+            _minimizedFullscreenHwnd = IntPtr.Zero;
+            _previousForegroundHwnd = IntPtr.Zero;
+
+            bool isValid = false;
+            try
+            {
+                isValid = targetHwnd != IntPtr.Zero
+                    && NativeMethods.IsWindow(targetHwnd)
+                    && !NativeMethods.IsShellOrDesktopWindow(targetHwnd);
+            }
+            catch
+            {
+                isValid = false;
+            }
+
+            if (!OverlayTopmostPolicy.ShouldRestorePreviousWindow(exitedNormally, preemptedByNightLock, targetHwnd, isValid))
+            {
+                return;
+            }
+
+            try
+            {
+                if (NativeMethods.IsIconic(targetHwnd))
+                {
+                    NativeMethods.ShowWindow(targetHwnd, NativeMethods.SW_RESTORE);
+                }
+                NativeMethods.SetForegroundWindow(targetHwnd);
+            }
+            catch
+            {
             }
         }
 
@@ -185,8 +370,7 @@ namespace SleepEnforcer
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            ApplyVirtualScreenBoundsAndTopmost();
-            Activate();
+            EnsureTopmostForegroundOverFullscreen(DateTime.UtcNow, true);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

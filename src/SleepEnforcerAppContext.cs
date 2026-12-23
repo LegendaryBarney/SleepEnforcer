@@ -33,6 +33,7 @@ namespace SleepEnforcer
         private readonly LockSessionController _lockController;
         private readonly SedentaryBreakStateMachine _sedentaryStateMachine;
         private readonly SedentaryBreakController _sedentaryController;
+        private readonly ActiveInputDetector _activeInputDetector;
         private readonly ISleepMelodyPlayer _melodyPlayer;
         private readonly WindowsMuteGuard _muteGuard;
         private readonly SemanticVersion _currentVersion;
@@ -91,6 +92,7 @@ namespace SleepEnforcer
             _sedentaryController = new SedentaryBreakController();
             _sedentaryController.BannerDismissRequested += OnSedentaryBannerDismissed;
             _sedentaryController.EmergencyUnlockCompleted += HandleSedentaryEmergencyUnlock;
+            _activeInputDetector = new ActiveInputDetector();
             _melodyPlayer = new WindowsSleepMelodyPlayer();
             _muteGuard = new WindowsMuteGuard();
             _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
@@ -1203,7 +1205,7 @@ namespace SleepEnforcer
 
             bool wasTest = (_sedentaryStateMachine.State == SedentaryGuardState.TestSedentaryBreak);
             _sedentaryStateMachine.CompleteEmergencyUnlock(DateTime.UtcNow);
-            _sedentaryController.ForceReleaseAll();
+            _sedentaryController.ForceReleaseAll(true, false);
             EvaluateState();
 
             if (wasTest && !_lockController.IsLocked)
@@ -1514,8 +1516,8 @@ namespace SleepEnforcer
             // 4. Bedtime pre-lock reminders (audio/notification).
             CheckPreLockNotifications(now);
 
-            // 5. Evaluate workday sedentary break & eye-care state machine.
-            TimeSpan idleDuration = NativeMethods.GetIdleDuration();
+            // 5. Evaluate workday sedentary break & eye-care state machine (gamepad + fullscreen aware).
+            TimeSpan idleDuration = _activeInputDetector.GetEffectiveIdleDuration();
             SedentaryTickSnapshot snap = _sedentaryStateMachine.Tick(now, utcNow, idleDuration, false);
             _lastSedentarySnapshot = snap;
 

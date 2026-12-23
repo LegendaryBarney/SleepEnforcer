@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace SleepEnforcer
 {
@@ -29,6 +30,9 @@ namespace SleepEnforcer
         // Mouse activation and ShowWindow commands
         public const int MA_NOACTIVATE = 3;
         public const int SW_SHOWNOACTIVATE = 4;
+        public const int SW_SHOW = 5;
+        public const int SW_MINIMIZE = 6;
+        public const int SW_RESTORE = 9;
 
         // SetWindowPos constants
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
@@ -41,9 +45,24 @@ namespace SleepEnforcer
 
         // Monitor lookup
         public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
+        public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+
+        // SHQueryUserNotificationState values (shell32.dll)
+        public const int QUNS_NOT_PRESENT = 1;
+        public const int QUNS_BUSY = 2;
+        public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
+        public const int QUNS_PRESENTATION_MODE = 4;
+        public const int QUNS_ACCEPTS_NOTIFICATIONS = 5;
+        public const int QUNS_QUIET_TIME = 6;
+        public const int QUNS_APP = 7;
+
+        // XInput constants
+        public const uint ERROR_SUCCESS = 0;
 
         // Per-Monitor V2 DPI Awareness context
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+        private static int _xinputDllMode; // 0=unprobed, 1=xinput1_4, 2=xinput9_1_0, -1=unavailable
 
         public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -116,6 +135,25 @@ namespace SleepEnforcer
         {
             public uint cbSize;
             public uint dwTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct XINPUT_GAMEPAD
+        {
+            public ushort wButtons;
+            public byte bLeftTrigger;
+            public byte bRightTrigger;
+            public short sThumbLX;
+            public short sThumbLY;
+            public short sThumbRX;
+            public short sThumbRY;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct XINPUT_STATE
+        {
+            public uint dwPacketNumber;
+            public XINPUT_GAMEPAD Gamepad;
         }
 
         [DllImport("user32.dll")]
@@ -194,6 +232,63 @@ namespace SleepEnforcer
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetShellWindow();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetDesktopWindow();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, [MarshalAs(UnmanagedType.Bool)] bool fAttach);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentProcessId();
+
+        [DllImport("shell32.dll")]
+        public static extern int SHQueryUserNotificationState(out int pquns);
+
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
+        private static extern uint XInputGetState14(uint dwUserIndex, out XINPUT_STATE pState);
+
+        [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
+        private static extern uint XInputGetState910(uint dwUserIndex, out XINPUT_STATE pState);
 
         [DllImport("winmm.dll")]
         public static extern uint timeBeginPeriod(uint uPeriod);
@@ -291,6 +386,138 @@ namespace SleepEnforcer
             catch
             {
                 return TimeSpan.Zero;
+            }
+        }
+
+        public static bool TryGetXInputState(uint userIndex, out XINPUT_STATE state)
+        {
+            state = new XINPUT_STATE();
+            if (_xinputDllMode == -1)
+            {
+                return false;
+            }
+
+            if (_xinputDllMode == 0 || _xinputDllMode == 1)
+            {
+                try
+                {
+                    uint rc = XInputGetState14(userIndex, out state);
+                    _xinputDllMode = 1;
+                    return rc == ERROR_SUCCESS;
+                }
+                catch (DllNotFoundException)
+                {
+                    _xinputDllMode = 2;
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _xinputDllMode = 2;
+                }
+                catch (BadImageFormatException)
+                {
+                    _xinputDllMode = 2;
+                }
+            }
+
+            if (_xinputDllMode == 2)
+            {
+                try
+                {
+                    uint rc = XInputGetState910(userIndex, out state);
+                    return rc == ERROR_SUCCESS;
+                }
+                catch (DllNotFoundException)
+                {
+                    _xinputDllMode = -1;
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _xinputDllMode = -1;
+                }
+                catch (BadImageFormatException)
+                {
+                    _xinputDllMode = -1;
+                }
+            }
+
+            return false;
+        }
+
+        public static string GetWindowClassName(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero)
+            {
+                return "";
+            }
+
+            try
+            {
+                StringBuilder sb = new StringBuilder(128);
+                int len = GetClassName(hWnd, sb, sb.Capacity);
+                if (len <= 0)
+                {
+                    return "";
+                }
+                return sb.ToString();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static bool IsShellOrDesktopWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero)
+            {
+                return true;
+            }
+
+            try
+            {
+                if (hWnd == GetShellWindow() || hWnd == GetDesktopWindow())
+                {
+                    return true;
+                }
+
+                string className = GetWindowClassName(hWnd);
+                return ActiveInputDetector.IsShellOrDesktopClassName(className);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryGetWindowMonitorBounds(IntPtr hWnd, out Rectangle monitorBounds)
+        {
+            monitorBounds = Rectangle.Empty;
+            if (hWnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                IntPtr hMonitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+                if (hMonitor == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                MONITORINFO info = new MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (!GetMonitorInfo(hMonitor, ref info))
+                {
+                    return false;
+                }
+
+                monitorBounds = info.rcMonitor.ToRectangle();
+                return monitorBounds.Width > 0 && monitorBounds.Height > 0;
+            }
+            catch
+            {
+                return false;
             }
         }
     }
