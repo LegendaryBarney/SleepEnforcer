@@ -58,9 +58,20 @@ class NotificationHelper(context: Context) {
             setShowBadge(false)
         }
 
+        val workCareChannel = NotificationChannel(
+            CHANNEL_WORK_CARE,
+            appContext.getString(R.string.notification_channel_work_care_name),
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = appContext.getString(R.string.notification_channel_work_care_desc)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+
         notificationManager.createNotificationChannel(preWarningChannel)
         notificationManager.createNotificationChannel(lockGuardChannel)
         notificationManager.createNotificationChannel(appUpdateChannel)
+        notificationManager.createNotificationChannel(workCareChannel)
     }
 
     /**
@@ -100,6 +111,76 @@ class NotificationHelper(context: Context) {
 
     fun cancelUpdateNotification() {
         notificationManager.cancel(NOTIF_ID_UPDATE_AVAILABLE)
+    }
+
+    /**
+     * 久坐大休息開始前 30 秒低干擾預告通知（design.md §7.2 C）。
+     */
+    fun showSedentaryPreBreakNotification(breakMinutes: Int): Boolean {
+        ensureChannelsCreated()
+        if (!hasPostNotificationPermission()) {
+            return false
+        }
+
+        val content = "30 秒後進入 $breakMinutes 分鐘久坐大休息，請準備起身走動與喝水。"
+        val builder = NotificationCompat.Builder(appContext, CHANNEL_WORK_CARE)
+            .setSmallIcon(R.drawable.ic_stat_sleep)
+            .setContentTitle("SleepEnforcer 久坐大休息預告")
+            .setContentText(content)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+
+        createLaunchPendingIntent()?.let { builder.setContentIntent(it) }
+
+        return try {
+            NotificationManagerCompat.from(appContext).notify(NOTIF_ID_SEDENTARY_PRE_BREAK, builder.build())
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun cancelSedentaryPreBreakNotification() {
+        notificationManager.cancel(NOTIF_ID_SEDENTARY_PRE_BREAK)
+    }
+
+    /**
+     * 無覆蓋權限時之護眼微休息備援低干擾通知（design.md §7.2 C）。
+     */
+    fun showEyeCareFallbackNotification(remainingSeconds: Int): Boolean {
+        ensureChannelsCreated()
+        if (!hasPostNotificationPermission()) {
+            return false
+        }
+
+        val safeSeconds = remainingSeconds.coerceAtLeast(1)
+        val content = "請望向 6 公尺以上遠方放鬆雙眼，剩餘約 $safeSeconds 秒。"
+        val builder = NotificationCompat.Builder(appContext, CHANNEL_WORK_CARE)
+            .setSmallIcon(R.drawable.ic_stat_sleep)
+            .setContentTitle("SleepEnforcer 護眼微休息")
+            .setContentText(content)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+
+        createLaunchPendingIntent()?.let { builder.setContentIntent(it) }
+
+        return try {
+            NotificationManagerCompat.from(appContext).notify(NOTIF_ID_EYE_CARE_FALLBACK, builder.build())
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun cancelEyeCareFallbackNotification() {
+        notificationManager.cancel(NOTIF_ID_EYE_CARE_FALLBACK)
     }
 
     fun showPreWarningNotification(event: WarningEvent): Boolean {
@@ -248,11 +329,14 @@ class NotificationHelper(context: Context) {
         const val CHANNEL_PRE_WARNING = "sleep_pre_warning"
         const val CHANNEL_LOCK_GUARD = "sleep_lock_guard"
         const val CHANNEL_APP_UPDATE = "app_update"
+        const val CHANNEL_WORK_CARE = "work_care_reminders"
 
         const val NOTIF_ID_PRIMARY_WARNING = 2001
         const val NOTIF_ID_FINAL_WARNING = 2002
         const val NOTIF_ID_LOCK_ACTIVE = 2003
         const val NOTIF_ID_UPDATE_AVAILABLE = 2004
+        const val NOTIF_ID_EYE_CARE_FALLBACK = 2005
+        const val NOTIF_ID_SEDENTARY_PRE_BREAK = 2006
 
         const val EXTRA_OPEN_UPDATE_SECTION = "extra_open_update_section"
 

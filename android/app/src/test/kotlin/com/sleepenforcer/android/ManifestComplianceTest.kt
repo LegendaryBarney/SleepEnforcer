@@ -30,7 +30,7 @@ class ManifestComplianceTest {
     }
 
     @Test
-    fun manifestDeclaresExact11MinimalPermissionsAndPrivateFileProvider() {
+    fun manifestDeclaresExact14MinimalPermissionsOptionalFeaturesAndPrivateFileProvider() {
         val appDir = resolveAppModuleDir()
         val manifestFile = File(appDir, "src/main/AndroidManifest.xml")
         assertTrue("AndroidManifest.xml must exist", manifestFile.exists())
@@ -50,7 +50,7 @@ class ManifestComplianceTest {
             }
         }
 
-        // 精確最小 11 項權限（既有 8 項 ＋ 更新最小 3 項）
+        // 精確最小 14 項權限（既有 8 項 ＋ 更新最小 3 項 ＋ 選配相機／計步／約略定位 3 項）
         val expectedPermissions = setOf(
             "android.permission.SYSTEM_ALERT_WINDOW",
             "android.permission.POST_NOTIFICATIONS",
@@ -62,16 +62,24 @@ class ManifestComplianceTest {
             "android.permission.WAKE_LOCK",
             "android.permission.INTERNET",
             "android.permission.ACCESS_NETWORK_STATE",
-            "android.permission.REQUEST_INSTALL_PACKAGES"
+            "android.permission.REQUEST_INSTALL_PACKAGES",
+            "android.permission.CAMERA",
+            "android.permission.ACTIVITY_RECOGNITION",
+            "android.permission.ACCESS_COARSE_LOCATION"
         )
         assertTrue("No unexpected tools:node=\"remove\" entries should remain", removedPermissions.isEmpty())
         assertEquals(
-            "Manifest must declare exact 11 minimal permissions",
+            "Manifest must declare exact 14 minimal permissions",
             expectedPermissions,
             declaredPermissions
         )
 
         val forbiddenPermissions = setOf(
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.ACCESS_BACKGROUND_LOCATION",
+            "android.permission.RECORD_AUDIO",
+            "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+            "android.permission.ACCESS_WIFI_STATE",
             "android.permission.WRITE_EXTERNAL_STORAGE",
             "android.permission.READ_EXTERNAL_STORAGE",
             "android.permission.READ_PHONE_STATE",
@@ -81,6 +89,25 @@ class ManifestComplianceTest {
         for (forbidden in forbiddenPermissions) {
             assertFalse("Forbidden permission declared: $forbidden", forbidden in declaredPermissions)
         }
+
+        // 驗證 3 項可選硬體特徵（required="false"）
+        val featureNodes = doc.getElementsByTagName("uses-feature")
+        val optionalFeatures = mutableMapOf<String, String>()
+        for (i in 0 until featureNodes.length) {
+            val elem = featureNodes.item(i) as Element
+            optionalFeatures[elem.getAttributeNS(ANDROID_NS, "name")] =
+                elem.getAttributeNS(ANDROID_NS, "required")
+        }
+        val expectedOptionalFeatures = mapOf(
+            "android.hardware.camera" to "false",
+            "android.hardware.location" to "false",
+            "android.hardware.sensor.stepcounter" to "false"
+        )
+        assertEquals(
+            "Manifest must declare exact 3 optional uses-feature entries with required=false",
+            expectedOptionalFeatures,
+            optionalFeatures
+        )
 
         // 驗證私有 FileProvider 與 file_paths.xml 僅暴露 cacheDir/updates/
         val providerNodes = doc.getElementsByTagName("provider")
@@ -250,7 +277,7 @@ class ManifestComplianceTest {
     }
 
     @Test
-    fun buildGradleLocksApplicationIdVersionCode4AndVersionName120() {
+    fun buildGradleLocksApplicationIdVersionCode5AndVersionName130() {
         val appDir = resolveAppModuleDir()
         val gradleText = File(appDir, "build.gradle.kts").readText()
 
@@ -259,12 +286,24 @@ class ManifestComplianceTest {
             Regex("""applicationId\s*=\s*"com\.sleepenforcer\.android"""").containsMatchIn(gradleText)
         )
         assertTrue(
-            "versionCode must be 4 for android-v1.2.0 in-place upgrade",
-            Regex("""versionCode\s*=\s*4\b""").containsMatchIn(gradleText)
+            "versionCode must be 5 for android-v1.3.0 in-place upgrade",
+            Regex("""versionCode\s*=\s*5\b""").containsMatchIn(gradleText)
         )
         assertTrue(
-            "versionName must be 1.2.0",
-            Regex("""versionName\s*=\s*"1\.2\.0"""").containsMatchIn(gradleText)
+            "versionName must be 1.3.0",
+            Regex("""versionName\s*=\s*"1\.3\.0"""").containsMatchIn(gradleText)
+        )
+        assertFalse(
+            "build.gradle.kts must never include camera-video (RECORD_AUDIO)",
+            gradleText.contains("camera-video") || gradleText.contains("camera.video")
+        )
+        assertFalse(
+            "build.gradle.kts must never include camera-extensions",
+            gradleText.contains("camera-extensions") || gradleText.contains("camera.extensions")
+        )
+        assertFalse(
+            "build.gradle.kts must never include GMS/ML Kit",
+            gradleText.contains("play-services") || gradleText.contains("mlkit")
         )
     }
 
@@ -288,13 +327,15 @@ class ManifestComplianceTest {
         val appDir = resolveAppModuleDir()
         val doc = parseXml(File(appDir, "src/main/AndroidManifest.xml"))
 
-        // 驗證 LockOverlayActivity
+        // 驗證 LockOverlayActivity 與 SedentaryBreakOverlayActivity
         val activities = doc.getElementsByTagName("activity")
         var lockActivity: Element? = null
+        var sedentaryActivity: Element? = null
         for (i in 0 until activities.length) {
             val elem = activities.item(i) as Element
-            if (elem.getAttributeNS(ANDROID_NS, "name") == ".guard.LockOverlayActivity") {
-                lockActivity = elem
+            when (elem.getAttributeNS(ANDROID_NS, "name")) {
+                ".guard.LockOverlayActivity" -> lockActivity = elem
+                ".work.SedentaryBreakOverlayActivity" -> sedentaryActivity = elem
             }
         }
         assertNotNull("LockOverlayActivity must be declared", lockActivity)
@@ -304,6 +345,19 @@ class ManifestComplianceTest {
         assertFalse(
             "LockOverlayActivity must not hardcode screenOrientation",
             lockActivity.hasAttributeNS(ANDROID_NS, "screenOrientation")
+        )
+
+        assertNotNull("SedentaryBreakOverlayActivity must be declared", sedentaryActivity)
+        assertEquals("false", sedentaryActivity!!.getAttributeNS(ANDROID_NS, "exported"))
+        assertEquals("singleTask", sedentaryActivity.getAttributeNS(ANDROID_NS, "launchMode"))
+        assertEquals("true", sedentaryActivity.getAttributeNS(ANDROID_NS, "excludeFromRecents"))
+        assertFalse(
+            "SedentaryBreakOverlayActivity must not hardcode screenOrientation",
+            sedentaryActivity.hasAttributeNS(ANDROID_NS, "screenOrientation")
+        )
+        assertFalse(
+            "SedentaryBreakOverlayActivity must not disable resizeableActivity",
+            sedentaryActivity.getAttributeNS(ANDROID_NS, "resizeableActivity") == "false"
         )
 
         // 驗證 SleepGuardAccessibilityService 與 LockEnforcerService

@@ -1,13 +1,22 @@
 package com.sleepenforcer.android.guard
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import androidx.core.content.ContextCompat
 import com.sleepenforcer.android.engine.LockRuntimeSnapshot
 import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.engine.TriggerSource
+import com.sleepenforcer.android.sync.SyncCoordinator
+import com.sleepenforcer.android.work.WorkGuardCoordinator
 import com.sleepenforcer.domain.ForegroundSnapshot
 import com.sleepenforcer.domain.SafetyWhitelistPolicy
 import com.sleepenforcer.domain.SleepGuardState
@@ -36,8 +45,48 @@ class SleepGuardAccessibilityService : AccessibilityService() {
 
     private lateinit var coordinator: SleepEngineCoordinator
     private lateinit var shieldController: OverlayShieldController
+    private lateinit var workGuardCoordinator: WorkGuardCoordinator
+    private lateinit var syncCoordinator: SyncCoordinator
 
     private var watchdogJob: Job? = null
+    private var screenReceiverRegistered: Boolean = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!::workGuardCoordinator.isInitialized) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    workGuardCoordinator.onScreenStateChanged(
+                        isInteractive = false,
+                        isKeyguardLocked = true
+                    )
+                    if (::syncCoordinator.isInitialized) {
+                        syncCoordinator.onScreenInteractiveChanged(false)
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    val keyguardLocked = readKeyguardLocked()
+                    workGuardCoordinator.onScreenStateChanged(
+                        isInteractive = true,
+                        isKeyguardLocked = keyguardLocked
+                    )
+                    if (::syncCoordinator.isInitialized) {
+                        syncCoordinator.onScreenInteractiveChanged(true)
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    val interactive = readInteractive()
+                    workGuardCoordinator.onScreenStateChanged(
+                        isInteractive = interactive,
+                        isKeyguardLocked = false
+                    )
+                    if (::syncCoordinator.isInitialized) {
+                        syncCoordinator.onScreenInteractiveChanged(interactive)
+                    }
+                }
+            }
+        }
+    }
 
     @Volatile
     private var dynamicAllowedPackages: Set<String> = emptySet()
@@ -65,6 +114,16 @@ class SleepGuardAccessibilityService : AccessibilityService() {
 
         // 通知協調中樞無障礙已連線，會立即觸發排程評估（實現重開機零延遲恢復鎖定）
         coordinator.markAccessibilityConnected(true)
+
+        // 掛載工作護眼／久坐協調器與動態亮屏廣播（關屏即停計時與感測器，絕不濫用 specialUse FGS）
+        workGuardCoordinator = WorkGuardCoordinator.getInstance(applicationContext)
+        syncCoordinator = SyncCoordinator.getInstance(applicationContext)
+        workGuardCoordinator.attachAccessibilityOverlayContext(this)
+        workGuardCoordinator.onScreenStateChanged(
+            isInteractive = readInteractive(),
+            isKeyguardLocked = readKeyguardLocked()
+        )
+        registerScreenStateReceiver()
 
         startStateObserver()
     }
@@ -254,9 +313,51 @@ class SleepGuardAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        val registered = runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            true
+        }.getOrDefault(false)
+        screenReceiverRegistered = registered
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
+        screenReceiverRegistered = false
+        runCatching { unregisterReceiver(screenStateReceiver) }
+    }
+
+    private fun readInteractive(): Boolean {
+        return runCatching {
+            getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        }.getOrDefault(true)
+    }
+
+    private fun readKeyguardLocked(): Boolean {
+        return runCatching {
+            getSystemService(KeyguardManager::class.java)?.isKeyguardLocked ?: false
+        }.getOrDefault(false)
+    }
+
     private fun cleanupResources() {
         stopWatchdog()
+        unregisterScreenStateReceiver()
         currentlyAllowedBySafetyWhitelist = false
+        if (::workGuardCoordinator.isInitialized) {
+            workGuardCoordinator.attachAccessibilityOverlayContext(null)
+            workGuardCoordinator.onScreenStateChanged(isInteractive = false, isKeyguardLocked = true)
+        }
         if (::shieldController.isInitialized) {
             shieldController.detach()
         }

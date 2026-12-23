@@ -10,4 +10,6 @@
     <string name="notification_channel_lock_guard_desc">鎖定時段內於通知列顯示目前剩餘倒數（靜音不擾眠）。</string>
     <string name="notification_channel_update_name">版本更新提醒</string>
     <string name="notification_channel_update_desc">發現 SleepEnforcer 新版本時發送低打擾靜音提醒（鎖定期間絕不打擾）。</string>
+    <string name="notification_channel_work_care_name">護眼與久坐提醒</string>
+    <string name="notification_channel_work_care_desc">工作時段久坐大休息 30 秒預告與無懸浮權限時的護眼提醒備援。</string>
 </resources>

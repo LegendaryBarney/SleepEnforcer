@@ -44,7 +44,10 @@ data class PermissionSnapshot(
     val overlayGranted: Boolean,
     val notificationGranted: Boolean,
     val exactAlarmGranted: Boolean,
-    val batteryOptimizationIgnored: Boolean
+    val batteryOptimizationIgnored: Boolean,
+    val cameraGranted: Boolean = false,
+    val activityRecognitionGranted: Boolean = false,
+    val coarseLocationGranted: Boolean = false
 ) {
     val hasAllRequiredPermissions: Boolean
         get() = accessibilityGranted && overlayGranted
@@ -120,7 +123,10 @@ class PermissionChecker(
             overlayGranted = isOverlayPermissionGranted(),
             notificationGranted = isNotificationPermissionGranted(),
             exactAlarmGranted = isExactAlarmGranted(),
-            batteryOptimizationIgnored = isIgnoringBatteryOptimizations()
+            batteryOptimizationIgnored = isIgnoringBatteryOptimizations(),
+            cameraGranted = isCameraPermissionGranted(),
+            activityRecognitionGranted = isActivityRecognitionGranted(),
+            coarseLocationGranted = isCoarseLocationGranted()
         )
     }
 
@@ -161,6 +167,30 @@ class PermissionChecker(
         val powerManager = appContext.getSystemService(PowerManager::class.java) ?: return false
         return powerManager.isIgnoringBatteryOptimizations(appContext.packageName)
     }
+
+    fun isCameraPermissionGranted(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun isActivityRecognitionGranted(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACTIVITY_RECOGNITION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun isCoarseLocationGranted(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun openAppDetailsSettings(hostContext: Context): Boolean =
+        openPermissionSettings(hostContext, PermissionId.RESTRICTED_SETTINGS)
 
     fun buildIntentFor(id: PermissionId): Intent =
         toIntent(intentSpecFor(id, appContext.packageName))

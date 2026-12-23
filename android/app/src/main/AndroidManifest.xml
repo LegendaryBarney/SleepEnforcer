@@ -2,10 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-        最小權限原則（R-20261221-auto-update 核准）：
-        僅於使用者主動或背景檢查 GitHub Releases 白名單更新與拉起系統 APK 安裝時，
-        使用 INTERNET、ACCESS_NETWORK_STATE 與 REQUEST_INSTALL_PACKAGES。
-        核心睡眠守護 100% 離線運作，絕不導入追蹤、分析、廣告或任何資料上傳 SDK。
+        最小權限原則（R-20261221-auto-update / R-20261221-sync-and-polish 核准）：
+        精確 14 項權限（既有守護 8 項 ＋ GitHub 更新最小 3 項 ＋ 選配相機／計步／約略定位 3 項）。
+        新增 3 項均為選配、用到才申請、拒權可平滑降級不崩潰；
+        絕不導入 GMS / ML Kit、追蹤、分析、廣告或任何使用者資料上傳 SDK。
     -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -18,6 +18,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- 可選硬體特徵宣告（避免無相機／計步晶片裝置無法安裝） -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.stepcounter" android:required="false" />
 
     <!--
         最小套件可見度宣告（Android 11+/16+/17 規範）：
@@ -69,6 +77,14 @@
             android:exported="false"
             android:launchMode="singleTask"
             android:theme="@style/Theme.SleepEnforcer.LockOverlay" />
+
+        <!-- 久坐大休息覆蓋介面（不限制螢幕方向以合規 Android 17 大螢幕／摺疊機，不殺背景不靜音） -->
+        <activity
+            android:name=".work.SedentaryBreakOverlayActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.SleepEnforcer" />
 
         <!-- 主力防線：系統自啟無障礙守護服務（重開機自動恢復、1 秒內拉回、TYPE_ACCESSIBILITY_OVERLAY） -->
         <service

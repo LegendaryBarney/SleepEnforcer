@@ -16,6 +16,7 @@ import com.sleepenforcer.domain.MelodyKind
 import com.sleepenforcer.domain.SleepGuardState
 import com.sleepenforcer.domain.SleepSettings
 import com.sleepenforcer.domain.SleepStateMachine
+import com.sleepenforcer.domain.sync.SyncProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -85,6 +87,18 @@ class SleepEngineCoordinator private constructor(
     @Volatile
     private var cachedSettings: SleepSettings? = null
 
+    @Volatile
+    private var alignedLockEndEpochMs: Long = 0L
+
+    @Volatile
+    private var onUserSettingsSavedListener: (suspend (nightChanged: Boolean, audioChanged: Boolean, settings: SleepSettings) -> Unit)? = null
+
+    @Volatile
+    private var onScheduledLockChangedListener: (suspend (isScheduledLock: Boolean, isTestLock: Boolean, activeEndEpochMs: Long, reminderMessage: String, windowRange: String) -> Unit)? = null
+
+    @Volatile
+    private var onScheduledLockEndedListener: (suspend (activeEndEpochMs: Long) -> Unit)? = null
+
     private val _runtimeSnapshot = MutableStateFlow(
         LockRuntimeSnapshot(
             guardState = SleepGuardState.Paused(SleepSettings()),
@@ -111,11 +125,71 @@ class SleepEngineCoordinator private constructor(
         enforcementDelegate = delegate
     }
 
+    fun setOnUserSettingsSavedListener(
+        listener: (suspend (nightChanged: Boolean, audioChanged: Boolean, settings: SleepSettings) -> Unit)?
+    ) {
+        onUserSettingsSavedListener = listener
+    }
+
+    fun setSyncHooks(
+        onScheduledLockChanged: (suspend (isScheduledLock: Boolean, isTestLock: Boolean, activeEndEpochMs: Long, reminderMessage: String, windowRange: String) -> Unit)?,
+        onScheduledLockEnded: (suspend (activeEndEpochMs: Long) -> Unit)?
+    ) {
+        onScheduledLockChangedListener = onScheduledLockChanged
+        onScheduledLockEndedListener = onScheduledLockEnded
+    }
+
+    fun getActiveScheduledLockEndEpochMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val currentState = _runtimeSnapshot.value.guardState
+        val directEnd = if (currentState is SleepGuardState.ScheduledLock) {
+            resolveLockEndEpochMs(currentState, Instant.ofEpochMilli(nowMs))
+        } else {
+            0L
+        }
+        val aligned = resolveValidAlignedEnd(alignedLockEndEpochMs, nowMs)
+        return maxOf(
+            if (directEnd > nowMs) directEnd else 0L,
+            aligned
+        )
+    }
+
+    /**
+     * 設定來自同區網配對端之 `LockAlign` 結束時刻（上限 now + 8h，僅延長絕不縮短；0 表示清除已到期值）。
+     */
+    suspend fun applyAlignedLockEndEpochMs(endEpochMs: Long): LockRuntimeSnapshot {
+        val latest = loadLatestSettings(forceReload = false)
+        return stateMutex.withLock {
+            val nowInstant = Instant.now()
+            val nowMs = nowInstant.toEpochMilli()
+            if (endEpochMs <= 0L) {
+                if (alignedLockEndEpochMs <= nowMs) {
+                    alignedLockEndEpochMs = 0L
+                }
+            } else {
+                val capped = minOf(endEpochMs, nowMs + SyncProtocol.MAX_LOCK_ALIGN_DURATION_MS)
+                val currentValid = resolveValidAlignedEnd(alignedLockEndEpochMs, nowMs)
+                if (capped > nowMs && capped > currentValid) {
+                    alignedLockEndEpochMs = capped
+                }
+            }
+            evaluateLocked(
+                settings = latest,
+                localNow = LocalDateTime.now(),
+                nowInstant = nowInstant,
+                triggerSource = TriggerSource.MANUAL_REFRESH,
+                rescheduleOnBoundary = true
+            )
+        }
+    }
+
     fun currentPermissionSnapshot(): PermissionSnapshot = permissionChecker.inspect()
 
     suspend fun saveSettings(settings: SleepSettings): LockRuntimeSnapshot {
+        val previous = loadLatestSettings(forceReload = false)
         val clean = settingsRepository.saveSettings(settings)
-        return stateMutex.withLock {
+        val nightChanged = hasNightFieldsChanged(previous, clean)
+        val audioChanged = hasAudioFieldsChanged(previous, clean)
+        val snapshot = stateMutex.withLock {
             cachedSettings = clean
             stateMachine.resetWarnings()
             notificationHelper.cancelPreWarningNotifications()
@@ -130,17 +204,66 @@ class SleepEngineCoordinator private constructor(
                 rescheduleOnBoundary = false
             )
         }
+        if (nightChanged || audioChanged) {
+            scope.launch {
+                runCatching { onUserSettingsSavedListener?.invoke(nightChanged, audioChanged, clean) }
+            }
+        }
+        return snapshot
+    }
+
+    /**
+     * 套用經 `SyncConflictResolver` 合併後之遠端設定（雙重防反悔檢查；絕不再回播 SyncDelta）。
+     */
+    suspend fun applySyncedSettings(settings: SleepSettings): LockRuntimeSnapshot {
+        val incomingClean = settings.sanitized()
+        val snapshot = stateMutex.withLock {
+            val localNow = LocalDateTime.now()
+            val nowInstant = Instant.now()
+            val nowMs = nowInstant.toEpochMilli()
+            val previous = cachedSettings ?: settingsRepository.getCurrentSettings()
+            val activeEndMs = maxOf(
+                resolveActiveDirectLockEndMs(previous, localNow),
+                resolveValidAlignedEnd(alignedLockEndEpochMs, nowMs)
+            )
+            // 防反悔保底：若正在進行正式或已對齊之夜間鎖定，絕不允許停用或縮短本次鎖定
+            val effective = if (activeEndMs > nowMs && wouldWeakenActiveNightLock(incomingClean, localNow, activeEndMs)) {
+                previous.copy(
+                    reminderMode = incomingClean.reminderMode,
+                    musicVolumePercent = incomingClean.musicVolumePercent,
+                    autoMuteOnLock = incomingClean.autoMuteOnLock
+                ).sanitized()
+            } else {
+                incomingClean
+            }
+            val saved = settingsRepository.saveSettings(effective)
+            cachedSettings = saved
+            stateMachine.resetWarnings()
+            notificationHelper.cancelPreWarningNotifications()
+            alarmScheduler.reschedule(saved, localNow)
+            evaluateLocked(
+                settings = saved,
+                localNow = localNow,
+                nowInstant = nowInstant,
+                triggerSource = TriggerSource.SETTINGS_SAVED,
+                rescheduleOnBoundary = false
+            )
+        }
+        return snapshot
     }
 
     /**
      * 啟動安全一鍵測試鎖定（10/15/30 秒，硬上限 60 秒）。
-     * 若目前已在正式排程鎖定中則拒絕並回傳 false。
+     * 若目前已在正式排程鎖定或已對齊鎖定中則拒絕並回傳 false。
      */
     suspend fun startTestLock(durationSeconds: Int): Boolean {
         val currentSettings = loadLatestSettings(forceReload = false)
         return stateMutex.withLock {
             val localNow = LocalDateTime.now()
             val nowInstant = Instant.now()
+            if (resolveValidAlignedEnd(alignedLockEndEpochMs, nowInstant.toEpochMilli()) > nowInstant.toEpochMilli()) {
+                return@withLock false
+            }
             val started = stateMachine.startTestLock(
                 durationSeconds = durationSeconds,
                 nowInstant = nowInstant,
@@ -311,11 +434,50 @@ class SleepEngineCoordinator private constructor(
         rescheduleOnBoundary: Boolean
     ): LockRuntimeSnapshot {
         val previous = _runtimeSnapshot.value
+        val nowMs = nowInstant.toEpochMilli()
+        val zoneId = ZoneId.systemDefault()
         val result = stateMachine.evaluate(
             settings = settings,
             localNow = localNow,
             nowInstant = nowInstant
         )
+
+        var alignedJustCleared = false
+        val validAlignedEndMs = resolveValidAlignedEnd(alignedLockEndEpochMs, nowMs)
+        if (alignedLockEndEpochMs > 0L && nowMs >= alignedLockEndEpochMs) {
+            alignedLockEndEpochMs = 0L
+            alignedJustCleared = true
+        }
+
+        val effectiveState = when (val raw = result.state) {
+            is SleepGuardState.TestLock -> raw
+            is SleepGuardState.ScheduledLock -> {
+                val directEndMs = resolveLockEndEpochMs(raw, nowInstant)
+                if (validAlignedEndMs > directEndMs) {
+                    val alignedInstant = Instant.ofEpochMilli(validAlignedEndMs)
+                    val alignedWindowEnd = LocalDateTime.ofInstant(alignedInstant, zoneId)
+                    raw.copy(
+                        windowEnd = alignedWindowEnd,
+                        remaining = Duration.between(nowInstant, alignedInstant)
+                    )
+                } else {
+                    raw
+                }
+            }
+            else -> {
+                if (validAlignedEndMs > nowMs) {
+                    val alignedInstant = Instant.ofEpochMilli(validAlignedEndMs)
+                    val alignedWindowEnd = LocalDateTime.ofInstant(alignedInstant, zoneId)
+                    SleepGuardState.ScheduledLock(
+                        settings = raw.settings,
+                        windowEnd = alignedWindowEnd,
+                        remaining = Duration.between(nowInstant, alignedInstant)
+                    )
+                } else {
+                    raw
+                }
+            }
+        }
 
         val nextEventId = if (result.testJustCompleted) {
             testEventCounter.incrementAndGet()
@@ -324,10 +486,10 @@ class SleepEngineCoordinator private constructor(
         }
 
         val snapshot = LockRuntimeSnapshot(
-            guardState = result.state,
-            settings = result.state.settings,
+            guardState = effectiveState,
+            settings = effectiveState.settings,
             accessibilityServiceConnected = accessibilityConnectedFlag.get(),
-            lastUpdatedEpochMs = nowInstant.toEpochMilli(),
+            lastUpdatedEpochMs = nowMs,
             testCompletedEventId = nextEventId
         )
         _runtimeSnapshot.value = snapshot
@@ -335,6 +497,37 @@ class SleepEngineCoordinator private constructor(
         val crossedLockBoundary = previous.isLocked != snapshot.isLocked
         if (rescheduleOnBoundary && crossedLockBoundary && !snapshot.isTestMode) {
             alarmScheduler.reschedule(snapshot.settings, localNow)
+        }
+
+        val prevScheduledEndMs = if (previous.guardState is SleepGuardState.ScheduledLock) {
+            resolveLockEndEpochMs(previous.guardState, nowInstant)
+        } else {
+            0L
+        }
+        val nextScheduledEndMs = if (effectiveState is SleepGuardState.ScheduledLock) {
+            resolveLockEndEpochMs(effectiveState, nowInstant)
+        } else {
+            0L
+        }
+
+        // 僅在正式排程鎖定（ScheduledLock）啟動或延長時通知同步；TestLock 絕不送出 LockAlign！
+        if (effectiveState is SleepGuardState.ScheduledLock &&
+            (previous.guardState !is SleepGuardState.ScheduledLock || nextScheduledEndMs > prevScheduledEndMs)
+        ) {
+            val msg = effectiveState.settings.reminderMessage
+            val range = effectiveState.settings.formatWindowRange()
+            scope.launch {
+                runCatching {
+                    onScheduledLockChangedListener?.invoke(true, false, nextScheduledEndMs, msg, range)
+                }
+            }
+        }
+
+        if (alignedJustCleared || (previous.guardState is SleepGuardState.ScheduledLock && effectiveState !is SleepGuardState.ScheduledLock)) {
+            val activeEndNow = if (effectiveState is SleepGuardState.ScheduledLock) nextScheduledEndMs else 0L
+            scope.launch {
+                runCatching { onScheduledLockEndedListener?.invoke(activeEndNow) }
+            }
         }
 
         val delegate = enforcementDelegate
@@ -365,6 +558,45 @@ class SleepEngineCoordinator private constructor(
         }
 
         return snapshot
+    }
+
+    private fun resolveValidAlignedEnd(candidateEndMs: Long, nowMs: Long): Long {
+        if (candidateEndMs <= nowMs) return 0L
+        val diff = candidateEndMs - nowMs
+        if (diff <= 0L || diff > SyncProtocol.MAX_LOCK_ALIGN_DURATION_MS) return 0L
+        return candidateEndMs
+    }
+
+    private fun resolveActiveDirectLockEndMs(settings: SleepSettings, localNow: LocalDateTime): Long {
+        val activeEnd = settings.sanitized().toSchedulePolicy().getActiveWindowEnd(localNow) ?: return 0L
+        return activeEnd.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    }
+
+    private fun wouldWeakenActiveNightLock(
+        candidate: SleepSettings,
+        localNow: LocalDateTime,
+        activeEndMs: Long
+    ): Boolean {
+        if (!candidate.scheduleEnabled) return true
+        val newEnd = candidate.toSchedulePolicy().getActiveWindowEnd(localNow) ?: return true
+        val newEndMs = newEnd.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        return newEndMs < activeEndMs
+    }
+
+    private fun hasNightFieldsChanged(old: SleepSettings, next: SleepSettings): Boolean {
+        return old.scheduleEnabled != next.scheduleEnabled ||
+            old.startHour != next.startHour ||
+            old.startMinute != next.startMinute ||
+            old.durationMinutes != next.durationMinutes ||
+            old.enabledDays != next.enabledDays ||
+            old.preWarningMinutes != next.preWarningMinutes ||
+            old.reminderMessage != next.reminderMessage
+    }
+
+    private fun hasAudioFieldsChanged(old: SleepSettings, next: SleepSettings): Boolean {
+        return old.reminderMode != next.reminderMode ||
+            old.musicVolumePercent != next.musicVolumePercent ||
+            old.autoMuteOnLock != next.autoMuteOnLock
     }
 
     private fun resolveLockEndEpochMs(
