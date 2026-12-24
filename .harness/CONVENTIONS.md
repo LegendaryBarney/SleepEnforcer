@@ -28,6 +28,8 @@
   ```powershell
   .\gradlew.bat testDebugUnitTest lintDebug assembleDebug
   ```
+- **跨平台同步真實跨進程 Socket 對打閘門（R-20261224-sync-fix-and-ux-v2 起強制執行）**：
+  - 凡涉及跨平台同步協定、連線保活、狀態合併、或同步後 UI 刷新的變更，**嚴禁僅以單邊 Mock/Fake 宣告通過**；獨立 QA 必須於本機同時啟動**真實 Windows C# `SyncCoordinator` + `LanSyncTransport` 進程**與**真實 Android JVM Kotlin `SyncCoordinator` + `LanSyncTransport` 進程**，透過真實本機 TCP/UDP Socket 驗證：① 真實 QR 配對並穩定維持 `Connected` 超過 3 秒不閃跳 `Offline`；② Windows→Android 與 Android→Windows 雙向設定落地（含隱藏態 Windows `SettingsForm` 控制項刷新）；③ 取消勾選類別絕不覆蓋；④ 夜間鎖防反悔與結束時間對齊；⑤ 斷網／超時絕不假報已同步或更新 `LastSyncUtc`。
 
 ## 架構與寫法鐵則
 
