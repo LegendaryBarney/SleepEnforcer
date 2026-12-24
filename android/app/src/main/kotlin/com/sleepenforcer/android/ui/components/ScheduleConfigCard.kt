@@ -30,6 +30,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -56,11 +58,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sleepenforcer.android.platform.PermissionId
+import com.sleepenforcer.android.platform.PermissionSnapshot
 import com.sleepenforcer.android.ui.theme.SleepColors
 import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepSettings
@@ -69,14 +75,11 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 睡眠排程設定卡：
- * - 排程總開關
- * - 開始鎖定時間（Material 3 24 小時制 TimePicker 對話框）
- * - 持續時間（30/60/90/120 分快捷晶片 ＋ 5～480 分鐘自訂輸入框與即時夾限提示）
- * - 啟用星期（一～日圓形選取鈕 ＋ 每天/平日快捷按鈕 ＋ 未勾選星期琥珀色提示）
- * - 睡前預警（關閉 / 5 / 10 / 15 分鐘）
- * - 霸屏提醒標語（含 x / 40 即時字數計數）
- * - 儲存排程設定按鈕
+ * 睡眠排程設定卡（v1.4.0 收折瘦身版，對齊 design.md §7.1）：
+ * - 首屏常駐：缺漏權限提醒條（若缺必要權限）、總開關、開始鎖定時間、持續時間（30/60/90/120 + 自訂輸入）、
+ *   啟用星期（每天/平日 + 區間預覽）、單一「開啟睡前提醒」Checkbox、儲存按鈕。
+ * - 預設收折區 ①：「調整睡前提醒與舒眠音效」
+ * - 預設收折區 ②：「進階保護與個人化設定」（自動靜音、霸屏標語、系統權限檢核中心）
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -87,6 +90,8 @@ fun ScheduleConfigCard(
     hasUnsavedChanges: Boolean,
     isSaving: Boolean,
     isMelodyPreviewPlaying: Boolean,
+    permissionSnapshot: PermissionSnapshot,
+    onRequestPermission: (PermissionId) -> Unit,
     onScheduleEnabledChanged: (Boolean) -> Unit,
     onStartTimeChanged: (hour: Int, minute: Int) -> Unit,
     onDurationPresetSelected: (Int) -> Unit,
@@ -94,6 +99,7 @@ fun ScheduleConfigCard(
     onDayToggled: (DayOfWeek) -> Unit,
     onSelectEveryDay: () -> Unit,
     onSelectWeekdays: () -> Unit,
+    onPreWarningEnabledChanged: (Boolean) -> Unit,
     onPreWarningSelected: (Int) -> Unit,
     onReminderModeSelected: (ReminderMode) -> Unit,
     onMusicVolumeChanged: (Int) -> Unit,
@@ -104,13 +110,26 @@ fun ScheduleConfigCard(
     modifier: Modifier = Modifier
 ) {
     var showTimePickerDialog by rememberSaveable { mutableStateOf(false) }
+    var audioSectionExpanded by rememberSaveable { mutableStateOf(false) }
+    var advancedSectionExpanded by rememberSaveable { mutableStateOf(false) }
 
+    val missingRequiredCount = permissionSnapshot.missingRequiredItems().size
+    val preWarningEnabled = draftSettings.preWarningMinutes > 0
+    val clampedVolume = draftSettings.musicVolumePercent.coerceIn(
+        SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
+        SleepSettings.MAX_MUSIC_VOLUME_PERCENT
+    )
     val formattedStartTime = String.format(
         Locale.US,
         "%02d:%02d",
         draftSettings.startHour.coerceIn(0, 23),
         draftSettings.startMinute.coerceIn(0, 59)
     )
+    val reminderModeShortLabel = when (draftSettings.reminderMode) {
+        ReminderMode.AudioOnly -> "僅舒眠音樂"
+        ReminderMode.AudioAndNotification -> "音樂＋通知"
+        ReminderMode.NotificationOnly -> "僅畫面通知"
+    }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -121,7 +140,8 @@ fun ScheduleConfigCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
                 text = "睡眠排程設定",
@@ -129,7 +149,53 @@ fun ScheduleConfigCard(
                 color = SleepColors.TextPrimary
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            // 關鍵防呆：尚缺必要權限時於首屏保留精簡琥珀提示條＋一鍵展開權限引導（含「允許受限設定」）
+            if (missingRequiredCount > 0) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = SleepColors.PillWarnBg,
+                    border = BorderStroke(1.dp, SleepColors.PillWarnBorder)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = null,
+                            tint = SleepColors.PillWarnText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "尚缺 $missingRequiredCount 項必要權限（含「允許受限設定」前置引導與無障礙服務）",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = SleepColors.PillWarnText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = { advancedSectionExpanded = true },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, SleepColors.PillWarnText.copy(alpha = 0.7f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = SleepColors.CardSurface,
+                                contentColor = SleepColors.PillWarnText
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "查看",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
 
             // 1. 排程總開關
             Surface(
@@ -181,490 +247,526 @@ fun ScheduleConfigCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-
             // 2. 開始鎖定時間（點擊開啟 24 小時制 TimePicker）
-            Text(
-                text = "開始鎖定時間（24 小時制）",
-                style = MaterialTheme.typography.titleMedium,
-                color = SleepColors.TextPrimary
-            )
-            Spacer(modifier = Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "開始鎖定時間（24 小時制）",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SleepColors.TextPrimary
+                )
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { showTimePickerDialog = true },
+                    shape = RoundedCornerShape(14.dp),
+                    color = SleepColors.InputSurface,
+                    border = BorderStroke(1.dp, SleepColors.CardBorder)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = formattedStartTime,
+                                style = MaterialTheme.typography.headlineSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 26.sp,
+                                    fontFeatureSettings = "tnum"
+                                ),
+                                color = SleepColors.IceBlueLight
+                            )
+                            Text(
+                                text = "支援跨午夜排程（例：23:30 開始持續 90 分鐘）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SleepColors.TextSecondary
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "調整開始時間",
+                                tint = SleepColors.Indigo,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "調整",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = SleepColors.Indigo
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. 持續時間（快速晶片 + 自訂數字欄）
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "持續時間",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SleepColors.TextPrimary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SleepSettings.DURATION_PRESETS.forEach { preset ->
+                        val selected = durationInputText.toIntOrNull() == preset
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onDurationPresetSelected(preset) },
+                            label = { Text("$preset 分") },
+                            colors = sleepFilterChipColors()
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = durationInputText,
+                    onValueChange = onDurationInputChanged,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("自訂持續分鐘數（5～480 分鐘）") },
+                    suffix = { Text("分鐘", color = SleepColors.TextSecondary) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = isDurationOutOfRange,
+                    supportingText = {
+                        if (isDurationOutOfRange) {
+                            Text(
+                                text = "輸入超出範圍或空白，儲存時將自動夾限至 5～480 分鐘",
+                                color = SleepColors.Amber
+                            )
+                        } else {
+                            Text(
+                                text = "預計鎖定區間：${draftSettings.sanitized().formatWindowRange()}",
+                                color = SleepColors.TextSecondary
+                            )
+                        }
+                    },
+                    colors = sleepTextFieldColors(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+            }
+
+            HorizontalDivider(color = SleepColors.CardBorder)
+
+            // 4. 啟用星期
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "啟用星期",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = SleepColors.TextPrimary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        QuickDayPresetButton(
+                            label = "每天",
+                            selected = draftSettings.enabledDays == SleepSettings.EVERY_DAY,
+                            onClick = onSelectEveryDay
+                        )
+                        QuickDayPresetButton(
+                            label = "平日",
+                            selected = draftSettings.enabledDays == SleepSettings.WEEKDAYS,
+                            onClick = onSelectWeekdays
+                        )
+                    }
+                }
+                Text(
+                    text = "依鎖定開始時間所屬星期判定",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SleepColors.TextSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DayOfWeek.entries.forEach { day ->
+                        val selected = day in draftSettings.enabledDays
+                        DayCircleButton(
+                            label = shortChineseDay(day),
+                            selected = selected,
+                            onClick = { onDayToggled(day) }
+                        )
+                    }
+                }
+
+                if (draftSettings.enabledDays.isEmpty()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = SleepColors.AmberContainer,
+                        border = BorderStroke(1.dp, SleepColors.Amber.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = SleepColors.Amber,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "尚未勾選任何星期，排程不會自動觸發",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = SleepColors.Amber
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = SleepColors.CardBorder)
+
+            // 5. 單一「開啟睡前提醒」Checkbox（預設勾選，細節收折至下方）
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable { showTimePickerDialog = true },
-                shape = RoundedCornerShape(14.dp),
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onPreWarningEnabledChanged(!preWarningEnabled) },
+                shape = RoundedCornerShape(12.dp),
                 color = SleepColors.InputSurface,
-                border = BorderStroke(1.dp, SleepColors.CardBorder)
+                border = BorderStroke(
+                    1.dp,
+                    if (preWarningEnabled) SleepColors.CardBorderAccent else SleepColors.CardBorder
+                )
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Checkbox(
+                        checked = preWarningEnabled,
+                        onCheckedChange = onPreWarningEnabledChanged,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = SleepColors.IceBlue,
+                            uncheckedColor = SleepColors.TextSecondary,
+                            checkmarkColor = SleepColors.BgMidnight
+                        )
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = formattedStartTime,
-                            style = MaterialTheme.typography.headlineSmall.copy(
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                fontSize = 26.sp,
-                                fontFeatureSettings = "tnum"
-                            ),
-                            color = SleepColors.IceBlueLight
+                            text = "開啟睡前提醒",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SleepColors.TextPrimary
                         )
                         Text(
-                            text = "支援跨午夜排程（例：23:30 開始持續 90 分鐘）",
+                            text = if (preWarningEnabled) {
+                                "鎖前 ${draftSettings.preWarningMinutes} 分鐘與最後 1 分鐘 · $reminderModeShortLabel · 音量 $clampedVolume%"
+                            } else {
+                                "已關閉睡前預警，鎖定時間到達將直接進入黑屏守護"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = SleepColors.TextSecondary
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.Edit,
-                            contentDescription = "調整開始時間",
-                            tint = SleepColors.Indigo,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "調整",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = SleepColors.Indigo
-                        )
-                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
-
-            // 3. 持續時間（快速晶片 + 自訂數字欄）
-            Text(
-                text = "持續時間",
-                style = MaterialTheme.typography.titleMedium,
-                color = SleepColors.TextPrimary
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SleepSettings.DURATION_PRESETS.forEach { preset ->
-                    val selected = durationInputText.toIntOrNull() == preset
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onDurationPresetSelected(preset) },
-                        label = { Text("$preset 分") },
-                        colors = sleepFilterChipColors()
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            OutlinedTextField(
-                value = durationInputText,
-                onValueChange = onDurationInputChanged,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("自訂持續分鐘數（5～480 分鐘）") },
-                suffix = { Text("分鐘", color = SleepColors.TextSecondary) },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                isError = isDurationOutOfRange,
-                supportingText = {
-                    if (isDurationOutOfRange) {
-                        Text(
-                            text = "輸入超出範圍或空白，儲存時將自動夾限至 5～480 分鐘",
-                            color = SleepColors.Amber
-                        )
-                    } else {
-                        Text(
-                            text = "預計鎖定區間：${draftSettings.sanitized().formatWindowRange()}",
-                            color = SleepColors.TextSecondary
-                        )
-                    }
-                },
-                colors = sleepTextFieldColors(),
-                shape = RoundedCornerShape(12.dp)
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-            HorizontalDivider(color = SleepColors.CardBorder)
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // 4. 啟用星期
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "啟用星期",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = SleepColors.TextPrimary
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QuickDayPresetButton(
-                        label = "每天",
-                        selected = draftSettings.enabledDays == SleepSettings.EVERY_DAY,
-                        onClick = onSelectEveryDay
-                    )
-                    QuickDayPresetButton(
-                        label = "平日",
-                        selected = draftSettings.enabledDays == SleepSettings.WEEKDAYS,
-                        onClick = onSelectWeekdays
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "依鎖定開始時間所屬星期判定",
-                style = MaterialTheme.typography.bodySmall,
-                color = SleepColors.TextSecondary
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                DayOfWeek.entries.forEach { day ->
-                    val selected = day in draftSettings.enabledDays
-                    DayCircleButton(
-                        label = shortChineseDay(day),
-                        selected = selected,
-                        onClick = { onDayToggled(day) }
-                    )
-                }
-            }
-
-            if (draftSettings.enabledDays.isEmpty()) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = SleepColors.AmberContainer,
-                    border = BorderStroke(1.dp, SleepColors.Amber.copy(alpha = 0.45f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Warning,
-                            contentDescription = null,
-                            tint = SleepColors.Amber,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "尚未勾選任何星期，排程不會自動觸發",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            color = SleepColors.Amber
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(18.dp))
-            HorizontalDivider(color = SleepColors.CardBorder)
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // 5. 睡前預警與音訊體驗
-            Text(
-                text = "睡前預警時機",
-                style = MaterialTheme.typography.titleMedium,
-                color = SleepColors.TextPrimary
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SleepSettings.PRE_WARNING_OPTIONS.forEach { option ->
-                    val label = if (option == 0) "關閉" else "$option 分鐘"
-                    FilterChip(
-                        selected = draftSettings.preWarningMinutes == option,
-                        onClick = { onPreWarningSelected(option) },
-                        label = { Text(label) },
-                        colors = sleepFilterChipColors()
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "啟用後將於鎖定前最後 1 分鐘再次提醒",
-                style = MaterialTheme.typography.bodySmall,
-                color = SleepColors.TextSecondary
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // 5b. 提醒方式（僅舒眠音樂 / 音樂＋通知 / 僅畫面通知）
-            Text(
-                text = "睡前提醒方式",
-                style = MaterialTheme.typography.titleMedium,
-                color = SleepColors.TextPrimary
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = draftSettings.reminderMode == ReminderMode.AudioOnly,
-                    onClick = { onReminderModeSelected(ReminderMode.AudioOnly) },
-                    label = { Text("僅舒眠音樂（不彈通知）") },
-                    colors = sleepFilterChipColors()
-                )
-                FilterChip(
-                    selected = draftSettings.reminderMode == ReminderMode.AudioAndNotification,
-                    onClick = { onReminderModeSelected(ReminderMode.AudioAndNotification) },
-                    label = { Text("音樂 ＋ 通知") },
-                    colors = sleepFilterChipColors()
-                )
-                FilterChip(
-                    selected = draftSettings.reminderMode == ReminderMode.NotificationOnly,
-                    onClick = { onReminderModeSelected(ReminderMode.NotificationOnly) },
-                    label = { Text("僅畫面通知") },
-                    colors = sleepFilterChipColors()
-                )
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = when {
-                    draftSettings.preWarningMinutes <= 0 ->
-                        "已關閉睡前預警，不會播放旋律或發送通知"
-                    draftSettings.reminderMode == ReminderMode.AudioOnly ->
-                        "不彈畫面通知，以輕柔旋律提醒準備就寢"
-                    draftSettings.reminderMode == ReminderMode.AudioAndNotification ->
-                        "同時播放輕柔舒眠旋律並發送系統畫面通知"
-                    else ->
-                        "僅發送系統畫面通知，完全不出聲"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = SleepColors.TextSecondary
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // 5c. 舒眠音樂音量與即時試聽
-            val clampedVolume = draftSettings.musicVolumePercent.coerceIn(
-                SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
-                SleepSettings.MAX_MUSIC_VOLUME_PERCENT
-            )
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = SleepColors.InputSurface,
-                border = BorderStroke(1.dp, SleepColors.CardBorder)
+            // 預設收折區 ①：調整睡前提醒與舒眠音效
+            CollapsibleSection(
+                title = "調整睡前提醒與舒眠音效",
+                expanded = audioSectionExpanded,
+                onToggle = { audioSectionExpanded = !audioSectionExpanded }
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .alpha(if (preWarningEnabled) 1f else 0.55f),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    if (!preWarningEnabled) {
+                        CalloutStrip(
+                            text = "上方未勾選「開啟睡前提醒」，目前不會播放旋律或發送通知；勾選後即可調整以下細項。",
+                            stripeColor = SleepColors.PillWarnText,
+                            bgColor = SleepColors.PillWarnBg,
+                            borderColor = SleepColors.PillWarnBorder,
+                            textColor = SleepColors.PillWarnText
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "舒眠音樂音量",
+                            text = "提前預警分鐘數",
                             style = MaterialTheme.typography.titleMedium,
                             color = SleepColors.TextPrimary
                         )
-                        Text(
-                            text = "$clampedVolume%",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontFeatureSettings = "tnum"
-                            ),
-                            color = SleepColors.Indigo
-                        )
-                    }
-                    Slider(
-                        value = clampedVolume.toFloat(),
-                        onValueChange = { rawValue ->
-                            onMusicVolumeChanged(
-                                rawValue.roundToInt().coerceIn(
-                                    SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
-                                    SleepSettings.MAX_MUSIC_VOLUME_PERCENT
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(5, 10, 15).forEach { option ->
+                                FilterChip(
+                                    selected = preWarningEnabled && draftSettings.preWarningMinutes == option,
+                                    enabled = preWarningEnabled,
+                                    onClick = { onPreWarningSelected(option) },
+                                    label = { Text("$option 分鐘") },
+                                    colors = sleepFilterChipColors()
                                 )
-                            )
-                        },
-                        valueRange = SleepSettings.MIN_MUSIC_VOLUME_PERCENT.toFloat()..
-                            SleepSettings.MAX_MUSIC_VOLUME_PERCENT.toFloat(),
-                        steps = 17,
-                        colors = SliderDefaults.colors(
-                            thumbColor = SleepColors.Indigo,
-                            activeTrackColor = SleepColors.Indigo,
-                            inactiveTrackColor = SleepColors.CardBorder,
-                            activeTickColor = SleepColors.IndigoContainer,
-                            inactiveTickColor = SleepColors.TextMuted.copy(alpha = 0.4f)
-                        )
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    OutlinedButton(
-                        onClick = onToggleMelodyPreview,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (isMelodyPreviewPlaying) SleepColors.Amber else SleepColors.Indigo
-                        ),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (isMelodyPreviewPlaying) {
-                                SleepColors.AmberContainer
-                            } else {
-                                SleepColors.IndigoContainer
-                            },
-                            contentColor = if (isMelodyPreviewPlaying) {
-                                SleepColors.Amber
-                            } else {
-                                SleepColors.TextPrimary
                             }
-                        )
-                    ) {
-                        Icon(
-                            imageVector = if (isMelodyPreviewPlaying) {
-                                Icons.Rounded.Close
-                            } else {
-                                Icons.Rounded.PlayArrow
-                            },
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        }
                         Text(
-                            text = if (isMelodyPreviewPlaying) "停止試聽" else "試聽舒眠音樂",
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // 5d. 鎖定時自動靜音開關
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = SleepColors.InputSurface,
-                border = BorderStroke(1.dp, SleepColors.CardBorder)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "鎖定時自動靜音",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = SleepColors.TextPrimary
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "僅靜音媒體聲道，結束後自動恢復原音量；絕不影響來電鈴聲與鬧鐘",
+                            text = "啟用後將於鎖定前最後 1 分鐘再次提醒",
                             style = MaterialTheme.typography.bodySmall,
                             color = SleepColors.TextSecondary
                         )
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Switch(
-                        checked = draftSettings.autoMuteOnLock,
-                        onCheckedChange = onAutoMuteOnLockChanged,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = SleepColors.Background,
-                            checkedTrackColor = SleepColors.Emerald,
-                            uncheckedThumbColor = SleepColors.TextSecondary,
-                            uncheckedTrackColor = SleepColors.CardSurface,
-                            uncheckedBorderColor = SleepColors.CardBorder
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "睡前提醒方式",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = SleepColors.TextPrimary
                         )
-                    )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = draftSettings.reminderMode == ReminderMode.AudioOnly,
+                                enabled = preWarningEnabled,
+                                onClick = { onReminderModeSelected(ReminderMode.AudioOnly) },
+                                label = { Text("僅舒眠音樂（不彈通知）") },
+                                colors = sleepFilterChipColors()
+                            )
+                            FilterChip(
+                                selected = draftSettings.reminderMode == ReminderMode.AudioAndNotification,
+                                enabled = preWarningEnabled,
+                                onClick = { onReminderModeSelected(ReminderMode.AudioAndNotification) },
+                                label = { Text("音樂 ＋ 通知") },
+                                colors = sleepFilterChipColors()
+                            )
+                            FilterChip(
+                                selected = draftSettings.reminderMode == ReminderMode.NotificationOnly,
+                                enabled = preWarningEnabled,
+                                onClick = { onReminderModeSelected(ReminderMode.NotificationOnly) },
+                                label = { Text("僅畫面通知") },
+                                colors = sleepFilterChipColors()
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = SleepColors.InputSurface,
+                        border = BorderStroke(1.dp, SleepColors.CardBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "舒眠音樂音量",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = SleepColors.TextPrimary
+                                )
+                                Text(
+                                    text = "$clampedVolume%",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = SleepColors.Indigo
+                                )
+                            }
+                            Slider(
+                                value = clampedVolume.toFloat(),
+                                enabled = preWarningEnabled,
+                                onValueChange = { rawValue ->
+                                    onMusicVolumeChanged(
+                                        rawValue.roundToInt().coerceIn(
+                                            SleepSettings.MIN_MUSIC_VOLUME_PERCENT,
+                                            SleepSettings.MAX_MUSIC_VOLUME_PERCENT
+                                        )
+                                    )
+                                },
+                                valueRange = SleepSettings.MIN_MUSIC_VOLUME_PERCENT.toFloat()..
+                                    SleepSettings.MAX_MUSIC_VOLUME_PERCENT.toFloat(),
+                                steps = 17,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = SleepColors.Indigo,
+                                    activeTrackColor = SleepColors.Indigo,
+                                    inactiveTrackColor = SleepColors.CardBorder,
+                                    activeTickColor = SleepColors.IndigoContainer,
+                                    inactiveTickColor = SleepColors.TextMuted.copy(alpha = 0.4f)
+                                )
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            OutlinedButton(
+                                onClick = onToggleMelodyPreview,
+                                enabled = preWarningEnabled,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (isMelodyPreviewPlaying) SleepColors.Amber else SleepColors.Indigo
+                                ),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (isMelodyPreviewPlaying) {
+                                        SleepColors.AmberContainer
+                                    } else {
+                                        SleepColors.IndigoContainer
+                                    },
+                                    contentColor = if (isMelodyPreviewPlaying) {
+                                        SleepColors.Amber
+                                    } else {
+                                        SleepColors.TextPrimary
+                                    }
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = if (isMelodyPreviewPlaying) {
+                                        Icons.Rounded.Close
+                                    } else {
+                                        Icons.Rounded.PlayArrow
+                                    },
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isMelodyPreviewPlaying) "停止試聽" else "試聽舒眠音樂",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
-
-            // 6. 霸屏提醒標語
-            val messageLength = draftSettings.reminderMessage.length
-            val isTooLong = messageLength > SleepSettings.MAX_REMINDER_LENGTH
-            OutlinedTextField(
-                value = draftSettings.reminderMessage,
-                onValueChange = onReminderMessageChanged,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("霸屏提醒標語") },
-                placeholder = {
-                    Text(
-                        text = SleepSettings.DEFAULT_REMINDER_MESSAGE,
-                        color = SleepColors.TextMuted
-                    )
-                },
-                singleLine = true,
-                isError = isTooLong,
-                supportingText = {
-                    Row(
+            // 預設收折區 ②：進階保護與個人化設定（含自動靜音、霸屏標語與系統權限檢核明細）
+            CollapsibleSection(
+                title = "進階保護與個人化設定",
+                expanded = advancedSectionExpanded,
+                onToggle = { advancedSectionExpanded = !advancedSectionExpanded },
+                badgeText = if (missingRequiredCount > 0) "尚缺 $missingRequiredCount 項" else null,
+                badgeIsWarning = missingRequiredCount > 0
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    // 鎖定時自動靜音
+                    Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        shape = RoundedCornerShape(12.dp),
+                        color = SleepColors.InputSurface,
+                        border = BorderStroke(1.dp, SleepColors.CardBorder)
                     ) {
-                        Text(
-                            text = when {
-                                isTooLong -> "超過 40 字，儲存時將自動截斷"
-                                draftSettings.reminderMessage.isBlank() ->
-                                    "留空儲存自動恢復為「${SleepSettings.DEFAULT_REMINDER_MESSAGE}」"
-                                else -> "留空儲存自動恢復為「${SleepSettings.DEFAULT_REMINDER_MESSAGE}」"
-                            },
-                            color = if (isTooLong) SleepColors.Amber else SleepColors.TextSecondary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "$messageLength / ${SleepSettings.MAX_REMINDER_LENGTH}",
-                            color = if (isTooLong) SleepColors.Amber else SleepColors.TextSecondary
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "鎖定時自動靜音",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = SleepColors.TextPrimary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "僅靜音媒體聲道，結束後自動恢復原音量；絕不影響來電鈴聲與鬧鐘",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SleepColors.TextSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = draftSettings.autoMuteOnLock,
+                                onCheckedChange = onAutoMuteOnLockChanged,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = SleepColors.Background,
+                                    checkedTrackColor = SleepColors.Emerald,
+                                    uncheckedThumbColor = SleepColors.TextSecondary,
+                                    uncheckedTrackColor = SleepColors.CardSurface,
+                                    uncheckedBorderColor = SleepColors.CardBorder
+                                )
+                            )
+                        }
                     }
-                },
-                colors = sleepTextFieldColors(),
-                shape = RoundedCornerShape(12.dp)
-            )
 
-            Spacer(modifier = Modifier.height(14.dp))
-            CalloutStrip(
-                text = when {
-                    draftSettings.preWarningMinutes <= 0 ->
-                        "\u25CF 已關閉睡前預警，鎖定時間到達時將直接進入全螢幕黑屏守護。"
-                    draftSettings.reminderMode == ReminderMode.AudioOnly ->
-                        "\u266A 睡前 ${draftSettings.preWarningMinutes} 分鐘與最後 1 分鐘播放舒眠旋律（不彈通知）。"
-                    draftSettings.reminderMode == ReminderMode.AudioAndNotification ->
-                        "\u266A 睡前 ${draftSettings.preWarningMinutes} 分鐘同時播放舒眠旋律並發送收尾通知。"
-                    else ->
-                        "\u25CF 睡前 ${draftSettings.preWarningMinutes} 分鐘僅發送系統通知（完全不出聲）。"
+                    // 霸屏提醒標語（上限 40 字）
+                    val messageLength = draftSettings.reminderMessage.length
+                    val isTooLong = messageLength > SleepSettings.MAX_REMINDER_LENGTH
+                    OutlinedTextField(
+                        value = draftSettings.reminderMessage,
+                        onValueChange = onReminderMessageChanged,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("霸屏提醒標語") },
+                        placeholder = {
+                            Text(
+                                text = SleepSettings.DEFAULT_REMINDER_MESSAGE,
+                                color = SleepColors.TextMuted
+                            )
+                        },
+                        singleLine = true,
+                        isError = isTooLong,
+                        supportingText = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (isTooLong) {
+                                        "超過 40 字，儲存時將自動截斷"
+                                    } else {
+                                        "留空儲存自動恢復為「${SleepSettings.DEFAULT_REMINDER_MESSAGE}」"
+                                    },
+                                    color = if (isTooLong) SleepColors.Amber else SleepColors.TextSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "$messageLength / ${SleepSettings.MAX_REMINDER_LENGTH}",
+                                    color = if (isTooLong) SleepColors.Amber else SleepColors.TextSecondary
+                                )
+                            }
+                        },
+                        colors = sleepTextFieldColors(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    HorizontalDivider(color = SleepColors.Divider)
+
+                    // 內嵌系統權限檢核明細（含「允許受限設定」前置步驟）
+                    PermissionCenterCard(
+                        permissionSnapshot = permissionSnapshot,
+                        onRequestPermission = onRequestPermission,
+                        embedded = true
+                    )
                 }
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
+            }
 
             if (hasUnsavedChanges) {
                 Text(
                     text = "\u25CF 有尚未儲存的排程變更",
                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = SleepColors.Amber,
-                    modifier = Modifier.padding(bottom = 8.dp)
+                    color = SleepColors.Amber
                 )
             }
 
-            // 7. 儲存按鈕
+            // 儲存按鈕
             Button(
                 onClick = onSaveClick,
                 enabled = !isSaving,

@@ -61,6 +61,11 @@ object SleepColors {
     val CalloutBorder = Color(0xFF1E3550)
     val CalloutStripe = Color(0xFF38BDF8)
 
+    // 遊戲血條（HP）獎勵色階（對齊 design.md §6.3）
+    val HpEmeraldBright = Color(0xFF34D399)
+    val HpFullStart = Color(0xFF22C55E)
+    val HpFullEnd = Color(0xFF7DD3FC)
+
     // 向下相容別名
     val Background = BgMidnight
     val Emerald = PillActiveText

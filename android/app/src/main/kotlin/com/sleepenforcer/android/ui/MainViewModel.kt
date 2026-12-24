@@ -8,6 +8,7 @@ import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.engine.TriggerSource
 import com.sleepenforcer.android.platform.PermissionItemStatus
 import com.sleepenforcer.android.platform.PermissionSnapshot
+import com.sleepenforcer.android.sync.SyncConnectionState
 import com.sleepenforcer.android.sync.SyncCoordinator
 import com.sleepenforcer.android.sync.SyncPairOutcome
 import com.sleepenforcer.android.sync.SyncStatusSnapshot
@@ -23,6 +24,7 @@ import com.sleepenforcer.domain.sync.SyncFlags
 import com.sleepenforcer.domain.sync.SyncProtocol
 import com.sleepenforcer.domain.update.UpdateCheckResult
 import com.sleepenforcer.domain.update.UpdateState
+import com.sleepenforcer.domain.work.DailyHealthStats
 import com.sleepenforcer.domain.work.SedentaryPreset
 import com.sleepenforcer.domain.work.WorkGuardSettings
 import com.sleepenforcer.domain.work.WorkGuardSnapshot
@@ -37,6 +39,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.DayOfWeek
 import java.time.Duration
+import java.time.LocalDate
 import java.time.LocalDateTime
 
 /**
@@ -178,6 +181,7 @@ interface WorkGuardGateway {
     val settingsFlow: Flow<WorkGuardSettings>
     val snapshot: StateFlow<WorkGuardSnapshot>
     val sensorStatus: StateFlow<WorkSensorStatus>
+    val healthStats: StateFlow<DailyHealthStats>
     suspend fun saveSettings(settings: WorkGuardSettings): WorkGuardSettings
     fun startEyeCarePreview(durationSeconds: Int = WorkGuardSettings.DEFAULT_EYE_CARE_PREVIEW_SECONDS): Boolean
     fun startSedentaryBreakTest(durationSeconds: Int = WorkGuardSettings.DEFAULT_SEDENTARY_TEST_SECONDS): Boolean
@@ -199,6 +203,9 @@ class CoordinatorWorkGuardGateway(
     override val sensorStatus: StateFlow<WorkSensorStatus>
         get() = coordinator.sensorStatus
 
+    override val healthStats: StateFlow<DailyHealthStats>
+        get() = coordinator.healthStats
+
     override suspend fun saveSettings(settings: WorkGuardSettings): WorkGuardSettings =
         coordinator.saveSettings(settings)
 
@@ -217,6 +224,8 @@ private object NoOpWorkGuardGateway : WorkGuardGateway {
     override val settingsFlow: Flow<WorkGuardSettings> = settings
     override val snapshot: StateFlow<WorkGuardSnapshot> = MutableStateFlow(defaultWorkGuardSnapshot())
     override val sensorStatus: StateFlow<WorkSensorStatus> = MutableStateFlow(WorkSensorStatus())
+    override val healthStats: StateFlow<DailyHealthStats> =
+        MutableStateFlow(DailyHealthStats.initialFor(LocalDate.now()))
     override suspend fun saveSettings(settings: WorkGuardSettings): WorkGuardSettings = settings.sanitized()
     override fun startEyeCarePreview(durationSeconds: Int): Boolean = false
     override fun startSedentaryBreakTest(durationSeconds: Int): Boolean = false
@@ -336,6 +345,7 @@ data class MainUiState(
     val workIsSaving: Boolean = false,
     val workSnapshot: WorkGuardSnapshot = defaultWorkGuardSnapshot(),
     val workSensorStatus: WorkSensorStatus = WorkSensorStatus(),
+    val healthStats: DailyHealthStats = DailyHealthStats.initialFor(LocalDate.now()),
     val syncSnapshot: SyncStatusSnapshot = SyncStatusSnapshot(),
     val syncIsPairing: Boolean = false,
     val syncIsSyncing: Boolean = false,
@@ -384,6 +394,7 @@ class MainViewModel(
     private var hasInitializedSettings: Boolean = false
     private var hasInitializedWorkSettings: Boolean = false
     private var lastShownTestCompletedEventId: Long = 0L
+    private var lastNonZeroPreWarningMinutes: Int = SleepSettings.DEFAULT_PRE_WARNING_MINUTES
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -394,6 +405,7 @@ class MainViewModel(
             updateSnapshot = effectiveUpdateGateway.snapshot.value,
             workSnapshot = effectiveWorkGateway.snapshot.value,
             workSensorStatus = effectiveWorkGateway.sensorStatus.value,
+            healthStats = effectiveWorkGateway.healthStats.value,
             syncSnapshot = effectiveSyncGateway.statusSnapshot.value
         )
     )
@@ -407,6 +419,7 @@ class MainViewModel(
         observeWorkSettings()
         observeWorkSnapshot()
         observeWorkSensorStatus()
+        observeWorkHealthStats()
         observeSyncSnapshot()
         if (startClockTicker) {
             startClockUpdates()
@@ -436,9 +449,15 @@ class MainViewModel(
                             workHasUnsavedChanges = false
                         )
                     } else {
+                        val remoteChanged = !current.workIsSaving && clean != current.workSavedSettings
                         current.copy(
                             workSavedSettings = clean,
-                            workHasUnsavedChanges = current.workDraftSettings != clean
+                            workHasUnsavedChanges = current.workDraftSettings != clean,
+                            snackbarMessage = if (remoteChanged) {
+                                MSG_REMOTE_SETTINGS_RECEIVED_WHILE_DIRTY
+                            } else {
+                                current.snackbarMessage
+                            }
                         )
                     }
                 }
@@ -458,6 +477,14 @@ class MainViewModel(
         viewModelScope.launch {
             effectiveWorkGateway.sensorStatus.collect { status ->
                 _uiState.update { it.copy(workSensorStatus = status) }
+            }
+        }
+    }
+
+    private fun observeWorkHealthStats() {
+        viewModelScope.launch {
+            effectiveWorkGateway.healthStats.collect { stats ->
+                _uiState.update { it.copy(healthStats = stats) }
             }
         }
     }
@@ -487,6 +514,9 @@ class MainViewModel(
                 _uiState.update { current ->
                     if (!hasInitializedSettings || !current.hasUnsavedChanges) {
                         hasInitializedSettings = true
+                        if (clean.preWarningMinutes > 0) {
+                            lastNonZeroPreWarningMinutes = clean.preWarningMinutes
+                        }
                         current.copy(
                             savedSettings = clean,
                             draftSettings = clean,
@@ -494,13 +524,19 @@ class MainViewModel(
                             hasUnsavedChanges = false
                         )
                     } else {
+                        val remoteChanged = !current.isSaving && clean != current.savedSettings
                         current.copy(
                             savedSettings = clean,
                             hasUnsavedChanges = computeHasUnsavedChanges(
                                 saved = clean,
                                 draft = current.draftSettings,
                                 durationText = current.durationInputText
-                            )
+                            ),
+                            snackbarMessage = if (remoteChanged) {
+                                MSG_REMOTE_SETTINGS_RECEIVED_WHILE_DIRTY
+                            } else {
+                                current.snackbarMessage
+                            }
                         )
                     }
                 }
@@ -639,11 +675,29 @@ class MainViewModel(
         updateDraft { it.copy(enabledDays = SleepSettings.WEEKDAYS) }
     }
 
+    fun onPreWarningEnabledChanged(enabled: Boolean) {
+        if (!enabled) {
+            val currentMinutes = _uiState.value.draftSettings.preWarningMinutes
+            if (currentMinutes > 0) {
+                lastNonZeroPreWarningMinutes = currentMinutes
+            }
+            updateDraft { it.copy(preWarningMinutes = 0) }
+        } else {
+            val restored = lastNonZeroPreWarningMinutes
+                .takeIf { it in 1..SleepSettings.MAX_PRE_WARNING_MINUTES }
+                ?: SleepSettings.DEFAULT_PRE_WARNING_MINUTES
+            updateDraft { it.copy(preWarningMinutes = restored) }
+        }
+    }
+
     fun onPreWarningSelected(minutes: Int) {
         val safeMinutes = if (minutes in 0..SleepSettings.MAX_PRE_WARNING_MINUTES) {
             minutes
         } else {
             SleepSettings.DEFAULT_PRE_WARNING_MINUTES
+        }
+        if (safeMinutes > 0) {
+            lastNonZeroPreWarningMinutes = safeMinutes
         }
         updateDraft { it.copy(preWarningMinutes = safeMinutes) }
     }
@@ -1097,11 +1151,19 @@ class MainViewModel(
         _uiState.update { it.copy(syncIsSyncing = true) }
         viewModelScope.launch {
             val updated = effectiveSyncGateway.triggerImmediateSync()
+            val feedbackMessage = when {
+                !updated.lastErrorMessage.isNullOrBlank() -> updated.lastErrorMessage
+                updated.connectionState != SyncConnectionState.Connected ->
+                    updated.statusMessage.ifBlank { "尚未連線，無法完成同步" }
+                updated.statusMessage.contains("舊版電腦") -> updated.statusMessage
+                updated.statusMessage.contains("剛才同步") -> MSG_SYNC_COMPLETED
+                else -> updated.statusMessage.ifBlank { "尚未收到電腦同步資料" }
+            }
             _uiState.update {
                 it.copy(
                     syncSnapshot = updated,
                     syncIsSyncing = false,
-                    snackbarMessage = updated.lastErrorMessage ?: MSG_SYNC_COMPLETED
+                    snackbarMessage = feedbackMessage
                 )
             }
         }
@@ -1271,6 +1333,7 @@ class MainViewModel(
             "目前正在通話或來電中，暫停播放試聽音樂"
         const val MSG_SYNC_COMPLETED = "已完成同步狀態交換"
         const val MSG_SYNC_UNPAIRED = "已解除裝置配對"
+        const val MSG_REMOTE_SETTINGS_RECEIVED_WHILE_DIRTY = "已收到電腦同步新設定，請確認或重新儲存"
 
         fun factory(
             coordinator: SleepEngineCoordinator,

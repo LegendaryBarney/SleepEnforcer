@@ -4,6 +4,7 @@ import com.sleepenforcer.android.engine.LockRuntimeSnapshot
 import com.sleepenforcer.android.engine.TriggerSource
 import com.sleepenforcer.android.platform.PermissionSnapshot
 import com.sleepenforcer.android.sync.SyncConnectionState
+import com.sleepenforcer.android.sync.SyncCoordinator
 import com.sleepenforcer.android.sync.SyncPairOutcome
 import com.sleepenforcer.android.sync.SyncStatusSnapshot
 import com.sleepenforcer.android.ui.MainTab
@@ -12,9 +13,12 @@ import com.sleepenforcer.android.ui.SleepEngineGateway
 import com.sleepenforcer.android.ui.SyncGateway
 import com.sleepenforcer.android.ui.WorkGuardGateway
 import com.sleepenforcer.android.work.WorkSensorStatus
+import com.sleepenforcer.domain.ReminderMode
 import com.sleepenforcer.domain.SleepGuardState
 import com.sleepenforcer.domain.SleepSettings
 import com.sleepenforcer.domain.sync.SyncFlags
+import com.sleepenforcer.domain.work.DailyHealthStats
+import com.sleepenforcer.domain.work.HpFeedbackTier
 import com.sleepenforcer.domain.work.SedentaryPreset
 import com.sleepenforcer.domain.work.WorkGuardSettings
 import com.sleepenforcer.domain.work.WorkGuardSnapshot
@@ -33,12 +37,14 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.time.DayOfWeek
 import java.time.Duration
+import java.time.LocalDate
 import java.time.LocalDateTime
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -276,11 +282,165 @@ class MainViewModelSyncAndWorkTest {
         assertTrue(viewModel.uiState.value.syncSnapshot.paired)
     }
 
+    @Test
+    fun healthStatsExposeAndPropagateUpdatesFromWorkGuardGateway() = runTest {
+        val workGateway = FakeWorkGuardGateway()
+        val viewModel = createViewModel(workGateway = workGateway)
+        advanceUntilIdle()
+
+        assertEquals(DailyHealthStats.INITIAL_HP, viewModel.uiState.value.healthStats.eyeHp)
+        assertEquals(DailyHealthStats.INITIAL_HP, viewModel.uiState.value.healthStats.sedentaryHp)
+
+        val updated = DailyHealthStats(
+            dateIso = "2026-12-24",
+            eyeRemindedCount = 3,
+            eyeCompletedCount = 3,
+            eyeHp = 90,
+            sedentaryRemindedCount = 2,
+            sedentaryCompletedCount = 1,
+            sedentaryHp = 55
+        )
+        workGateway.emitHealthStats(updated)
+        advanceUntilIdle()
+
+        val actual = viewModel.uiState.value.healthStats
+        assertEquals(updated, actual)
+        assertEquals(HpFeedbackTier.Great, actual.eyeFeedbackTier())
+        assertEquals("超棒！", actual.eyeFeedbackMessage())
+        assertEquals(HpFeedbackTier.Steady, actual.sedentaryFeedbackTier())
+        assertEquals("還不錯，再多休息一下會更穩", actual.sedentaryFeedbackMessage())
+    }
+
+    @Test
+    fun preWarningCheckboxDisablesAndRestoresMinutesWhilePreservingAudioPrefs() = runTest {
+        val viewModel = createViewModel()
+        advanceUntilIdle()
+
+        viewModel.onReminderModeSelected(ReminderMode.AudioAndNotification)
+        viewModel.onMusicVolumeChanged(85)
+        viewModel.onPreWarningSelected(10)
+
+        viewModel.onPreWarningEnabledChanged(false)
+        assertEquals(0, viewModel.uiState.value.draftSettings.preWarningMinutes)
+        assertEquals(ReminderMode.AudioAndNotification, viewModel.uiState.value.draftSettings.reminderMode)
+        assertEquals(85, viewModel.uiState.value.draftSettings.musicVolumePercent)
+        assertTrue(viewModel.uiState.value.hasUnsavedChanges)
+
+        viewModel.onPreWarningEnabledChanged(true)
+        assertEquals(10, viewModel.uiState.value.draftSettings.preWarningMinutes)
+        assertEquals(ReminderMode.AudioAndNotification, viewModel.uiState.value.draftSettings.reminderMode)
+        assertEquals(85, viewModel.uiState.value.draftSettings.musicVolumePercent)
+
+        // 若初始已儲存為關閉（0），重新勾選應還原預設 5 分鐘
+        val sleepGateway = MinimalSleepEngineGateway(
+            initialSettings = SleepSettings(preWarningMinutes = 0)
+        )
+        val vmDisabled = createViewModel(sleepGateway = sleepGateway)
+        advanceUntilIdle()
+        vmDisabled.onPreWarningEnabledChanged(true)
+        assertEquals(SleepSettings.DEFAULT_PRE_WARNING_MINUTES, vmDisabled.uiState.value.draftSettings.preWarningMinutes)
+    }
+
+    @Test
+    fun remoteSettingsUpdateWhileDirtyShowsSnackbarWithoutOverwritingDraft() = runTest {
+        val sleepGateway = MinimalSleepEngineGateway()
+        val workGateway = FakeWorkGuardGateway()
+        val viewModel = createViewModel(sleepGateway = sleepGateway, workGateway = workGateway)
+        advanceUntilIdle()
+
+        // 夜間設定有未存變更時收到遠端新設定
+        viewModel.onStartTimeChanged(3, 0)
+        assertTrue(viewModel.uiState.value.hasUnsavedChanges)
+        sleepGateway.emitRemoteSettings(SleepSettings(startHour = 2, startMinute = 15))
+        advanceUntilIdle()
+
+        assertEquals(2, viewModel.uiState.value.savedSettings.startHour)
+        assertEquals(15, viewModel.uiState.value.savedSettings.startMinute)
+        assertEquals(3, viewModel.uiState.value.draftSettings.startHour)
+        assertEquals(MainViewModel.MSG_REMOTE_SETTINGS_RECEIVED_WHILE_DIRTY, viewModel.uiState.value.snackbarMessage)
+
+        // 久坐設定有未存變更時收到遠端新設定
+        viewModel.consumeSnackbarMessage()
+        viewModel.onWorkEyeIntervalChanged(35)
+        assertTrue(viewModel.uiState.value.workHasUnsavedChanges)
+        workGateway.emitRemoteSettings(WorkGuardSettings(eyeIntervalMinutes = 40))
+        advanceUntilIdle()
+
+        assertEquals(40, viewModel.uiState.value.workSavedSettings.eyeIntervalMinutes)
+        assertEquals(35, viewModel.uiState.value.workDraftSettings.eyeIntervalMinutes)
+        assertEquals(MainViewModel.MSG_REMOTE_SETTINGS_RECEIVED_WHILE_DIRTY, viewModel.uiState.value.snackbarMessage)
+    }
+
+    @Test
+    fun immediateSyncDoesNotFakeSuccessWhenOfflineOrLegacySyncAck() = runTest {
+        val syncGateway = FakeSyncGateway()
+        val viewModel = createViewModel(syncGateway = syncGateway)
+        advanceUntilIdle()
+
+        // A: 離線且 lastErrorMessage 為空 -> 絕不假報完成
+        syncGateway.nextImmediateSyncSnapshot = SyncStatusSnapshot(
+            connectionState = SyncConnectionState.Offline,
+            paired = true,
+            statusMessage = "未在同區網（離線照常守護）",
+            lastErrorMessage = null
+        )
+        viewModel.onTriggerImmediateSync()
+        advanceUntilIdle()
+        assertNotEquals(MainViewModel.MSG_SYNC_COMPLETED, viewModel.uiState.value.snackbarMessage)
+        assertEquals("未在同區網（離線照常守護）", viewModel.uiState.value.snackbarMessage)
+
+        // B: 舊版電腦 SyncAck（Connected 但提示舊版且無「剛才同步」）-> 絕不假報完成
+        syncGateway.nextImmediateSyncSnapshot = SyncStatusSnapshot(
+            connectionState = SyncConnectionState.Connected,
+            paired = true,
+            statusMessage = SyncCoordinator.MSG_LEGACY_HOST_UPDATE_HINT,
+            lastErrorMessage = null
+        )
+        viewModel.onTriggerImmediateSync()
+        advanceUntilIdle()
+        assertNotEquals(MainViewModel.MSG_SYNC_COMPLETED, viewModel.uiState.value.snackbarMessage)
+        assertEquals(SyncCoordinator.MSG_LEGACY_HOST_UPDATE_HINT, viewModel.uiState.value.snackbarMessage)
+
+        // C: Connected 但未含「剛才同步」-> 絕不假報完成
+        syncGateway.nextImmediateSyncSnapshot = SyncStatusSnapshot(
+            connectionState = SyncConnectionState.Connected,
+            paired = true,
+            statusMessage = "已連線",
+            lastErrorMessage = null
+        )
+        viewModel.onTriggerImmediateSync()
+        advanceUntilIdle()
+        assertNotEquals(MainViewModel.MSG_SYNC_COMPLETED, viewModel.uiState.value.snackbarMessage)
+
+        // D: 有明確錯誤 -> 優先顯示 lastErrorMessage
+        syncGateway.nextImmediateSyncSnapshot = SyncStatusSnapshot(
+            connectionState = SyncConnectionState.Error,
+            paired = true,
+            statusMessage = "同步失敗",
+            lastErrorMessage = "連線逾時"
+        )
+        viewModel.onTriggerImmediateSync()
+        advanceUntilIdle()
+        assertEquals("連線逾時", viewModel.uiState.value.snackbarMessage)
+
+        // E: 真正收到 StateExchange（Connected + 剛才同步）-> 才顯示完成
+        syncGateway.nextImmediateSyncSnapshot = SyncStatusSnapshot(
+            connectionState = SyncConnectionState.Connected,
+            paired = true,
+            statusMessage = SyncCoordinator.MSG_SYNCED_JUST_NOW,
+            lastErrorMessage = null
+        )
+        viewModel.onTriggerImmediateSync()
+        advanceUntilIdle()
+        assertEquals(MainViewModel.MSG_SYNC_COMPLETED, viewModel.uiState.value.snackbarMessage)
+    }
+
     private fun createViewModel(
+        sleepGateway: SleepEngineGateway = MinimalSleepEngineGateway(),
         workGateway: WorkGuardGateway = FakeWorkGuardGateway(),
         syncGateway: SyncGateway = FakeSyncGateway()
     ): MainViewModel = MainViewModel(
-        gateway = MinimalSleepEngineGateway(),
+        gateway = sleepGateway,
         nowProvider = { LocalDateTime.of(2026, 12, 21, 14, 0, 0) },
         startClockTicker = false,
         workGuardGateway = workGateway,
@@ -298,6 +458,9 @@ class MainViewModelSyncAndWorkTest {
 
         private val _sensorStatus = MutableStateFlow(WorkSensorStatus())
         override val sensorStatus: StateFlow<WorkSensorStatus> = _sensorStatus.asStateFlow()
+
+        private val _healthStats = MutableStateFlow(DailyHealthStats.initialFor(LocalDate.of(2026, 12, 24)))
+        override val healthStats: StateFlow<DailyHealthStats> = _healthStats.asStateFlow()
 
         val saveCalls = mutableListOf<WorkGuardSettings>()
         var previewCalls = 0
@@ -322,6 +485,14 @@ class MainViewModelSyncAndWorkTest {
         }
 
         override fun refreshPermissionAndSensorState() = Unit
+
+        fun emitHealthStats(stats: DailyHealthStats) {
+            _healthStats.value = stats
+        }
+
+        fun emitRemoteSettings(settings: WorkGuardSettings) {
+            _settings.value = settings.sanitized()
+        }
 
         fun emitRemoteReset(text: String) {
             _snapshot.value = _snapshot.value.copy(
@@ -359,6 +530,7 @@ class MainViewModelSyncAndWorkTest {
         var immediateSyncCalls = 0
         var unpairCalls = 0
         var nextPairOutcome: SyncPairOutcome = SyncPairOutcome.Failure("預設失敗")
+        var nextImmediateSyncSnapshot: SyncStatusSnapshot? = null
 
         override suspend fun pairByQrUri(uri: String): SyncPairOutcome {
             applySuccessIfNeeded(nextPairOutcome)
@@ -393,6 +565,10 @@ class MainViewModelSyncAndWorkTest {
 
         override suspend fun triggerImmediateSync(): SyncStatusSnapshot {
             immediateSyncCalls += 1
+            val overrideSnapshot = nextImmediateSyncSnapshot
+            if (overrideSnapshot != null) {
+                _status.value = overrideSnapshot
+            }
             return _status.value
         }
 
@@ -406,19 +582,24 @@ class MainViewModelSyncAndWorkTest {
         override fun setForegroundActive(active: Boolean) = Unit
     }
 
-    private class MinimalSleepEngineGateway : SleepEngineGateway {
-        private val settings = SleepSettings()
+    private class MinimalSleepEngineGateway(
+        initialSettings: SleepSettings = SleepSettings()
+    ) : SleepEngineGateway {
+        private val _settings = MutableStateFlow(initialSettings)
         private val _runtime = MutableStateFlow(
             LockRuntimeSnapshot(
-                guardState = SleepGuardState.Paused(settings),
-                settings = settings,
+                guardState = SleepGuardState.Paused(initialSettings),
+                settings = initialSettings,
                 accessibilityServiceConnected = true,
                 lastUpdatedEpochMs = 0L
             )
         )
         override val runtimeSnapshot: StateFlow<LockRuntimeSnapshot> = _runtime.asStateFlow()
-        override val settingsFlow: Flow<SleepSettings> = MutableStateFlow(settings)
+        override val settingsFlow: Flow<SleepSettings> = _settings
         override val isMelodyPreviewPlaying: StateFlow<Boolean> = MutableStateFlow(false)
+        fun emitRemoteSettings(next: SleepSettings) {
+            _settings.value = next.sanitized()
+        }
         override fun currentPermissionSnapshot(): PermissionSnapshot = PermissionSnapshot(
             accessibilityGranted = true,
             overlayGranted = true,

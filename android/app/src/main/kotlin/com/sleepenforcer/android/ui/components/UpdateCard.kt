@@ -111,6 +111,146 @@ fun UpdateAvailableBannerChip(
 }
 
 /**
+ * 精簡單行版本列（v1.4.0 常駐於主畫面底部）。
+ * 僅顯示版本膠囊、mini「自動檢查」開關與「檢查更新」小按鈕；
+ * 當狀態為 UpdateAvailable / Downloading / Verifying / Applying / ReadyToInstall / Error
+ * 或外部強制展開（通知點擊／點擊橫幅膠囊）時，平滑展開完整 [UpdateCard]。
+ */
+@Composable
+fun CompactUpdateBar(
+    snapshot: UpdateUiSnapshot,
+    forceExpanded: Boolean,
+    onAutoCheckChanged: (Boolean) -> Unit,
+    onCheckUpdatesClick: () -> Unit,
+    onStartOrInstallClick: () -> Unit,
+    onCancelDownloadClick: () -> Unit,
+    onSnoozeClick: () -> Unit,
+    onSkipClick: () -> Unit,
+    onOpenReleasesPageClick: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val autoExpandByState = snapshot.state != UpdateState.Idle &&
+        snapshot.state != UpdateState.UpToDate &&
+        snapshot.state != UpdateState.Checking
+    val showFullCard = forceExpanded || autoExpandByState
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = SleepColors.CardSurface,
+            border = BorderStroke(
+                1.dp,
+                when (snapshot.state) {
+                    UpdateState.ReadyToInstall -> SleepColors.PillActiveBorder
+                    UpdateState.UpdateAvailable -> SleepColors.CardBorderAccent
+                    UpdateState.Error -> SleepColors.PillLockBorder
+                    else -> SleepColors.CardBorder
+                }
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SemanticPill(
+                    text = "v${snapshot.currentVersionName}",
+                    bgColor = SleepColors.InputSurface,
+                    borderColor = SleepColors.CardBorder,
+                    textColor = SleepColors.IceBlueLight,
+                    monospace = true
+                )
+
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "自動檢查",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SleepColors.TextSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Switch(
+                        checked = snapshot.autoCheckUpdates,
+                        onCheckedChange = onAutoCheckChanged,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = SleepColors.Background,
+                            checkedTrackColor = SleepColors.Indigo,
+                            uncheckedThumbColor = SleepColors.TextSecondary,
+                            uncheckedTrackColor = SleepColors.InputSurface,
+                            uncheckedBorderColor = SleepColors.CardBorder
+                        )
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCheckUpdatesClick,
+                    enabled = !snapshot.isBusy,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (snapshot.isBusy) SleepColors.CardBorder else SleepColors.Indigo.copy(alpha = 0.65f)
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SleepColors.InputSurface,
+                        contentColor = SleepColors.TextPrimary,
+                        disabledContainerColor = SleepColors.InputSurface.copy(alpha = 0.6f),
+                        disabledContentColor = SleepColors.TextMuted
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    if (snapshot.isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = SleepColors.Indigo
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (snapshot.state == UpdateState.Checking) "檢查中" else "處理中",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    } else {
+                        Text(
+                            text = "檢查更新",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = showFullCard) {
+            UpdateCard(
+                snapshot = snapshot,
+                onAutoCheckChanged = onAutoCheckChanged,
+                onCheckUpdatesClick = onCheckUpdatesClick,
+                onStartOrInstallClick = onStartOrInstallClick,
+                onCancelDownloadClick = onCancelDownloadClick,
+                onSnoozeClick = onSnoozeClick,
+                onSkipClick = onSkipClick,
+                onOpenReleasesPageClick = onOpenReleasesPageClick
+            )
+        }
+    }
+}
+
+/**
  * 深色 Material 3「版本與更新」卡片（置於 SafeTestCard 正下方）。
  * 支援 Edge-to-Edge、大螢幕上限 600dp，並確保窄螢幕與系統字級放大時皆正常換行不裁切。
  */

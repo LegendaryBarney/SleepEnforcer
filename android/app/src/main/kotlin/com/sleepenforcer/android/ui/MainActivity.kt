@@ -31,8 +31,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -47,10 +49,10 @@ import com.sleepenforcer.android.engine.SleepEngineCoordinator
 import com.sleepenforcer.android.platform.NotificationHelper
 import com.sleepenforcer.android.platform.PermissionId
 import com.sleepenforcer.android.sync.SyncCoordinator
+import com.sleepenforcer.android.ui.components.CompactUpdateBar
 import com.sleepenforcer.android.ui.components.DeviceSyncTab
 import com.sleepenforcer.android.ui.components.InstallPermissionGuideDialog
 import com.sleepenforcer.android.ui.components.MissingPermissionsDialog
-import com.sleepenforcer.android.ui.components.PermissionCenterCard
 import com.sleepenforcer.android.ui.components.QrScannerDialog
 import com.sleepenforcer.android.ui.components.SafeTestCard
 import com.sleepenforcer.android.ui.components.ScheduleConfigCard
@@ -59,7 +61,6 @@ import com.sleepenforcer.android.ui.components.StatusHeroCard
 import com.sleepenforcer.android.ui.components.TestCompletedDialog
 import com.sleepenforcer.android.ui.components.TestConfirmDialog
 import com.sleepenforcer.android.ui.components.UpdateAvailableBannerChip
-import com.sleepenforcer.android.ui.components.UpdateCard
 import com.sleepenforcer.android.ui.components.WorkGuardTab
 import com.sleepenforcer.android.ui.theme.SleepColors
 import com.sleepenforcer.android.ui.theme.SleepEnforcerTheme
@@ -75,7 +76,7 @@ import java.time.DayOfWeek
  * SleepEnforcer Android 主設定與權限檢核畫面。
  * - 遵守 Android 16/17 強制 Edge-to-Edge（enableEdgeToEdge + WindowInsets.safeDrawing）。
  * - 遵守 Android 17 大螢幕／摺疊機自適應（寬度上限 600dp 置中、不鎖螢幕方向）。
- * - 對稱 3 分頁：`☾ 夜間守護` ｜ `☀ 久坐護眼` ｜ `⇄ 裝置同步`，底部共用 `UpdateCard`。
+ * - 對稱 3 分頁：`☾ 夜間守護` ｜ `☀ 久坐護眼` ｜ `⇄ 裝置同步`，底部共用精簡單行 `CompactUpdateBar`。
  * - 選配權限（CAMERA / ACTIVITY_RECOGNITION / ACCESS_COARSE_LOCATION）僅在使用者主動點擊開啟時申請，
  *   拒權立即優雅降級並提示友善訊息，絕不閃退。
  */
@@ -191,6 +192,7 @@ class MainActivity : ComponentActivity() {
                     onDayToggled = viewModel::onDayToggled,
                     onSelectEveryDay = viewModel::onSelectEveryDay,
                     onSelectWeekdays = viewModel::onSelectWeekdays,
+                    onPreWarningEnabledChanged = viewModel::onPreWarningEnabledChanged,
                     onPreWarningSelected = viewModel::onPreWarningSelected,
                     onReminderModeSelected = viewModel::onReminderModeSelected,
                     onMusicVolumeChanged = viewModel::onMusicVolumeChanged,
@@ -205,12 +207,6 @@ class MainActivity : ComponentActivity() {
                     onConfirmStartTest = viewModel::onConfirmStartTest,
                     onDismissTestCompletedDialog = viewModel::onDismissTestCompletedDialog,
                     onWorkEnabledChanged = viewModel::onWorkEnabledChanged,
-                    onWorkAllDayEyeCareChanged = viewModel::onWorkAllDayEyeCareChanged,
-                    onWorkStartTimeChanged = viewModel::onWorkStartTimeChanged,
-                    onWorkEndTimeChanged = viewModel::onWorkEndTimeChanged,
-                    onWorkDayToggled = viewModel::onWorkDayToggled,
-                    onWorkSelectWeekdays = viewModel::onWorkSelectWeekdays,
-                    onWorkSelectEveryDay = viewModel::onWorkSelectEveryDay,
                     onWorkPresetSelected = viewModel::onWorkPresetSelected,
                     onWorkEyeIntervalChanged = viewModel::onWorkEyeIntervalChanged,
                     onWorkEyeDurationChanged = viewModel::onWorkEyeDurationChanged,
@@ -321,6 +317,7 @@ fun MainScreen(
     onDayToggled: (DayOfWeek) -> Unit,
     onSelectEveryDay: () -> Unit,
     onSelectWeekdays: () -> Unit,
+    onPreWarningEnabledChanged: (Boolean) -> Unit = {},
     onPreWarningSelected: (Int) -> Unit,
     onReminderModeSelected: (ReminderMode) -> Unit,
     onMusicVolumeChanged: (Int) -> Unit,
@@ -337,12 +334,6 @@ fun MainScreen(
     onConsumeSnackbar: () -> Unit,
     onSelectTab: (MainTab) -> Unit = {},
     onWorkEnabledChanged: (Boolean) -> Unit = {},
-    onWorkAllDayEyeCareChanged: (Boolean) -> Unit = {},
-    onWorkStartTimeChanged: (hour: Int, minute: Int) -> Unit = { _, _ -> },
-    onWorkEndTimeChanged: (hour: Int, minute: Int) -> Unit = { _, _ -> },
-    onWorkDayToggled: (DayOfWeek) -> Unit = {},
-    onWorkSelectWeekdays: () -> Unit = {},
-    onWorkSelectEveryDay: () -> Unit = {},
     onWorkPresetSelected: (SedentaryPreset) -> Unit = {},
     onWorkEyeIntervalChanged: (Int) -> Unit = {},
     onWorkEyeDurationChanged: (Int) -> Unit = {},
@@ -382,9 +373,12 @@ fun MainScreen(
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
     var updateCardTopPx by remember { mutableIntStateOf(0) }
+    var updateSectionForceExpanded by rememberSaveable { mutableStateOf(false) }
 
     val scrollToUpdateCard: () -> Unit = {
+        updateSectionForceExpanded = true
         coroutineScope.launch {
+            withFrameNanos { }
             scrollState.animateScrollTo(updateCardTopPx)
         }
     }
@@ -395,9 +389,10 @@ fun MainScreen(
         onConsumeSnackbar()
     }
 
-    // 無論目前停留於哪一個分頁，點擊更新通知皆會捲動至底部共用 UpdateCard
+    // 無論目前停留於哪一個分頁，點擊更新通知皆會展開並捲動至底部共用版本列與更新卡
     LaunchedEffect(uiState.scrollToUpdateSectionNonce) {
         if (uiState.scrollToUpdateSectionNonce > 0L) {
+            updateSectionForceExpanded = true
             withFrameNanos { }
             withFrameNanos { }
             scrollState.animateScrollTo(updateCardTopPx)
@@ -452,11 +447,6 @@ fun MainScreen(
 
                 when (uiState.selectedTab) {
                     MainTab.Night -> {
-                        PermissionCenterCard(
-                            permissionSnapshot = uiState.permissionSnapshot,
-                            onRequestPermission = onRequestPermission
-                        )
-
                         ScheduleConfigCard(
                             draftSettings = uiState.draftSettings,
                             durationInputText = uiState.durationInputText,
@@ -464,6 +454,8 @@ fun MainScreen(
                             hasUnsavedChanges = uiState.hasUnsavedChanges,
                             isSaving = uiState.isSaving,
                             isMelodyPreviewPlaying = uiState.isMelodyPreviewPlaying,
+                            permissionSnapshot = uiState.permissionSnapshot,
+                            onRequestPermission = onRequestPermission,
                             onScheduleEnabledChanged = onScheduleEnabledChanged,
                             onStartTimeChanged = onStartTimeChanged,
                             onDurationPresetSelected = onDurationPresetSelected,
@@ -471,6 +463,7 @@ fun MainScreen(
                             onDayToggled = onDayToggled,
                             onSelectEveryDay = onSelectEveryDay,
                             onSelectWeekdays = onSelectWeekdays,
+                            onPreWarningEnabledChanged = onPreWarningEnabledChanged,
                             onPreWarningSelected = onPreWarningSelected,
                             onReminderModeSelected = onReminderModeSelected,
                             onMusicVolumeChanged = onMusicVolumeChanged,
@@ -494,13 +487,8 @@ fun MainScreen(
                             isSaving = uiState.workIsSaving,
                             workSnapshot = uiState.workSnapshot,
                             sensorStatus = uiState.workSensorStatus,
+                            healthStats = uiState.healthStats,
                             onWorkEnabledChanged = onWorkEnabledChanged,
-                            onAllDayEyeCareChanged = onWorkAllDayEyeCareChanged,
-                            onWorkStartTimeChanged = onWorkStartTimeChanged,
-                            onWorkEndTimeChanged = onWorkEndTimeChanged,
-                            onWorkDayToggled = onWorkDayToggled,
-                            onSelectWeekdays = onWorkSelectWeekdays,
-                            onSelectEveryDay = onWorkSelectEveryDay,
                             onPresetSelected = onWorkPresetSelected,
                             onEyeIntervalChanged = onWorkEyeIntervalChanged,
                             onEyeDurationChanged = onWorkEyeDurationChanged,
@@ -539,8 +527,9 @@ fun MainScreen(
                     }
                 }
 
-                UpdateCard(
+                CompactUpdateBar(
                     snapshot = uiState.updateSnapshot,
+                    forceExpanded = updateSectionForceExpanded,
                     onAutoCheckChanged = onAutoCheckUpdatesChanged,
                     onCheckUpdatesClick = onCheckForUpdatesClick,
                     onStartOrInstallClick = onStartOrInstallUpdateClick,

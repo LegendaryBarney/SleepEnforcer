@@ -52,7 +52,8 @@ import com.sleepenforcer.android.ui.theme.SleepColors
 fun PermissionCenterCard(
     permissionSnapshot: PermissionSnapshot,
     onRequestPermission: (PermissionId) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    embedded: Boolean = false
 ) {
     var brandTipsExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -66,16 +67,11 @@ fun PermissionCenterCard(
     val progressBadgeColor = if (allRequiredReady) SleepColors.Emerald else SleepColors.Amber
     val progressBadgeBg = if (allRequiredReady) SleepColors.EmeraldContainer else SleepColors.AmberContainer
 
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
-        border = BorderStroke(1.dp, SleepColors.CardBorder)
-    ) {
+    val bodyContent: @Composable () -> Unit = {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp)
+                .then(if (embedded) Modifier else Modifier.padding(18.dp))
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -192,6 +188,21 @@ fun PermissionCenterCard(
                     }
                 }
             }
+        }
+    }
+
+    if (embedded) {
+        Column(modifier = modifier.fillMaxWidth()) {
+            bodyContent()
+        }
+    } else {
+        Card(
+            modifier = modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = SleepColors.CardSurface),
+            border = BorderStroke(1.dp, SleepColors.CardBorder)
+        ) {
+            bodyContent()
         }
     }
 }

@@ -52,7 +52,7 @@ private val SYNC_TIME_FORMATTER: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.TRADITIONAL_CHINESE)
 
 /**
- * 分頁 3：同區網加密直連同步（對標 design.md §3.3 & §4.2 B）。
+ * 分頁 3：同區網加密直連同步（v1.4.0 收折瘦身版，對齊 design.md §7.1）。
  */
 @Composable
 fun DeviceSyncTab(
@@ -77,6 +77,7 @@ fun DeviceSyncTab(
     modifier: Modifier = Modifier
 ) {
     var showUnpairDialog by rememberSaveable { mutableStateOf(false) }
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
 
     val (pillLabel, pillBg, pillBorder, pillColor) = mapConnectionPill(syncSnapshot.connectionState)
 
@@ -84,7 +85,7 @@ fun DeviceSyncTab(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 連線狀態與操作卡
+        // 連線狀態與裝置摘要卡（首屏常駐，錯誤訊息絕不藏於收折區）
         MidnightCard(
             containerColor = SleepColors.CardElevated,
             borderColor = if (syncSnapshot.connectionState == SyncConnectionState.Connected) {
@@ -120,7 +121,41 @@ fun DeviceSyncTab(
                 color = SleepColors.TextSecondary
             )
 
+            if (syncSnapshot.hasDeferredNightSchedule) {
+                Spacer(modifier = Modifier.height(10.dp))
+                CalloutStrip(
+                    text = "已收到較新的夜間排程，目前正在鎖定期間，將於鎖定自然結束後自動套用。",
+                    stripeColor = SleepColors.PillWarnText,
+                    bgColor = SleepColors.PillWarnBg,
+                    borderColor = SleepColors.PillWarnBorder,
+                    textColor = SleepColors.PillWarnText
+                )
+            }
+
+            if (!syncSnapshot.lastErrorMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                CalloutStrip(
+                    text = syncSnapshot.lastErrorMessage,
+                    stripeColor = SleepColors.PillLockText,
+                    bgColor = SleepColors.PillLockBg,
+                    borderColor = SleepColors.PillLockBorder,
+                    textColor = SleepColors.PillLockText
+                )
+            }
+
+            if (!pairErrorMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                CalloutStrip(
+                    text = pairErrorMessage,
+                    stripeColor = SleepColors.PillLockText,
+                    bgColor = SleepColors.PillLockBg,
+                    borderColor = SleepColors.PillLockBorder,
+                    textColor = SleepColors.PillLockText
+                )
+            }
+
             if (syncSnapshot.paired) {
+                // 已配對：清爽裝置摘要卡（無空白 QR 佔位框）
                 Spacer(modifier = Modifier.height(12.dp))
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -157,227 +192,106 @@ fun DeviceSyncTab(
                         )
                     }
                 }
-            }
 
-            if (syncSnapshot.hasDeferredNightSchedule) {
-                Spacer(modifier = Modifier.height(10.dp))
-                CalloutStrip(
-                    text = "已收到較新的夜間排程，目前正在鎖定期間，將於鎖定自然結束後自動套用。",
-                    stripeColor = SleepColors.PillWarnText,
-                    bgColor = SleepColors.PillWarnBg,
-                    borderColor = SleepColors.PillWarnBorder,
-                    textColor = SleepColors.PillWarnText
-                )
-            }
-
-            if (!syncSnapshot.lastErrorMessage.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(10.dp))
-                CalloutStrip(
-                    text = syncSnapshot.lastErrorMessage,
-                    stripeColor = SleepColors.PillLockText,
-                    bgColor = SleepColors.PillLockBg,
-                    borderColor = SleepColors.PillLockBorder,
-                    textColor = SleepColors.PillLockText
-                )
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Button(
-                onClick = onScanQrClick,
-                enabled = !isPairing,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = SleepColors.Lavender,
-                    contentColor = SleepColors.BgMidnight
-                )
-            ) {
-                if (isPairing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = SleepColors.BgMidnight
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "加密配對中…",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
-                    )
-                } else {
-                    Text(
-                        text = "掃描 QR Code 配對",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
-                    )
-                }
-            }
-
-            if (syncSnapshot.paired) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
+                    Button(
                         onClick = onTriggerImmediateSync,
                         enabled = !isSyncing && !isPairing,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, SleepColors.IceBlue.copy(alpha = 0.7f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = SleepColors.InputSurface,
-                            contentColor = SleepColors.IceBlueLight
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SleepColors.IceBlue,
+                            contentColor = SleepColors.BgMidnight
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         Text(
                             text = if (isSyncing) "同步中…" else "\u21BB 立即同步",
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             maxLines = 1,
                             softWrap = false
                         )
                     }
                     OutlinedButton(
-                        onClick = { showUnpairDialog = true },
+                        onClick = onScanQrClick,
                         enabled = !isPairing,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, SleepColors.PillLockBorder),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SleepColors.Lavender),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = SleepColors.PillLockBg,
-                            contentColor = SleepColors.PillLockText
+                            containerColor = SleepColors.InputSurface,
+                            contentColor = SleepColors.LavenderLight
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                     ) {
+                        if (isPairing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = SleepColors.LavenderLight
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "配對中…",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        } else {
+                            Text(
+                                text = "重新配對",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            } else {
+                // 未配對：主操作按鈕「掃描 QR Code 配對」
+                Spacer(modifier = Modifier.height(14.dp))
+                Button(
+                    onClick = onScanQrClick,
+                    enabled = !isPairing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SleepColors.Lavender,
+                        contentColor = SleepColors.BgMidnight
+                    )
+                ) {
+                    if (isPairing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = SleepColors.BgMidnight
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "解除配對",
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            softWrap = false
+                            text = "加密配對中…",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                    } else {
+                        Text(
+                            text = "掃描 QR Code 配對",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
                         )
                     }
                 }
             }
         }
 
-        // 備援手動 6 位數配對碼卡片
-        MidnightCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "手動輸入 6 位數配對碼",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = SleepColors.TextPrimary
-                )
-                SemanticPill(
-                    text = "免相機備援",
-                    bgColor = SleepColors.PillInfoBg,
-                    borderColor = SleepColors.PillInfoBorder,
-                    textColor = SleepColors.LavenderLight
-                )
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "若不便使用相機或未授權相機權限，可直接輸入 Windows 畫面上顯示的區網 IP、埠號與 6 位數配對碼。",
-                style = MaterialTheme.typography.bodySmall,
-                color = SleepColors.TextSecondary
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = manualIpInput,
-                    onValueChange = onManualIpChanged,
-                    modifier = Modifier.weight(1.7f),
-                    label = { Text("電腦區網 IP") },
-                    placeholder = { Text("192.168.1.10", color = SleepColors.TextMuted) },
-                    singleLine = true,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    colors = syncTextFieldColors(),
-                    shape = RoundedCornerShape(10.dp)
-                )
-                OutlinedTextField(
-                    value = manualPortInput,
-                    onValueChange = onManualPortChanged,
-                    modifier = Modifier.weight(1f),
-                    label = { Text("埠號") },
-                    placeholder = { Text("47821", color = SleepColors.TextMuted) },
-                    singleLine = true,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    colors = syncTextFieldColors(),
-                    shape = RoundedCornerShape(10.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            OutlinedTextField(
-                value = manualPinInput,
-                onValueChange = onManualPinChanged,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("6 位數配對碼（5 分鐘內有效）") },
-                placeholder = { Text("482 913", color = SleepColors.TextMuted) },
-                singleLine = true,
-                textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontFeatureSettings = "tnum",
-                    fontSize = 18.sp,
-                    letterSpacing = 2.sp
-                ),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                colors = syncTextFieldColors(),
-                shape = RoundedCornerShape(10.dp)
-            )
-
-            if (!pairErrorMessage.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = pairErrorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SleepColors.PillLockText
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            OutlinedButton(
-                onClick = onPairByPinClick,
-                enabled = !isPairing,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, SleepColors.Lavender),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = SleepColors.InputSurface,
-                    contentColor = SleepColors.LavenderLight
-                )
-            ) {
-                Text(
-                    text = if (isPairing) "連線配對中…" else "以配對碼建立連線",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            CalloutStrip(
-                text = "僅支援同一 Wi-Fi 私人區網（RFC 1918），全程 ECDH P-256 + AES-256 加密，不經雲端伺服器。若無法連線，請確認 Windows 防火牆已放行 SleepEnforcer（TCP 47821 / UDP 47822）。"
-            )
-        }
-
-        // 4 組獨立同步數據開關（交集原則）
+        // 4 組獨立同步數據開關（交集原則，首屏常駐）
         MidnightCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -422,8 +336,8 @@ fun DeviceSyncTab(
                 )
                 SyncFlagToggleCard(
                     stepNumber = "03",
-                    title = "工作時段與久坐／護眼參數",
-                    description = "同步工作起迄時間、工作日、護眼間隔／休息秒數與久坐倍率／休息分鐘。",
+                    title = "久坐與護眼參數",
+                    description = "同步守護總開關、護眼間隔／休息秒數與久坐倍率／休息分鐘。",
                     checked = syncSnapshot.flags.work,
                     onCheckedChange = onSyncWorkFlagChanged
                 )
@@ -435,16 +349,128 @@ fun DeviceSyncTab(
                     onCheckedChange = onSyncActivityFlagChanged
                 )
             }
+        }
 
-            Spacer(modifier = Modifier.height(12.dp))
-            HorizontalDivider(color = SleepColors.Divider)
-            Spacer(modifier = Modifier.height(10.dp))
+        // 預設收折區：手動 IP 配對與連線進階
+        CollapsibleSection(
+            title = "手動 IP 配對與連線進階",
+            expanded = advancedExpanded,
+            onToggle = { advancedExpanded = !advancedExpanded }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "若不便使用相機或未授權相機權限，可直接輸入 Windows 畫面上顯示的區網 IP、埠號與 6 位數配對碼。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SleepColors.TextSecondary
+                )
 
-            Text(
-                text = "裝置專屬設定絕不跨機同步：開機自啟、封鎖手把映射、自動更新偏好、感測器開關與門檻、全天亮屏護眼模式與系統權限。",
-                style = MaterialTheme.typography.bodySmall,
-                color = SleepColors.TextMuted
-            )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = manualIpInput,
+                        onValueChange = onManualIpChanged,
+                        modifier = Modifier.weight(1.7f),
+                        label = { Text("電腦區網 IP") },
+                        placeholder = { Text("192.168.1.10", color = SleepColors.TextMuted) },
+                        singleLine = true,
+                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = syncTextFieldColors(),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    OutlinedTextField(
+                        value = manualPortInput,
+                        onValueChange = onManualPortChanged,
+                        modifier = Modifier.weight(1f),
+                        label = { Text("埠號") },
+                        placeholder = { Text("47821", color = SleepColors.TextMuted) },
+                        singleLine = true,
+                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = syncTextFieldColors(),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = manualPinInput,
+                    onValueChange = onManualPinChanged,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("6 位數配對碼（5 分鐘內有效）") },
+                    placeholder = { Text("482 913", color = SleepColors.TextMuted) },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
+                        fontSize = 18.sp,
+                        letterSpacing = 2.sp
+                    ),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = syncTextFieldColors(),
+                    shape = RoundedCornerShape(10.dp)
+                )
+
+                if (!pairErrorMessage.isNullOrBlank()) {
+                    Text(
+                        text = pairErrorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SleepColors.PillLockText
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onPairByPinClick,
+                    enabled = !isPairing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, SleepColors.Lavender),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SleepColors.InputSurface,
+                        contentColor = SleepColors.LavenderLight
+                    )
+                ) {
+                    Text(
+                        text = if (isPairing) "連線配對中…" else "以配對碼建立連線",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+
+                CalloutStrip(
+                    text = "僅支援同一 Wi-Fi 私人區網（RFC 1918），全程 ECDH P-256 + AES-256 加密，不經雲端伺服器。若無法連線，請確認 Windows 防火牆已放行 SleepEnforcer（TCP 47821 / UDP 47822）。"
+                )
+
+                Text(
+                    text = "裝置專屬設定絕不跨機同步：開機自啟、封鎖手把映射、自動更新偏好、感測器開關與門檻、今日 HP 血條與系統權限。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SleepColors.TextMuted
+                )
+
+                if (syncSnapshot.paired) {
+                    HorizontalDivider(color = SleepColors.Divider)
+                    OutlinedButton(
+                        onClick = { showUnpairDialog = true },
+                        enabled = !isPairing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SleepColors.PillLockBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = SleepColors.PillLockBg,
+                            contentColor = SleepColors.PillLockText
+                        )
+                    ) {
+                        Text(
+                            text = "解除配對",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -592,14 +618,22 @@ private data class PillStyle(
 )
 
 private fun mapConnectionPill(state: SyncConnectionState): PillStyle = when (state) {
-    SyncConnectionState.Unpaired -> PillStyle("未配對", SleepColors.InputSurface, SleepColors.CardBorder, SleepColors.TextMuted)
-    SyncConnectionState.PairedStandby -> PillStyle("已配對 · 待命", SleepColors.PillInfoBg, SleepColors.PillInfoBorder, SleepColors.LavenderLight)
-    SyncConnectionState.Pairing -> PillStyle("配對中", SleepColors.PillWarnBg, SleepColors.PillWarnBorder, SleepColors.PillWarnText)
-    SyncConnectionState.Syncing -> PillStyle("同步中", SleepColors.PillInfoBg, SleepColors.PillInfoBorder, SleepColors.IceBlueLight)
-    SyncConnectionState.Connected -> PillStyle("已連線", SleepColors.PillActiveBg, SleepColors.PillActiveBorder, SleepColors.PillActiveText)
-    SyncConnectionState.Offline -> PillStyle("離線", SleepColors.PillWarnBg, SleepColors.PillWarnBorder, SleepColors.PillWarnText)
-    SyncConnectionState.ClockSkewError -> PillStyle("時鐘偏差", SleepColors.PillLockBg, SleepColors.PillLockBorder, SleepColors.PillLockText)
-    SyncConnectionState.Error -> PillStyle("連線異常", SleepColors.PillLockBg, SleepColors.PillLockBorder, SleepColors.PillLockText)
+    SyncConnectionState.Unpaired ->
+        PillStyle("未配對", SleepColors.InputSurface, SleepColors.CardBorder, SleepColors.TextMuted)
+    SyncConnectionState.PairedStandby ->
+        PillStyle("已配對 · 待命", SleepColors.PillInfoBg, SleepColors.PillInfoBorder, SleepColors.LavenderLight)
+    SyncConnectionState.Pairing ->
+        PillStyle("配對中", SleepColors.PillWarnBg, SleepColors.PillWarnBorder, SleepColors.PillWarnText)
+    SyncConnectionState.Syncing ->
+        PillStyle("同步中", SleepColors.PillInfoBg, SleepColors.PillInfoBorder, SleepColors.IceBlueLight)
+    SyncConnectionState.Connected ->
+        PillStyle("已連線", SleepColors.PillActiveBg, SleepColors.PillActiveBorder, SleepColors.PillActiveText)
+    SyncConnectionState.Offline ->
+        PillStyle("離線", SleepColors.PillWarnBg, SleepColors.PillWarnBorder, SleepColors.PillWarnText)
+    SyncConnectionState.ClockSkewError ->
+        PillStyle("時鐘偏差", SleepColors.PillLockBg, SleepColors.PillLockBorder, SleepColors.PillLockText)
+    SyncConnectionState.Error ->
+        PillStyle("連線異常", SleepColors.PillLockBg, SleepColors.PillLockBorder, SleepColors.PillLockText)
 }
 
 private fun formatSyncEpoch(epochMs: Long): String {
