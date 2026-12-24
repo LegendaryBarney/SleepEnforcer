@@ -50,7 +50,7 @@ namespace SleepEnforcer
         private static int Main()
         {
             Console.OutputEncoding = Encoding.UTF8;
-            _renderDir = Path.Combine(Path.GetTempPath(), "SleepEnforcer-t2v2-renders");
+            _renderDir = Path.Combine(Path.GetTempPath(), "SleepEnforcer-v251-renders");
             if (!Directory.Exists(_renderDir))
             {
                 Directory.CreateDirectory(_renderDir);
@@ -59,10 +59,12 @@ namespace SleepEnforcer
             Console.WriteLine("Offscreen render output dir: " + _renderDir);
 
             RunTest("Safety: Zero foreground window calls in UiOffscreenRenderTests", TestSelfNoForegroundCalls);
-            RunTest("Structural: Pixel DPI, BalloonKind click gating, zero non-BMP, zero TabControl, v2.5.0", TestStructuralUiRedLines);
+            RunTest("Structural: Pixel DPI, BalloonKind click gating, zero non-BMP, zero TabControl, v2.5.1", TestStructuralUiRedLines);
+            RunTest("Typography: WrappedTextLabel DPI-aware height measurement (96 vs 120 vs 144 DPI)", TestWrappedTextLabelDpiMeasurement);
             RunTest("SettingsForm: BuildSettingsFromUi preserves pairing, keys, timestamps, HP, banner pos", TestSettingsPreservesHiddenState);
             RunTest("SettingsForm: Bug 3 hidden refresh, dirty protection, pre-warning toggle, queued sync msg", TestHiddenRefreshAndDirtyProtection);
             RunTest("SettingsForm: Slim collapsible 3 tabs, paired summary, compact update bar, 1366x768 fit", TestSettingsTabsCollapsibleAndRenders);
+            RunTest("SettingsForm: Bug #47 full-state multi-DPI geometry, both orderings & firewall hint PNGs", TestV251FullStateMultiDpiMatrix);
             RunTest("HealthBarControl: All 5 HP tiers, exact messages & offscreen gauge render", TestHealthBarFiveTiersAndRender);
             RunTest("SettingsForm: All 7 resolution x DPI viewport constraints & offscreen PNGs", TestSettingsAllSevenViewports);
             RunTest("LockOverlayForm: All 7 viewports + test mode + negative multi-monitor offset", TestLockOverlayAllSevenViewports);
@@ -195,14 +197,17 @@ namespace SleepEnforcer
 
             string settingsSrc = File.ReadAllText(Path.Combine(srcDir, "SettingsForm.cs"), Encoding.UTF8);
             AssertTrue(!settingsSrc.Contains("new TabControl"), "SettingsForm.cs must not instantiate TabControl");
-            AssertTrue(settingsSrc.Contains("v2.5.0"), "SettingsForm.cs must reference v2.5.0");
+            AssertTrue(settingsSrc.Contains("v2.5.1"), "SettingsForm.cs must reference v2.5.1");
+            AssertTrue(!settingsSrc.Contains("peerInset.Width -"), "SettingsForm.cs must not read peerInset.Width during Build");
+            AssertTrue(!settingsSrc.Contains("parent.Width - 84"), "SettingsForm.cs must not read parent.Width in AddWorkRuleRow");
+            AssertTrue(!settingsSrc.Contains("_dtpStartTime.Width + 4"), "SettingsForm.cs must not read _dtpStartTime.Width during Build");
 
             string ctxSrc = File.ReadAllText(Path.Combine(srcDir, "SleepEnforcerAppContext.cs"), Encoding.UTF8);
             AssertTrue(ctxSrc.Contains("enum BalloonKind"), "SleepEnforcerAppContext.cs must declare BalloonKind enum");
             AssertTrue(ctxSrc.Contains("BalloonKind.EyeCarePreWarning"), "Must classify EyeCarePreWarning balloons");
             AssertTrue(ctxSrc.Contains("BalloonKind.SedentaryPreWarning"), "Must classify SedentaryPreWarning balloons");
             AssertTrue(ctxSrc.Contains("kind != BalloonKind.Update && kind != BalloonKind.PreLock"), "Balloon click must only open settings for Update/PreLock");
-            AssertTrue(ctxSrc.Contains("new SemanticVersion(2, 5, 0)"), "Fallback version must be 2.5.0");
+            AssertTrue(ctxSrc.Contains("new SemanticVersion(2, 5, 1)"), "Fallback version must be 2.5.1");
             AssertTrue(ctxSrc.Contains("RefreshSettingsFormAfterExternalChange"), "Must use unified external change refresh helper");
             AssertTrue(ctxSrc.Contains("LastSyncUtcUpdated += OnSyncLastSyncUtcUpdated"), "Must subscribe to LastSyncUtcUpdated");
 
@@ -222,6 +227,27 @@ namespace SleepEnforcer
             string bannerSrc = File.ReadAllText(Path.Combine(srcDir, "FloatingCareBannerForm.cs"), Encoding.UTF8);
             AssertTrue(!bannerSrc.Contains(".Activate("), "FloatingCareBannerForm must never call Activate()");
             AssertTrue(!bannerSrc.Contains(".Focus("), "FloatingCareBannerForm must never call Focus()");
+        }
+
+        private static void TestWrappedTextLabelDpiMeasurement()
+        {
+            using (WrappedTextLabel lbl = new WrappedTextLabel())
+            {
+                lbl.Text = SyncConstants.FirewallHintMessage;
+                lbl.Font = new Font(ThemeTokens.UiFontFamily, 8.4f, FontStyle.Regular);
+                lbl.SingleLine = false;
+                lbl.WordWrap = true;
+
+                int h96 = lbl.MeasureRequiredHeight(516, 96f, 96f);
+                int h120 = lbl.MeasureRequiredHeight(516, 120f, 120f);
+                int h144 = lbl.MeasureRequiredHeight(516, 144f, 144f);
+                int h120Wide = lbl.MeasureRequiredHeight(645, 120f, 120f);
+
+                AssertTrue(h96 >= 14, "96 DPI height must be positive");
+                AssertTrue(h120 > h96, string.Format("120 DPI unscaled-pt height ({0}) must exceed 96 DPI ({1})", h120, h96));
+                AssertTrue(h144 > h120, string.Format("144 DPI unscaled-pt height ({0}) must exceed 120 DPI ({1})", h144, h120));
+                AssertTrue(h120Wide >= 18, "120 DPI wide height must be >= 18");
+            }
         }
 
         private static AppSettings CreateSeededPairedSettings()
@@ -308,7 +334,7 @@ namespace SleepEnforcer
                 "2026-12-24T00:00:00Z");
             return new UpdateStatusSnapshot(
                 state,
-                "2.5.0",
+                "2.5.1",
                 (state == UpdateState.Idle || state == UpdateState.UpToDate || state == UpdateState.Checking) ? null : candidate,
                 state == UpdateState.UpdateAvailable ? "發現新版本 v2.6.0，點擊上方立即更新。" : "目前已是最新版本",
                 state == UpdateState.Error ? UpdateErrorKind.Timeout : UpdateErrorKind.None,
@@ -469,8 +495,8 @@ namespace SleepEnforcer
             {
                 form.CreateControl();
                 AssertEqual(false, form.Visible, "Form must stay invisible");
-                AssertEqual("v2.5.0", form.HeaderVersionTextInternal, "Header version badge must read v2.5.0");
-                AssertEqual("v2.5.0", form.UpdateCardVersionTextInternal, "Update bar version badge must read v2.5.0");
+                AssertEqual("v2.5.1", form.HeaderVersionTextInternal, "Header version badge must read v2.5.1");
+                AssertEqual("v2.5.1", form.UpdateCardVersionTextInternal, "Update bar version badge must read v2.5.1");
                 AssertEqual(580, form.ContentRootWidthInternal, "ContentRoot logical width must be 580");
                 AssertEqual(true, form.AreAllSectionsCollapsedInternal, "All collapsible sections MUST default collapsed");
                 AssertEqual(false, form.HasAnyWorkWindowControlsForTest, "Work tab MUST have zero work-window controls");
@@ -575,6 +601,211 @@ namespace SleepEnforcer
             }
         }
 
+        private static SyncStatusSnapshot CreatePairedFirewallHintSnapshot(SyncConnectionState state)
+        {
+            return new SyncStatusSnapshot(
+                state,
+                true,
+                "9f8e7d6c5b4a3210",
+                "SM-S9210",
+                "10.0.4.24",
+                "10.0.4.103",
+                6110,
+                AppSettings.FormatEpochMsToIsoUtcOrEmpty(SyncPlatformHelper.UtcNowEpochMs() - (8L * 60L * 1000L)),
+                "",
+                false,
+                true,
+                null);
+        }
+
+        private static void TestV251FullStateMultiDpiMatrix()
+        {
+            AppSettings pairedSettings = CreateSeededPairedSettings();
+            pairedSettings.SyncPeerDeviceName = "SM-S9210";
+            pairedSettings.SyncPeerLastIp = "10.0.4.24";
+            pairedSettings.SyncPeerLastPort = 6110;
+            pairedSettings.SyncListenPort = 6110;
+
+            AppSettings unpairedSettings = CreateSeededPairedSettings();
+            unpairedSettings.SyncPaired = false;
+            unpairedSettings.SyncPeerDeviceId = "";
+            unpairedSettings.SyncPeerDeviceName = "";
+            unpairedSettings.SyncPeerLastIp = "";
+
+            SyncStatusSnapshot pairedSearchingFw = CreatePairedFirewallHintSnapshot(SyncConnectionState.Searching);
+            SyncStatusSnapshot unpairedSnap = new SyncStatusSnapshot(
+                SyncConnectionState.Unpaired, false, "", "", "", "10.0.4.103", 6110,
+                "", "", false, false, null);
+            PairingSessionInfo pairingInfo = CreateSamplePairingSession();
+            SyncStatusSnapshot pairingSnap = new SyncStatusSnapshot(
+                SyncConnectionState.Pairing, false, "", "", "", "10.0.4.103", 6110,
+                "", "", false, true, pairingInfo);
+
+            Rectangle wa1080 = new Rectangle(0, 0, 1920, 1040);
+            Rectangle wa1440 = new Rectangle(0, 0, 2560, 1400);
+            Rectangle wa4k = new Rectangle(0, 0, 3840, 2100);
+
+            // 1. Night tab: collapsed (100%), expanded (100/125/150%), update available (100%), downloading (100%)
+            RenderNightMatrixCase(pairedSettings, pairedSearchingFw, false, 1.00f, wa1080, null, "night_collapsed_100.png");
+            RenderNightMatrixCase(pairedSettings, pairedSearchingFw, true, 1.00f, wa1080, null, "night_expanded_100.png");
+            RenderNightMatrixCase(pairedSettings, pairedSearchingFw, true, 1.25f, wa1440, null, "night_expanded_125.png");
+            RenderNightMatrixCase(pairedSettings, pairedSearchingFw, true, 1.50f, wa4k, null, "night_expanded_150.png");
+            RenderNightMatrixCase(pairedSettings, pairedSearchingFw, false, 1.00f, wa1080, UpdateState.UpdateAvailable, "night_update_available_100.png");
+            RenderNightMatrixCase(pairedSettings, pairedSearchingFw, false, 1.00f, wa1080, UpdateState.Downloading, "night_downloading_100.png");
+
+            // 2. Work tab: collapsed (100%), expanded (100/125/150%), disabled amber banner (100%)
+            RenderWorkMatrixCase(pairedSettings, pairedSearchingFw, false, 1.00f, wa1080, "work_collapsed_100.png");
+            RenderWorkMatrixCase(pairedSettings, pairedSearchingFw, true, 1.00f, wa1080, "work_expanded_100.png");
+            RenderWorkMatrixCase(pairedSettings, pairedSearchingFw, true, 1.25f, wa1440, "work_expanded_125.png");
+            RenderWorkMatrixCase(pairedSettings, pairedSearchingFw, true, 1.50f, wa4k, "work_expanded_150.png");
+
+            AppSettings disabledWork = pairedSettings.Clone();
+            disabledWork.SedentaryGuardEnabled = false;
+            RenderWorkMatrixCase(disabledWork, pairedSearchingFw, false, 1.00f, wa1080, "work_disabled_100.png");
+
+            // 3. Sync tab: unpaired (100%), pairing QR (100/125%)
+            RenderSyncMatrixCase(unpairedSettings, unpairedSnap, false, 1.00f, wa1080, false, false, "sync_unpaired_100.png");
+            RenderSyncMatrixCase(unpairedSettings, pairingSnap, false, 1.00f, wa1080, false, false, "sync_pairing_qr_100.png");
+            RenderSyncMatrixCase(unpairedSettings, pairingSnap, false, 1.25f, wa1440, false, false, "sync_pairing_qr_125.png");
+
+            // 4. Sync tab Paired collapsed (100/125/150%) — ORDER A (DPI while hidden/unpaired -> then paired!)
+            RenderSyncMatrixCase(unpairedSettings, pairedSearchingFw, false, 1.00f, wa1080, true, true, "sync_paired_collapsed_100.png");
+            RenderSyncMatrixCase(unpairedSettings, pairedSearchingFw, false, 1.25f, wa1440, true, true, "sync_paired_collapsed_125.png");
+            RenderSyncMatrixCase(unpairedSettings, pairedSearchingFw, false, 1.50f, wa4k, true, true, "sync_paired_collapsed_150.png");
+
+            // 5. Sync tab Paired + Advanced expanded + FirewallHint=true (100/125/150/200%)
+            // Test BOTH Order A (DPI first on hidden/unpaired -> switch to paired + expand)
+            // and Order B (paired + expand first -> apply DPI)!
+            RenderSyncMatrixCase(unpairedSettings, pairedSearchingFw, true, 1.00f, wa1080, true, true, "sync_paired_advanced_fw_100.png");
+            RenderSyncMatrixCase(unpairedSettings, pairedSearchingFw, true, 1.25f, wa1440, true, true, "sync_paired_advanced_fw_125.png");
+            RenderSyncMatrixCase(unpairedSettings, pairedSearchingFw, true, 1.50f, wa4k, true, true, "sync_paired_advanced_fw_150.png");
+            RenderSyncMatrixCase(unpairedSettings, pairedSearchingFw, true, 2.00f, wa4k, true, true, "sync_paired_advanced_fw_200.png");
+
+            // Order B verification (no duplicate PNG needed, strict assertions)
+            float[] orderBScales = new float[] { 1.25f, 1.50f, 2.00f };
+            Rectangle[] orderBWas = new Rectangle[] { wa1440, wa4k, wa4k };
+            for (int i = 0; i < orderBScales.Length; i++)
+            {
+                RenderSyncMatrixCase(pairedSettings, pairedSearchingFw, true, orderBScales[i], orderBWas[i], true, false, null);
+            }
+        }
+
+        private static void RenderNightMatrixCase(
+            AppSettings seed,
+            SyncStatusSnapshot syncSnap,
+            bool expanded,
+            float dpiScale,
+            Rectangle workingArea,
+            UpdateState? updateState,
+            string fileName)
+        {
+            using (SettingsForm form = new SettingsForm(
+                seed, null, null, null, null, null, null, null,
+                null, null, null, null, null, null,
+                new SettingsSyncHooks { GetStatusSnapshot = delegate { return syncSnap; } }))
+            {
+                form.CreateControl();
+                form.SelectTab(SettingsTab.Night);
+                form.SetSectionExpandedForTest(SettingsTab.Night, 0, expanded);
+                form.SetSectionExpandedForTest(SettingsTab.Night, 1, expanded);
+                if (updateState.HasValue)
+                {
+                    form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(updateState.Value));
+                }
+                form.ApplySimulatedDpiForOffscreenTest(dpiScale, workingArea);
+                form.PerformLayout();
+                AssertEqual(false, form.Visible, "Must remain hidden: " + fileName);
+                if (updateState.HasValue && updateState.Value == UpdateState.Downloading)
+                {
+                    AssertTrue(form.ProgressFillWidthInternal > 10,
+                        string.Format("[{0}] _progressFill.Width must be > 10 during Downloading, actual={1}", fileName, form.ProgressFillWidthInternal));
+                }
+                AssertFooterAndInputs(form, fileName);
+                AssertRecursiveGeometry(form, fileName);
+                RenderFormToPng(form, fileName);
+            }
+        }
+
+        private static void RenderWorkMatrixCase(
+            AppSettings seed,
+            SyncStatusSnapshot syncSnap,
+            bool expanded,
+            float dpiScale,
+            Rectangle workingArea,
+            string fileName)
+        {
+            using (SettingsForm form = new SettingsForm(
+                seed, null, null, null, null, null, null,
+                delegate { return "工作護眼：距護眼 24:10 ／ 久坐 49:10"; },
+                null, null, null, null, null, null,
+                new SettingsSyncHooks { GetStatusSnapshot = delegate { return syncSnap; } }))
+            {
+                form.CreateControl();
+                form.SelectTab(SettingsTab.Work);
+                form.SetSectionExpandedForTest(SettingsTab.Work, 0, expanded);
+                form.ApplySimulatedDpiForOffscreenTest(dpiScale, workingArea);
+                form.PerformLayout();
+                AssertEqual(false, form.Visible, "Must remain hidden: " + fileName);
+                AssertFooterAndInputs(form, fileName);
+                AssertRecursiveGeometry(form, fileName);
+                RenderFormToPng(form, fileName);
+            }
+        }
+
+        private static void RenderSyncMatrixCase(
+            AppSettings seed,
+            SyncStatusSnapshot targetSnap,
+            bool expanded,
+            float dpiScale,
+            Rectangle workingArea,
+            bool expectPaired,
+            bool dpiBeforePaired,
+            string fileName)
+        {
+            SyncStatusSnapshot current = dpiBeforePaired ? null : targetSnap;
+            using (SettingsForm form = new SettingsForm(
+                seed, null, null, null, null, null, null, null,
+                null, null, null, null, null, null,
+                new SettingsSyncHooks { GetStatusSnapshot = delegate { return current; } }))
+            {
+                form.CreateControl();
+                form.SelectTab(SettingsTab.Sync);
+                if (dpiBeforePaired)
+                {
+                    form.ApplySimulatedDpiForOffscreenTest(dpiScale, workingArea);
+                    current = targetSnap;
+                    form.ApplySyncStatus(targetSnap);
+                    form.SetSectionExpandedForTest(SettingsTab.Sync, 0, expanded);
+                    form.ApplyWorkingAreaConstraint(workingArea);
+                }
+                else
+                {
+                    current = targetSnap;
+                    form.ApplySyncStatus(targetSnap);
+                    form.SetSectionExpandedForTest(SettingsTab.Sync, 0, expanded);
+                    form.ApplySimulatedDpiForOffscreenTest(dpiScale, workingArea);
+                }
+                form.PerformLayout();
+
+                string ctx = fileName ?? string.Format("sync_orderB_{0}", (int)Math.Round(dpiScale * 100));
+                AssertEqual(false, form.Visible, "Must remain hidden: " + ctx);
+                AssertFooterAndInputs(form, ctx);
+                AssertRecursiveGeometry(form, ctx);
+                if (expectPaired)
+                {
+                    AssertPairedPeerSummaryGeometry(form, ctx);
+                }
+                if (expanded)
+                {
+                    AssertSyncAdvancedExpandedGeometry(form, ctx);
+                }
+                if (!string.IsNullOrEmpty(fileName))
+                {
+                    RenderFormToPng(form, fileName);
+                }
+            }
+        }
+
         private static void TestHealthBarFiveTiersAndRender()
         {
             int[] hps = new int[] { 25, 60, 60, 75, 90, 100 };
@@ -669,6 +900,7 @@ namespace SleepEnforcer
                         "Footer clipped at " + vc.Label);
 
                     AssertFooterAndInputs(form, vc.Label);
+                    AssertRecursiveGeometry(form, vc.Label);
                     AssertUniformFontScaling(form, vc.DpiScale, vc.Label);
                     AssertPillTextFits(form.WindowRangePillInternal, "01:30 – 02:30", "WindowRange pill @ " + vc.Label);
 
@@ -775,10 +1007,158 @@ namespace SleepEnforcer
             AssertMinFontScaleRecursive(form, minAllowedPt, label);
         }
 
+        private static void AssertRecursiveGeometry(Control root, string context)
+        {
+            if (root == null) return;
+            EnsureHandlesRecursive(root);
+            AssertRecursiveGeometryWalk(root, root, context);
+        }
+
+        private static void AssertRecursiveGeometryWalk(Control parent, Control formRoot, string context)
+        {
+            if (parent == null || !IsLogicallyVisible(parent)) return;
+            if (parent is NumericUpDown || parent is DateTimePicker || parent is ComboBox || parent is TrackBar)
+            {
+                // Skip WinForms native compound control internals (up/down buttons, inner edit boxes).
+                return;
+            }
+
+            Size client = parent.ClientSize;
+            bool isScrollHost = (parent.Parent == formRoot && parent is Panel && ((Panel)parent).Dock == DockStyle.Fill);
+
+            Control[] visibleChildren = new Control[parent.Controls.Count];
+            int count = 0;
+            for (int i = 0; i < parent.Controls.Count; i++)
+            {
+                Control c = parent.Controls[i];
+                if (c == null || !IsLogicallyVisible(c)) continue;
+                visibleChildren[count++] = c;
+
+                Rectangle b = c.Bounds;
+                AssertTrue(b.Width > 0 && b.Height > 0,
+                    string.Format("[{0}] Visible child [{1}] has empty size {2} in [{3}]", context, DescribeControl(c), b, DescribeControl(parent)));
+                AssertTrue(b.Left >= 0 && b.Top >= 0,
+                    string.Format("[{0}] Child [{1}] negative origin {2} in [{3}]", context, DescribeControl(c), b, DescribeControl(parent)));
+                AssertTrue(b.Right <= client.Width,
+                    string.Format("[{0}] Child [{1}] overflows RIGHT edge: right={2} > parentClientW={3} (parent=[{4}])",
+                        context, DescribeControl(c), b.Right, client.Width, DescribeControl(parent)));
+                if (!isScrollHost)
+                {
+                    AssertTrue(b.Bottom <= client.Height,
+                        string.Format("[{0}] Child [{1}] overflows BOTTOM edge: bottom={2} > parentClientH={3} (parent=[{4}])",
+                            context, DescribeControl(c), b.Bottom, client.Height, DescribeControl(parent)));
+                }
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                for (int j = i + 1; j < count; j++)
+                {
+                    Control a = visibleChildren[i];
+                    Control b = visibleChildren[j];
+                    Rectangle inter = Rectangle.Intersect(a.Bounds, b.Bounds);
+                    if (inter.Width > 0 && inter.Height > 0)
+                    {
+                        throw new InvalidOperationException(string.Format(
+                            "[{0}] Sibling overlap in [{1}]: [{2}] {3} overlaps [{4}] {5} (area={6})",
+                            context, DescribeControl(parent), DescribeControl(a), a.Bounds, DescribeControl(b), b.Bounds, inter));
+                    }
+                }
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                Control c = visibleChildren[i];
+                if (c.HasChildren)
+                {
+                    AssertRecursiveGeometryWalk(c, formRoot, context);
+                }
+            }
+        }
+
+        private static string DescribeControl(Control c)
+        {
+            if (c == null) return "<null>";
+            string txt = (c.Text ?? "").Replace("\n", " ").Replace("\r", "");
+            if (txt.Length > 24) txt = txt.Substring(0, 24) + "...";
+            return string.IsNullOrEmpty(txt) ? c.GetType().Name : string.Format("{0}(\"{1}\")", c.GetType().Name, txt);
+        }
+
+        private static void AssertPairedPeerSummaryGeometry(SettingsForm form, string context)
+        {
+            Control inset = form.PeerInsetInternal;
+            RoundedButton btnSync = form.SyncNowButtonInternal;
+            RoundedButton btnRepair = form.RepairButtonInternal;
+            WrappedTextLabel lblName = form.PairedNameLabelInternal;
+            WrappedTextLabel lblMeta = form.PairedMetaLabelInternal;
+
+            AssertTrue(inset != null && IsLogicallyVisible(inset), "[" + context + "] peerInset must be visible");
+            AssertTrue(btnSync != null && IsLogicallyVisible(btnSync), "[" + context + "] _btnSyncNow MUST be visible");
+            AssertTrue(btnRepair != null && IsLogicallyVisible(btnRepair), "[" + context + "] _btnRepair MUST be visible");
+            AssertTrue(lblName != null && IsLogicallyVisible(lblName), "[" + context + "] _lblPairedName MUST be visible");
+            AssertTrue(lblMeta != null && IsLogicallyVisible(lblMeta), "[" + context + "] _lblPairedMeta MUST be visible");
+
+            Rectangle cr = inset.ClientRectangle;
+            Control[] items = new Control[] { lblName, lblMeta, btnSync, btnRepair };
+            for (int i = 0; i < items.Length; i++)
+            {
+                Rectangle b = items[i].Bounds;
+                AssertTrue(cr.Contains(b),
+                    string.Format("[{0}] [{1}] bounds {2} outside peerInset {3}", context, DescribeControl(items[i]), b, cr));
+            }
+            for (int i = 0; i < items.Length; i++)
+            {
+                for (int j = i + 1; j < items.Length; j++)
+                {
+                    Rectangle inter = Rectangle.Intersect(items[i].Bounds, items[j].Bounds);
+                    AssertTrue(inter.Width <= 0 || inter.Height <= 0,
+                        string.Format("[{0}] peerInset overlap: [{1}] {2} vs [{3}] {4}",
+                            context, DescribeControl(items[i]), items[i].Bounds, DescribeControl(items[j]), items[j].Bounds));
+                }
+            }
+            AssertTrue(btnSync.Right < btnRepair.Left, "[" + context + "] _btnSyncNow must sit strictly left of _btnRepair");
+            int syncTextW = ThemeTokens.MeasureSingleLineTextWidth(btnSync.Text, btnSync.Font, btnSync);
+            int repairTextW = ThemeTokens.MeasureSingleLineTextWidth(btnRepair.Text, btnRepair.Font, btnRepair);
+            AssertTrue(btnSync.Width >= syncTextW + 8,
+                string.Format("[{0}] _btnSyncNow too narrow: {1} < {2}+8", context, btnSync.Width, syncTextW));
+            AssertTrue(btnRepair.Width >= repairTextW + 8,
+                string.Format("[{0}] _btnRepair too narrow: {1} < {2}+8", context, btnRepair.Width, repairTextW));
+        }
+
+        private static void AssertSyncAdvancedExpandedGeometry(SettingsForm form, string context)
+        {
+            RoundedCardPanel body = form.SyncAdvancedBodyInternal;
+            WrappedTextLabel ep = form.LocalEndpointLabelInternal;
+            WrappedTextLabel fw = form.FirewallHintLabelInternal;
+            WrappedTextLabel s1 = form.SyncSec1LabelInternal;
+            WrappedTextLabel s2 = form.SyncSec2LabelInternal;
+            RoundedButton unpair = form.UnpairButtonInternal;
+
+            AssertTrue(body != null && IsLogicallyVisible(body), "[" + context + "] _bodySyncAdvanced must be visible");
+            Rectangle cr = body.ClientRectangle;
+            WrappedTextLabel[] labels = new WrappedTextLabel[] { ep, fw, s1, s2 };
+            for (int i = 0; i < labels.Length; i++)
+            {
+                WrappedTextLabel l = labels[i];
+                AssertTrue(l != null && IsLogicallyVisible(l), "[" + context + "] advanced label missing");
+                AssertTrue(cr.Contains(l.Bounds),
+                    string.Format("[{0}] [{1}] bounds {2} outside _bodySyncAdvanced {3}", context, DescribeControl(l), l.Bounds, cr));
+                int reqH = l.MeasureRequiredHeight(l.Width);
+                AssertTrue(l.Height >= reqH,
+                    string.Format("[{0}] [{1}] height {2} < measured {3}", context, DescribeControl(l), l.Height, reqH));
+            }
+            AssertTrue(fw.ForeColor == ThemeTokens.PillWarnText, "[" + context + "] Firewall hint must render in amber warning color");
+            AssertTrue(unpair != null && IsLogicallyVisible(unpair), "[" + context + "] _btnUnpair must be logically visible when paired");
+            AssertTrue(cr.Contains(unpair.Bounds),
+                string.Format("[{0}] _btnUnpair {1} outside _bodySyncAdvanced {2}", context, unpair.Bounds, cr));
+            AssertTrue(unpair.Top >= s2.Bottom,
+                string.Format("[{0}] _btnUnpair Top {1} overlaps _lblSyncSec2 Bottom {2}", context, unpair.Top, s2.Bottom));
+        }
+
         private static void AssertMinFontScaleRecursive(Control root, float minAllowedPt, string label)
         {
             if (root == null) return;
-            if (root is Label || root is Button || root is CheckBox || root is PillBadgeControl
+            if (root is Label || root is WrappedTextLabel || root is Button || root is CheckBox || root is PillBadgeControl
                 || root is CollapsibleHeaderControl || root is HealthBarControl)
             {
                 if (!string.IsNullOrEmpty(root.Text) && root.Font != null)

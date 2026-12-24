@@ -267,6 +267,68 @@ namespace SleepEnforcer
             return new Size(width, height);
         }
 
+        public static int MeasureSingleLineTextWidth(string text, Font font)
+        {
+            return MeasureSingleLineTextWidth(text, font, 0f, 0f);
+        }
+
+        public static int MeasureSingleLineTextWidth(string text, Font font, Control referenceControl)
+        {
+            float dpiX = 0f;
+            float dpiY = 0f;
+            TryGetControlDpi(referenceControl, out dpiX, out dpiY);
+            return MeasureSingleLineTextWidth(text, font, dpiX, dpiY);
+        }
+
+        public static int MeasureSingleLineTextWidth(string text, Font font, float dpiX, float dpiY)
+        {
+            if (string.IsNullOrEmpty(text) || font == null)
+            {
+                return 0;
+            }
+            using (Bitmap probe = new Bitmap(4, 4))
+            {
+                if (dpiX > 0f && dpiY > 0f)
+                {
+                    probe.SetResolution(dpiX, dpiY);
+                }
+                using (Graphics g = Graphics.FromImage(probe))
+                using (StringFormat sf = new StringFormat())
+                {
+                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                    sf.FormatFlags = StringFormatFlags.NoWrap;
+                    SizeF measured = g.MeasureString(text, font, int.MaxValue, sf);
+                    return (int)Math.Ceiling(measured.Width);
+                }
+            }
+        }
+
+        public static void TryGetControlDpi(Control control, out float dpiX, out float dpiY)
+        {
+            dpiX = 0f;
+            dpiY = 0f;
+            if (control == null || control.IsDisposed || !control.IsHandleCreated)
+            {
+                return;
+            }
+            try
+            {
+                using (Graphics g = control.CreateGraphics())
+                {
+                    if (g.DpiX > 0f && g.DpiY > 0f)
+                    {
+                        dpiX = g.DpiX;
+                        dpiY = g.DpiY;
+                    }
+                }
+            }
+            catch
+            {
+                dpiX = 0f;
+                dpiY = 0f;
+            }
+        }
+
         public static void DrawPill(
             Graphics g,
             Rectangle bounds,
@@ -1185,6 +1247,246 @@ namespace SleepEnforcer
             catch
             {
                 return fallback;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lightweight owner-drawn text control using GDI+ Graphics.DrawString with
+    /// ClearTypeGridFit to eliminate Win32 GDI DrawText glyph-overlap bugs on
+    /// Microsoft JhengHei UI mixed CJK/ASCII text at high DPI (e.g. 125% fractional pt).
+    /// Supports deterministic wrapping height measurement for dynamic reflow.
+    /// Strict C# 5.0 syntax, zero third-party dependencies.
+    /// </summary>
+    public sealed class WrappedTextLabel : Control
+    {
+        private ContentAlignment _textAlign = ContentAlignment.TopLeft;
+        private bool _singleLine;
+        private bool _wordWrap = true;
+        private bool _autoEllipsis;
+        private Color _surfaceColor = Color.Empty;
+
+        public ContentAlignment TextAlign
+        {
+            get { return _textAlign; }
+            set { _textAlign = value; Invalidate(); }
+        }
+
+        public bool SingleLine
+        {
+            get { return _singleLine; }
+            set { _singleLine = value; Invalidate(); }
+        }
+
+        public bool WordWrap
+        {
+            get { return _wordWrap; }
+            set { _wordWrap = value; Invalidate(); }
+        }
+
+        public bool AutoEllipsis
+        {
+            get { return _autoEllipsis; }
+            set { _autoEllipsis = value; Invalidate(); }
+        }
+
+        public Color SurfaceColor
+        {
+            get { return _surfaceColor; }
+            set
+            {
+                _surfaceColor = value;
+                if (value.A > 0)
+                {
+                    BackColor = value;
+                }
+                Invalidate();
+            }
+        }
+
+        public WrappedTextLabel()
+        {
+            TabStop = false;
+            ForeColor = ThemeTokens.TextPrimary;
+            BackColor = ThemeTokens.CardSurface;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw,
+                true);
+        }
+
+        public int MeasureRequiredHeight(int availableWidth)
+        {
+            float dpiX = 0f;
+            float dpiY = 0f;
+            ThemeTokens.TryGetControlDpi(this, out dpiX, out dpiY);
+            if (dpiX <= 0f || dpiY <= 0f)
+            {
+                Form host = FindForm();
+                ThemeTokens.TryGetControlDpi(host, out dpiX, out dpiY);
+            }
+            return MeasureRequiredHeight(availableWidth, dpiX, dpiY);
+        }
+
+        public int MeasureRequiredHeight(int availableWidth, float dpiX, float dpiY)
+        {
+            string safeText = Text ?? "";
+            Font font = Font;
+            if (font == null)
+            {
+                return 16;
+            }
+
+            int width = Math.Max(8, availableWidth);
+            using (Bitmap probe = new Bitmap(4, 4))
+            {
+                if (dpiX > 0f && dpiY > 0f)
+                {
+                    probe.SetResolution(dpiX, dpiY);
+                }
+                using (Graphics g = Graphics.FromImage(probe))
+                using (StringFormat sf = BuildStringFormat())
+                {
+                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                    string sample = safeText.Length > 0 ? safeText : "Ag";
+                    SizeF measured;
+                    if (_singleLine || !_wordWrap)
+                    {
+                        measured = g.MeasureString(sample, font, int.MaxValue, sf);
+                    }
+                    else
+                    {
+                        measured = g.MeasureString(sample, font, width, sf);
+                    }
+                    float effectiveDpiY = (dpiY > 0f) ? dpiY : g.DpiY;
+                    int fontPx = (int)Math.Ceiling(font.GetHeight(effectiveDpiY));
+                    int minSingle = Math.Max(12, fontPx + 3);
+                    int computed = (int)Math.Ceiling(measured.Height) + 3;
+                    return Math.Max(minSingle, computed);
+                }
+            }
+        }
+
+        public int MeasureNaturalSingleLineWidth()
+        {
+            return ThemeTokens.MeasureSingleLineTextWidth(Text ?? "", Font, this);
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnForeColorChanged(EventArgs e)
+        {
+            base.OnForeColorChanged(e);
+            Invalidate();
+        }
+
+        private StringFormat BuildStringFormat()
+        {
+            StringFormat sf = new StringFormat();
+            if (_textAlign == ContentAlignment.TopCenter
+                || _textAlign == ContentAlignment.MiddleCenter
+                || _textAlign == ContentAlignment.BottomCenter)
+            {
+                sf.Alignment = StringAlignment.Center;
+            }
+            else if (_textAlign == ContentAlignment.TopRight
+                || _textAlign == ContentAlignment.MiddleRight
+                || _textAlign == ContentAlignment.BottomRight)
+            {
+                sf.Alignment = StringAlignment.Far;
+            }
+            else
+            {
+                sf.Alignment = StringAlignment.Near;
+            }
+
+            if (_textAlign == ContentAlignment.MiddleLeft
+                || _textAlign == ContentAlignment.MiddleCenter
+                || _textAlign == ContentAlignment.MiddleRight)
+            {
+                sf.LineAlignment = StringAlignment.Center;
+            }
+            else if (_textAlign == ContentAlignment.BottomLeft
+                || _textAlign == ContentAlignment.BottomCenter
+                || _textAlign == ContentAlignment.BottomRight)
+            {
+                sf.LineAlignment = StringAlignment.Far;
+            }
+            else
+            {
+                sf.LineAlignment = StringAlignment.Near;
+            }
+
+            if (_singleLine)
+            {
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                sf.Trimming = _autoEllipsis ? StringTrimming.EllipsisCharacter : StringTrimming.None;
+            }
+            else if (!_wordWrap)
+            {
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                sf.Trimming = _autoEllipsis ? StringTrimming.EllipsisCharacter : StringTrimming.None;
+            }
+            else
+            {
+                sf.Trimming = _autoEllipsis ? StringTrimming.EllipsisWord : StringTrimming.None;
+            }
+            return sf;
+        }
+
+        private Color ResolveBackgroundColor()
+        {
+            if (_surfaceColor.A > 0)
+            {
+                return _surfaceColor;
+            }
+            if (BackColor.A > 0)
+            {
+                return BackColor;
+            }
+            if (Parent != null && Parent.BackColor.A > 0)
+            {
+                return Parent.BackColor;
+            }
+            return ThemeTokens.CardSurface;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(ResolveBackgroundColor());
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(ResolveBackgroundColor());
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            string safeText = Text ?? "";
+            if (safeText.Length == 0 || Font == null || Width <= 0 || Height <= 0)
+            {
+                return;
+            }
+
+            Color fg = Enabled ? ForeColor : ThemeTokens.TextMuted;
+            using (SolidBrush brush = new SolidBrush(fg))
+            using (StringFormat sf = BuildStringFormat())
+            {
+                RectangleF rect = new RectangleF(0f, 0f, Width, Height);
+                g.DrawString(safeText, Font, brush, rect, sf);
             }
         }
     }

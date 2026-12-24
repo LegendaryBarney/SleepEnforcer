@@ -277,7 +277,7 @@ namespace SleepEnforcer
             catch
             {
             }
-            return new SemanticVersion(2, 5, 0);
+            return new SemanticVersion(2, 5, 1);
         }
 
         private bool IsGuardBusy()
