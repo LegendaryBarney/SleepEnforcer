@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 
 namespace SleepEnforcer
 {
@@ -14,10 +15,25 @@ namespace SleepEnforcer
         private FloatingCareBannerForm _bannerForm;
         private SedentaryBreakOverlayForm _overlayForm;
         private bool _overlayIsTestMode;
+        private bool _hasCustomBannerPos;
+        private int _savedBannerX;
+        private int _savedBannerY;
         private bool _disposed;
 
         public event Action BannerDismissRequested;
+        public event Action<Point> BannerPositionChanged;
         public event Action EmergencyUnlockCompleted;
+
+        public void SetSavedBannerPosition(bool hasCustomPos, int x, int y)
+        {
+            _hasCustomBannerPos = hasCustomPos;
+            _savedBannerX = x;
+            _savedBannerY = y;
+            if (_bannerForm != null && !_bannerForm.IsDisposed)
+            {
+                _bannerForm.SetSavedCustomPosition(hasCustomPos, x, y);
+            }
+        }
 
         public bool IsOverlayActive
         {
@@ -48,8 +64,10 @@ namespace SleepEnforcer
 
                 if (_overlayForm == null || _overlayForm.IsDisposed)
                 {
+                    IntPtr prevForegroundHwnd = CaptureNonOwnForegroundWindow();
                     _overlayIsTestMode = wantsTestMode;
                     _overlayForm = new SedentaryBreakOverlayForm(wantsTestMode);
+                    _overlayForm.CaptureInitialForegroundWindow(prevForegroundHwnd);
                     _overlayForm.EmergencyUnlocked += OnOverlayEmergencyUnlocked;
                     _overlayForm.UpdateCountdown(snapshot.PhaseRemaining);
                     _overlayForm.Show();
@@ -84,7 +102,9 @@ namespace SleepEnforcer
                     if (_bannerForm == null || _bannerForm.IsDisposed)
                     {
                         _bannerForm = new FloatingCareBannerForm();
+                        _bannerForm.SetSavedCustomPosition(_hasCustomBannerPos, _savedBannerX, _savedBannerY);
                         _bannerForm.DismissRequested += OnBannerDismissRequested;
+                        _bannerForm.BannerPositionChanged += OnBannerPositionChanged;
                     }
 
                     _bannerForm.UpdateContent(kind, snapshot.PhaseRemaining, snapshot.SedentaryBreakMinutes);
@@ -119,6 +139,7 @@ namespace SleepEnforcer
             {
                 if (_bannerForm != null && !_bannerForm.IsDisposed)
                 {
+                    _bannerForm.SetSavedCustomPosition(_hasCustomBannerPos, _savedBannerX, _savedBannerY);
                     _bannerForm.RepositionBottomCenter();
                 }
             }
@@ -164,12 +185,45 @@ namespace SleepEnforcer
             }
         }
 
+        private static IntPtr CaptureNonOwnForegroundWindow()
+        {
+            try
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg != IntPtr.Zero && !NativeMethods.IsShellOrDesktopWindow(fg))
+                {
+                    uint fgPid;
+                    NativeMethods.GetWindowThreadProcessId(fg, out fgPid);
+                    if (fgPid != 0 && fgPid != NativeMethods.GetCurrentProcessId())
+                    {
+                        return fg;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return IntPtr.Zero;
+        }
+
         private void OnBannerDismissRequested()
         {
             Action handler = BannerDismissRequested;
             if (handler != null)
             {
                 handler();
+            }
+        }
+
+        private void OnBannerPositionChanged(Point finalLocation)
+        {
+            _hasCustomBannerPos = true;
+            _savedBannerX = finalLocation.X;
+            _savedBannerY = finalLocation.Y;
+            Action<Point> handler = BannerPositionChanged;
+            if (handler != null)
+            {
+                handler(finalLocation);
             }
         }
 
@@ -195,6 +249,7 @@ namespace SleepEnforcer
             try
             {
                 form.DismissRequested -= OnBannerDismissRequested;
+                form.BannerPositionChanged -= OnBannerPositionChanged;
                 form.AllowCloseAndClose();
                 form.Dispose();
             }

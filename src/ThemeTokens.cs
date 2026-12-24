@@ -84,6 +84,11 @@ namespace SleepEnforcer
         public static readonly Color SecondaryBtnHover = Color.FromArgb(32, 42, 72);  // #202A48
         public static readonly Color SecondaryBtnBorder = Color.FromArgb(56, 67, 117);// #384375
 
+        // Health HP tier colors
+        public static readonly Color HpEmeraldBright = Color.FromArgb(52, 211, 153);   // #34D399
+        public static readonly Color HpFullStart = Color.FromArgb(34, 197, 94);        // #22C55E
+        public static readonly Color HpFullEnd = Color.FromArgb(125, 211, 252);        // #7DD3FC
+
         // Unlock button progress
         public static readonly Color UnlockProgressFill = Color.FromArgb(217, 119, 6);
         public static readonly Color UnlockProgressBorder = Color.FromArgb(245, 158, 11);
@@ -731,6 +736,455 @@ namespace SleepEnforcer
                 sf.FormatFlags = StringFormatFlags.NoWrap;
                 RectangleF textRect = new RectangleF(4f, 0f, Math.Max(4f, Width - 8f), Height);
                 g.DrawString(Text, Font, textBrush, textRect, sf);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lightweight double-buffered collapsible accordion header using BMP arrows
+    /// (U+25B8 collapsed, U+25BE expanded; strictly zero non-BMP or U+FE0F)
+    /// and an optional right-aligned semantic status badge.
+    /// </summary>
+    public sealed class CollapsibleHeaderControl : Control
+    {
+        private bool _isExpanded;
+        private bool _isHovered;
+        private bool _isPressed;
+        private string _badgeText = "";
+        private PillTone _badgeTone = PillTone.Neutral;
+        private bool _showBadge;
+        private int _cornerRadius = 9;
+
+        public event EventHandler ToggleRequested;
+
+        public bool IsExpanded
+        {
+            get { return _isExpanded; }
+            set
+            {
+                if (_isExpanded != value)
+                {
+                    _isExpanded = value;
+                    Invalidate();
+                }
+            }
+        }
+
+        public int CornerRadius
+        {
+            get { return _cornerRadius; }
+            set { _cornerRadius = Math.Max(0, value); Invalidate(); }
+        }
+
+        public string BadgeText
+        {
+            get { return _badgeText; }
+        }
+
+        public CollapsibleHeaderControl()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable,
+                true);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            ForeColor = ThemeTokens.TextPrimary;
+            BackColor = ThemeTokens.CardSurface;
+        }
+
+        public void SetBadge(PillTone tone, string text)
+        {
+            _badgeTone = tone;
+            _badgeText = text ?? "";
+            _showBadge = !string.IsNullOrEmpty(_badgeText);
+            Invalidate();
+        }
+
+        public void ClearBadge()
+        {
+            if (_showBadge || !string.IsNullOrEmpty(_badgeText))
+            {
+                _showBadge = false;
+                _badgeText = "";
+                Invalidate();
+            }
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            _isHovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _isHovered = false;
+            _isPressed = false;
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                _isPressed = true;
+                Focus();
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            bool wasPressed = _isPressed;
+            _isPressed = false;
+            Invalidate();
+            if (wasPressed && e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location))
+            {
+                RaiseToggle();
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                RaiseToggle();
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
+        }
+
+        private void RaiseToggle()
+        {
+            EventHandler handler = ToggleRequested;
+            if (handler != null)
+            {
+                handler(this, EventArgs.Empty);
+            }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color outer = (Parent != null && Parent.BackColor.A > 0) ? Parent.BackColor : ThemeTokens.BgMidnight;
+            e.Graphics.Clear(outer);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            Color bg = _isExpanded
+                ? (_isHovered ? ThemeTokens.SecondaryBtnHover : ThemeTokens.CardElevated)
+                : (_isHovered ? ThemeTokens.CardElevated : ThemeTokens.CardSurface);
+            if (_isPressed)
+            {
+                bg = ThemeTokens.AdjustBrightness(bg, -8);
+            }
+            Color border = (_isExpanded || _isHovered) ? ThemeTokens.CardBorderAccent : ThemeTokens.CardBorder;
+            int radius = Math.Max(4, _cornerRadius);
+
+            ThemeTokens.FillAndStrokeRoundedRect(g, new Rectangle(0, 0, Width, Height), radius, bg, border, 1f);
+
+            if (Focused && Enabled && ShowFocusCues)
+            {
+                Rectangle focusRect = new Rectangle(2, 2, Math.Max(1, Width - 5), Math.Max(1, Height - 5));
+                using (GraphicsPath fp = ThemeTokens.CreateRoundedRectPath(focusRect, Math.Max(2, radius - 2)))
+                using (Pen fpen = new Pen(ThemeTokens.IceBlueLight, 1f))
+                {
+                    fpen.DashStyle = DashStyle.Dot;
+                    g.DrawPath(fpen, fp);
+                }
+            }
+
+            int padX = Math.Max(10, (int)Math.Round(Height * 0.36f));
+            int badgeRightPad = padX;
+            int rightLimit = Width - padX;
+
+            if (_showBadge && !string.IsNullOrEmpty(_badgeText))
+            {
+                float badgeFontSize = Math.Max(6.5f, Font.Size * 0.86f);
+                using (Font badgeFont = new Font(ThemeTokens.UiFontFamily, badgeFontSize, FontStyle.Bold, Font.Unit))
+                {
+                    int pillMinH = Math.Max(18, Math.Min(Height - 10, (int)Math.Round(Height * 0.62f)));
+                    Size pillSize = ThemeTokens.MeasurePillSize(g, _badgeText, badgeFont, false, 0, Math.Max(7, (int)Math.Round(pillMinH * 0.36f)), pillMinH);
+                    int pillW = Math.Min(pillSize.Width, Math.Max(60, Width / 2));
+                    Rectangle pillRect = new Rectangle(
+                        Width - badgeRightPad - pillW,
+                        (Height - pillSize.Height) / 2,
+                        pillW,
+                        pillSize.Height);
+                    Color pBg;
+                    Color pBorder;
+                    Color pText;
+                    Color pDot;
+                    ThemeTokens.GetPillColors(_badgeTone, out pBg, out pBorder, out pText, out pDot);
+                    ThemeTokens.DrawPill(g, pillRect, pBg, pBorder, pText, _badgeText, badgeFont, false, pDot, true);
+                    rightLimit = pillRect.Left - 8;
+                }
+            }
+
+            string arrow = _isExpanded ? "\u25BE" : "\u25B8";
+            Color arrowColor = _isExpanded ? ThemeTokens.IceBlueLight : ThemeTokens.TextSecondary;
+            Color textColor = Enabled ? ForeColor : ThemeTokens.TextMuted;
+
+            float arrowWidth = Math.Max(14f, Font.Size * 1.45f);
+            RectangleF arrowRect = new RectangleF(padX, 0f, arrowWidth, Height);
+            RectangleF titleRect = new RectangleF(
+                padX + arrowWidth + 2f,
+                0f,
+                Math.Max(20f, rightLimit - (padX + arrowWidth + 2f)),
+                Height);
+
+            using (SolidBrush arrowBrush = new SolidBrush(arrowColor))
+            using (SolidBrush textBrush = new SolidBrush(textColor))
+            using (StringFormat sfArrow = new StringFormat())
+            using (StringFormat sfTitle = new StringFormat())
+            {
+                sfArrow.Alignment = StringAlignment.Center;
+                sfArrow.LineAlignment = StringAlignment.Center;
+                sfArrow.FormatFlags = StringFormatFlags.NoWrap;
+
+                sfTitle.Alignment = StringAlignment.Near;
+                sfTitle.LineAlignment = StringAlignment.Center;
+                sfTitle.Trimming = StringTrimming.EllipsisCharacter;
+                sfTitle.FormatFlags = StringFormatFlags.NoWrap;
+
+                g.DrawString(arrow, Font, arrowBrush, arrowRect, sfArrow);
+                g.DrawString(Text ?? "", Font, textBrush, titleRect, sfTitle);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Owner-drawn daily health HP gauge bar displaying title, reminder/completion counts,
+    /// rounded progress track with 5-tier color/full-gradient fill, monospace percentage,
+    /// and dynamic encouragement message aligned with DailyHealthStats.
+    /// </summary>
+    public sealed class HealthBarControl : Control
+    {
+        private string _titleText = "";
+        private int _hp = AppSettings.DefaultHealthHp;
+        private int _remindedCount;
+        private int _completedCount;
+        private bool _isSedentary;
+
+        public string TitleText
+        {
+            get { return _titleText; }
+            set { _titleText = value ?? ""; Invalidate(); }
+        }
+
+        public int Hp
+        {
+            get { return _hp; }
+        }
+
+        public int RemindedCount
+        {
+            get { return _remindedCount; }
+        }
+
+        public int CompletedCount
+        {
+            get { return _completedCount; }
+        }
+
+        public bool IsSedentary
+        {
+            get { return _isSedentary; }
+        }
+
+        internal string CurrentTierMessageInternal
+        {
+            get { return DailyHealthStats.GetTierColorAndMessage(_hp, _remindedCount, _isSedentary).Message; }
+        }
+
+        public HealthBarControl()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw,
+                true);
+            TabStop = false;
+            ForeColor = ThemeTokens.TextPrimary;
+            BackColor = ThemeTokens.CardSurface;
+        }
+
+        public void ApplyStats(int hp, int remindedCount, int completedCount, bool isSedentary)
+        {
+            int clampedHp = Math.Max(AppSettings.MinHealthHp, Math.Min(AppSettings.MaxHealthHp, hp));
+            int safeRem = remindedCount < 0 ? 0 : remindedCount;
+            int safeComp = completedCount < 0 ? 0 : completedCount;
+
+            if (_hp != clampedHp
+                || _remindedCount != safeRem
+                || _completedCount != safeComp
+                || _isSedentary != isSedentary)
+            {
+                _hp = clampedHp;
+                _remindedCount = safeRem;
+                _completedCount = safeComp;
+                _isSedentary = isSedentary;
+                Invalidate();
+            }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Color outer = (Parent != null && Parent.BackColor.A > 0) ? Parent.BackColor : ThemeTokens.CardSurface;
+            e.Graphics.Clear(outer);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            HealthTierInfo tier = DailyHealthStats.GetTierColorAndMessage(_hp, _remindedCount, _isSedentary);
+            Color primaryColor = ParseHexOrFallback(tier.ColorHex, ThemeTokens.IceBlue);
+            Color endColor = ParseHexOrFallback(tier.GradientEndHex, primaryColor);
+            bool isGradient = (tier.Tier == HealthHpTier.Perfect);
+
+            int padX = 2;
+            int innerW = Math.Max(60, Width - (padX * 2));
+            int row1H = Math.Max(14, (int)Math.Round(Height * 0.36f));
+            int trackH = Math.Max(8, (int)Math.Round(Height * 0.21f));
+            int trackY = row1H + Math.Max(2, (int)Math.Round(Height * 0.04f));
+            int msgY = trackY + trackH + Math.Max(2, (int)Math.Round(Height * 0.04f));
+            int msgH = Math.Max(12, Height - msgY);
+
+            float titleSize = Math.Max(6.5f, Font.Size);
+            float statsSize = Math.Max(6.0f, Font.Size * 0.88f);
+            float pctSize = Math.Max(6.5f, Font.Size * 1.02f);
+            float msgSize = Math.Max(6.0f, Font.Size * 0.90f);
+
+            string summaryText = DailyHealthStats.FormatDailySummaryText(_remindedCount, _completedCount);
+            string pctText = _hp.ToString() + "%";
+
+            using (Font titleFont = new Font(ThemeTokens.UiFontFamily, titleSize, FontStyle.Bold, Font.Unit))
+            using (Font statsFont = new Font(ThemeTokens.UiFontFamily, statsSize, FontStyle.Regular, Font.Unit))
+            using (Font pctFont = new Font(ThemeTokens.MonoFontFamily, pctSize, FontStyle.Bold, Font.Unit))
+            using (Font msgFont = new Font(ThemeTokens.UiFontFamily, msgSize, FontStyle.Bold, Font.Unit))
+            using (SolidBrush titleBrush = new SolidBrush(ThemeTokens.TextPrimary))
+            using (SolidBrush statsBrush = new SolidBrush(ThemeTokens.TextSecondary))
+            using (SolidBrush pctBrush = new SolidBrush(isGradient ? ThemeTokens.HpFullEnd : primaryColor))
+            using (SolidBrush msgBrush = new SolidBrush(isGradient ? ThemeTokens.HpFullEnd : primaryColor))
+            using (StringFormat leftSf = new StringFormat())
+            using (StringFormat rightSf = new StringFormat())
+            {
+                leftSf.Alignment = StringAlignment.Near;
+                leftSf.LineAlignment = StringAlignment.Center;
+                leftSf.Trimming = StringTrimming.EllipsisCharacter;
+                leftSf.FormatFlags = StringFormatFlags.NoWrap;
+
+                rightSf.Alignment = StringAlignment.Far;
+                rightSf.LineAlignment = StringAlignment.Center;
+                rightSf.FormatFlags = StringFormatFlags.NoWrap;
+
+                int pctColW = Math.Max(42, (int)Math.Ceiling(g.MeasureString("100%", pctFont).Width) + 4);
+                int titleColW = (int)Math.Ceiling(g.MeasureString(_titleText, titleFont).Width) + 8;
+
+                RectangleF titleRect = new RectangleF(padX, 0f, Math.Min(innerW - pctColW - 10, titleColW), row1H);
+                RectangleF pctRect = new RectangleF(Width - padX - pctColW, 0f, pctColW, row1H);
+                float statsLeft = titleRect.Right + 4f;
+                float statsW = Math.Max(0f, pctRect.Left - statsLeft - 4f);
+                RectangleF statsRect = new RectangleF(statsLeft, 0f, statsW, row1H);
+
+                g.DrawString(_titleText, titleFont, titleBrush, titleRect, leftSf);
+                if (statsW > 20f)
+                {
+                    g.DrawString(summaryText, statsFont, statsBrush, statsRect, leftSf);
+                }
+                g.DrawString(pctText, pctFont, pctBrush, pctRect, rightSf);
+
+                // Rounded HP track
+                Rectangle trackRect = new Rectangle(padX, trackY, innerW, trackH);
+                int trackRadius = Math.Max(3, trackH / 2);
+                ThemeTokens.FillAndStrokeRoundedRect(g, trackRect, trackRadius, ThemeTokens.InputSurface, ThemeTokens.CardBorder, 1f);
+
+                if (_hp > 0 && innerW > 4 && trackH > 4)
+                {
+                    int maxFillW = innerW - 2;
+                    int fillW = (int)Math.Round(maxFillW * (_hp / 100.0));
+                    if (fillW < Math.Min(trackH, maxFillW))
+                    {
+                        fillW = Math.Min(trackH, maxFillW);
+                    }
+                    Rectangle fillRect = new Rectangle(trackRect.Left + 1, trackRect.Top + 1, fillW, trackH - 2);
+                    int fillRadius = Math.Max(2, (trackH - 2) / 2);
+                    using (GraphicsPath fillPath = ThemeTokens.CreateRoundedRectPath(fillRect, fillRadius))
+                    {
+                        if (isGradient && fillRect.Width > 2)
+                        {
+                            using (LinearGradientBrush grad = new LinearGradientBrush(
+                                fillRect,
+                                primaryColor,
+                                endColor,
+                                LinearGradientMode.Horizontal))
+                            {
+                                g.FillPath(grad, fillPath);
+                            }
+                        }
+                        else
+                        {
+                            using (SolidBrush fillBrush = new SolidBrush(primaryColor))
+                            {
+                                g.FillPath(fillBrush, fillPath);
+                            }
+                        }
+                    }
+                }
+
+                // Encouragement message
+                RectangleF msgRect = new RectangleF(padX, msgY, innerW, msgH);
+                g.DrawString(tier.Message, msgFont, msgBrush, msgRect, leftSf);
+            }
+        }
+
+        private static Color ParseHexOrFallback(string hex, Color fallback)
+        {
+            if (string.IsNullOrEmpty(hex))
+            {
+                return fallback;
+            }
+            try
+            {
+                return ColorTranslator.FromHtml(hex);
+            }
+            catch
+            {
+                return fallback;
             }
         }
     }

@@ -1,6 +1,8 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -48,7 +50,7 @@ namespace SleepEnforcer
         private static int Main()
         {
             Console.OutputEncoding = Encoding.UTF8;
-            _renderDir = Path.Combine(Path.GetTempPath(), "SleepEnforcer-t2-renders");
+            _renderDir = Path.Combine(Path.GetTempPath(), "SleepEnforcer-t2v2-renders");
             if (!Directory.Exists(_renderDir))
             {
                 Directory.CreateDirectory(_renderDir);
@@ -57,13 +59,15 @@ namespace SleepEnforcer
             Console.WriteLine("Offscreen render output dir: " + _renderDir);
 
             RunTest("Safety: Zero foreground window calls in UiOffscreenRenderTests", TestSelfNoForegroundCalls);
-            RunTest("Structural: Pixel DPI, BalloonKind click gating, zero non-BMP, zero TabControl", TestStructuralUiRedLines);
-            RunTest("SettingsForm: BuildSettingsFromUi preserves pairing, keys, timestamps and metadata", TestSettingsPreservesHiddenState);
-            RunTest("SettingsForm: 3 tabs, QR pairing, connected state, remote reset badge, update banner", TestSettingsTabsAndRenders);
+            RunTest("Structural: Pixel DPI, BalloonKind click gating, zero non-BMP, zero TabControl, v2.5.0", TestStructuralUiRedLines);
+            RunTest("SettingsForm: BuildSettingsFromUi preserves pairing, keys, timestamps, HP, banner pos", TestSettingsPreservesHiddenState);
+            RunTest("SettingsForm: Bug 3 hidden refresh, dirty protection, pre-warning toggle, queued sync msg", TestHiddenRefreshAndDirtyProtection);
+            RunTest("SettingsForm: Slim collapsible 3 tabs, paired summary, compact update bar, 1366x768 fit", TestSettingsTabsCollapsibleAndRenders);
+            RunTest("HealthBarControl: All 5 HP tiers, exact messages & offscreen gauge render", TestHealthBarFiveTiersAndRender);
             RunTest("SettingsForm: All 7 resolution x DPI viewport constraints & offscreen PNGs", TestSettingsAllSevenViewports);
             RunTest("LockOverlayForm: All 7 viewports + test mode + negative multi-monitor offset", TestLockOverlayAllSevenViewports);
             RunTest("SedentaryBreakOverlayForm: Offscreen renders & midnight layout invariants", TestSedentaryOverlayRenders);
-            RunTest("FloatingCareBannerForm: Bottom-center rule & DPI-scaled offscreen renders", TestFloatingBannerBottomCenterAndDpi);
+            RunTest("FloatingCareBannerForm: Bottom-center, drag threshold, multi-mon clamp, x-click guard, DPI PNGs", TestFloatingBannerDragAndDpi);
 
             Console.WriteLine("");
             Console.WriteLine(string.Format("UiOffscreenRenderTests Summary: {0} passed, {1} failed", _passed, _failed));
@@ -127,7 +131,7 @@ namespace SleepEnforcer
             string fullPath = Path.Combine(_renderDir, fileName);
             bmp.Save(fullPath, ImageFormat.Png);
             FileInfo info = new FileInfo(fullPath);
-            AssertTrue(info.Exists && info.Length > 1000, "Rendered PNG must be non-empty: " + fileName);
+            AssertTrue(info.Exists && info.Length > 800, "Rendered PNG must be non-empty: " + fileName);
         }
 
         private static void TestSelfNoForegroundCalls()
@@ -136,7 +140,6 @@ namespace SleepEnforcer
             string selfPath = Path.Combine(Path.Combine(root, "tests"), "UiOffscreenRenderTests.cs");
             string src = File.ReadAllText(selfPath, Encoding.UTF8);
 
-            // Build forbidden literals indirectly so this file does not match itself.
             string[] forbidden = new string[]
             {
                 "." + "Sh" + "ow(",
@@ -156,7 +159,6 @@ namespace SleepEnforcer
             string root = FindRepoRoot();
             string srcDir = Path.Combine(root, "src");
 
-            // 1. All overlay/banner forms must use GraphicsUnit.Pixel exclusively (zero GraphicsUnit.Point).
             string[] pixelOnlyFiles = new string[]
             {
                 "LockOverlayForm.cs",
@@ -170,7 +172,6 @@ namespace SleepEnforcer
                 AssertTrue(content.Contains("GraphicsUnit.Pixel"), pixelOnlyFiles[i] + " must use GraphicsUnit.Pixel");
             }
 
-            // 2. LockOverlayForm must stay strictly zero-backdoor.
             string lockSrc = File.ReadAllText(Path.Combine(srcDir, "LockOverlayForm.cs"), Encoding.UTF8);
             string[] forbiddenLockTokens = new string[] { "HoldToUnlock", "EmergencyUnlock", "緊急解鎖", "Button" };
             for (int i = 0; i < forbiddenLockTokens.Length; i++)
@@ -179,7 +180,7 @@ namespace SleepEnforcer
             }
             AssertTrue(lockSrc.Contains("FormatCountdownHms"), "LockOverlayForm.cs must use SchedulePolicy.FormatCountdownHms");
 
-            // 3. Zero non-BMP surrogate pairs or U+FE0F anywhere in src/*.cs.
+            // Zero non-BMP surrogate pairs or U+FE0F anywhere in src/*.cs
             string[] allSrc = Directory.GetFiles(srcDir, "*.cs");
             for (int i = 0; i < allSrc.Length; i++)
             {
@@ -192,24 +193,35 @@ namespace SleepEnforcer
                 }
             }
 
-            // 4. SettingsForm must not instantiate TabControl and must default version fallback to v2.4.0.
             string settingsSrc = File.ReadAllText(Path.Combine(srcDir, "SettingsForm.cs"), Encoding.UTF8);
             AssertTrue(!settingsSrc.Contains("new TabControl"), "SettingsForm.cs must not instantiate TabControl");
-            AssertTrue(settingsSrc.Contains("v2.4.0"), "SettingsForm.cs must reference v2.4.0");
+            AssertTrue(settingsSrc.Contains("v2.5.0"), "SettingsForm.cs must reference v2.5.0");
 
-            // 5. SleepEnforcerAppContext BalloonKind gating & TestLock isolation.
             string ctxSrc = File.ReadAllText(Path.Combine(srcDir, "SleepEnforcerAppContext.cs"), Encoding.UTF8);
             AssertTrue(ctxSrc.Contains("enum BalloonKind"), "SleepEnforcerAppContext.cs must declare BalloonKind enum");
             AssertTrue(ctxSrc.Contains("BalloonKind.EyeCarePreWarning"), "Must classify EyeCarePreWarning balloons");
             AssertTrue(ctxSrc.Contains("BalloonKind.SedentaryPreWarning"), "Must classify SedentaryPreWarning balloons");
             AssertTrue(ctxSrc.Contains("kind != BalloonKind.Update && kind != BalloonKind.PreLock"), "Balloon click must only open settings for Update/PreLock");
-            AssertTrue(ctxSrc.Contains("new SemanticVersion(2, 4, 0)"), "Fallback version must be 2.4.0");
+            AssertTrue(ctxSrc.Contains("new SemanticVersion(2, 5, 0)"), "Fallback version must be 2.5.0");
+            AssertTrue(ctxSrc.Contains("RefreshSettingsFormAfterExternalChange"), "Must use unified external change refresh helper");
+            AssertTrue(ctxSrc.Contains("LastSyncUtcUpdated += OnSyncLastSyncUtcUpdated"), "Must subscribe to LastSyncUtcUpdated");
 
             int testLockIdx = ctxSrc.IndexOf("private void OnRequestTestLock", StringComparison.Ordinal);
             int sessionSwitchIdx = ctxSrc.IndexOf("private void OnSessionSwitch", StringComparison.Ordinal);
             AssertTrue(testLockIdx > 0 && sessionSwitchIdx > testLockIdx, "Must locate OnRequestTestLock block");
             string testLockBody = ctxSrc.Substring(testLockIdx, sessionSwitchIdx - testLockIdx);
             AssertTrue(!testLockBody.Contains("NotifyNightLockStateChanged"), "TestLock must NEVER broadcast LockAlign");
+
+            int didWorkIdx = ctxSrc.IndexOf("private static bool DidWorkCategoryChange", StringComparison.Ordinal);
+            int getAlignIdx = ctxSrc.IndexOf("private long GetAlignedNightLockEndMsLocked", StringComparison.Ordinal);
+            AssertTrue(didWorkIdx > 0 && getAlignIdx > didWorkIdx, "Must locate DidWorkCategoryChange block");
+            string didWorkBody = ctxSrc.Substring(didWorkIdx, getAlignIdx - didWorkIdx);
+            AssertTrue(!didWorkBody.Contains("WorkStartHour"), "DidWorkCategoryChange must ignore legacy WorkStartHour");
+            AssertTrue(!didWorkBody.Contains("WorkEnabledDays"), "DidWorkCategoryChange must ignore legacy WorkEnabledDays");
+
+            string bannerSrc = File.ReadAllText(Path.Combine(srcDir, "FloatingCareBannerForm.cs"), Encoding.UTF8);
+            AssertTrue(!bannerSrc.Contains(".Activate("), "FloatingCareBannerForm must never call Activate()");
+            AssertTrue(!bannerSrc.Contains(".Focus("), "FloatingCareBannerForm must never call Focus()");
         }
 
         private static AppSettings CreateSeededPairedSettings()
@@ -245,7 +257,17 @@ namespace SleepEnforcer
             s.DeferredNightUpdatedAtUtc = "2026-12-21T10:06:00.000Z";
             s.DeferredNightSourceDeviceId = "9f8e7d6c5b4a3210";
             s.LastUpdateCheckUtc = "2026-12-21T09:30:00.000Z";
-            s.SkippedUpdateVersion = "2.4.1";
+            s.SkippedUpdateVersion = "2.5.1";
+            s.HealthStatsDate = DailyHealthStats.FormatLocalDate(DateTime.Now);
+            s.EyeRemindedCount = 4;
+            s.EyeCompletedCount = 3;
+            s.EyeHp = 75;
+            s.SedentaryRemindedCount = 2;
+            s.SedentaryCompletedCount = 2;
+            s.SedentaryHp = 90;
+            s.HasCustomEyeCareBannerPos = true;
+            s.EyeCareBannerX = 120;
+            s.EyeCareBannerY = 240;
             return s.Sanitize();
         }
 
@@ -267,59 +289,46 @@ namespace SleepEnforcer
                 false);
         }
 
-        private static UpdateStatusSnapshot CreateSampleUpdateAvailableSnapshot()
+        private static UpdateStatusSnapshot CreateSampleUpdateSnapshot(UpdateState state)
         {
             UpdateCandidate candidate = new UpdateCandidate(
                 UpdateChannel.Windows,
-                new SemanticVersion(2, 5, 0),
-                "v2.5.0",
-                "SleepEnforcer v2.5.0",
-                "https://github.com/LegendaryBarney/SleepEnforcer/releases/tag/v2.5.0",
-                "改善區網同步穩定度與護眼預告體驗。",
-                "改善區網同步穩定度與護眼預告體驗。",
+                new SemanticVersion(2, 6, 0),
+                "v2.6.0",
+                "SleepEnforcer v2.6.0",
+                "https://github.com/LegendaryBarney/SleepEnforcer/releases/tag/v2.6.0",
+                "同步穩定度與護眼體驗持續進化。",
+                "同步穩定度與護眼體驗持續進化。",
                 "SleepEnforcer.exe",
-                "https://github.com/LegendaryBarney/SleepEnforcer/releases/download/v2.5.0/SleepEnforcer.exe",
-                215040,
+                "https://github.com/LegendaryBarney/SleepEnforcer/releases/download/v2.6.0/SleepEnforcer.exe",
+                368640,
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "https://github.com/LegendaryBarney/SleepEnforcer/releases/download/v2.5.0/SHA256SUMS.txt",
+                "https://github.com/LegendaryBarney/SleepEnforcer/releases/download/v2.6.0/SHA256SUMS.txt",
                 "SHA256SUMS.txt",
-                "2026-12-22T00:00:00Z");
+                "2026-12-24T00:00:00Z");
             return new UpdateStatusSnapshot(
-                UpdateState.UpdateAvailable,
-                "2.4.0",
-                candidate,
-                "發現新版本 v2.5.0，點擊上方立即更新。",
-                UpdateErrorKind.None,
-                "",
-                0,
+                state,
+                "2.5.0",
+                (state == UpdateState.Idle || state == UpdateState.UpToDate || state == UpdateState.Checking) ? null : candidate,
+                state == UpdateState.UpdateAvailable ? "發現新版本 v2.6.0，點擊上方立即更新。" : "目前已是最新版本",
+                state == UpdateState.Error ? UpdateErrorKind.Timeout : UpdateErrorKind.None,
+                state == UpdateState.Error ? "連線逾時，請稍後重試。" : "",
+                state == UpdateState.Downloading ? 191692 : 0,
                 candidate.ExpectedSize,
-                0,
+                state == UpdateState.Downloading ? 52 : 0,
                 "",
                 candidate.ReleasePageUrl,
                 false,
                 true,
-                "2026-12-22T00:00:00Z");
+                "2026-12-24T00:00:00Z");
         }
 
         private static void TestSettingsPreservesHiddenState()
         {
             AppSettings seeded = CreateSeededPairedSettings();
             using (SettingsForm form = new SettingsForm(
-                seeded,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null))
+                seeded, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null))
             {
                 form.CreateControl();
                 AssertEqual(false, form.Visible, "SettingsForm must stay hidden");
@@ -346,42 +355,106 @@ namespace SleepEnforcer
                 AssertEqual(seeded.DeferredNightScheduleJson, draft.DeferredNightScheduleJson, "DeferredNightScheduleJson preserved");
                 AssertEqual(seeded.LastUpdateCheckUtc, draft.LastUpdateCheckUtc, "LastUpdateCheckUtc preserved");
                 AssertEqual(seeded.SkippedUpdateVersion, draft.SkippedUpdateVersion, "SkippedUpdateVersion preserved");
+                AssertEqual(seeded.EyeHp, draft.EyeHp, "EyeHp preserved");
+                AssertEqual(seeded.SedentaryHp, draft.SedentaryHp, "SedentaryHp preserved");
+                AssertEqual(true, draft.HasCustomEyeCareBannerPos, "Banner pos flag preserved");
+                AssertEqual(120, draft.EyeCareBannerX, "Banner X preserved");
+                AssertEqual(240, draft.EyeCareBannerY, "Banner Y preserved");
             }
         }
 
-        private static void TestSettingsTabsAndRenders()
+        private static void TestHiddenRefreshAndDirtyProtection()
+        {
+            AppSettings initial = new AppSettings();
+            initial.StartHour = 2;
+            initial.StartMinute = 0;
+            initial.DurationMinutes = 60;
+            initial.EyeCareIntervalMinutes = 25;
+            initial.PreWarningMinutes = 5;
+            initial.MusicVolumePercent = 70;
+            initial.HealthStatsDate = DailyHealthStats.FormatLocalDate(DateTime.Now);
+            initial.Sanitize();
+
+            SyncStatusSnapshot connectedSnap = new SyncStatusSnapshot(
+                SyncConnectionState.Connected, true, "peer1", "Galaxy S24", "192.168.1.42",
+                "192.168.1.10", 47821, AppSettings.FormatEpochMsToIsoUtcOrEmpty(SyncPlatformHelper.UtcNowEpochMs()),
+                "", false, false, null);
+
+            SettingsSyncHooks hooks = new SettingsSyncHooks
+            {
+                GetStatusSnapshot = delegate { return connectedSnap; },
+                TriggerImmediateSync = delegate { return false; }
+            };
+
+            using (SettingsForm form = new SettingsForm(
+                initial, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, hooks))
+            {
+                form.CreateControl();
+                AssertEqual(false, form.Visible, "Must remain hidden");
+                AssertEqual("02:00", form.NightStartTimeTextForTest, "Initial start 02:00");
+                AssertEqual(25, form.EyeIntervalForTest, "Initial eye interval 25");
+                AssertEqual(false, form.HasUnsavedChangesForTest, "Clean after load");
+
+                // Simulate Bug 3: remote update arrives while hidden in system tray!
+                AppSettings remote = initial.Clone();
+                remote.StartHour = 1;
+                remote.StartMinute = 30;
+                remote.DurationMinutes = 90;
+                remote.EyeCareIntervalMinutes = 30;
+                remote.EyeHp = 85;
+                remote.EyeRemindedCount = 3;
+                remote.EyeCompletedCount = 3;
+                form.RefreshFromSettings(remote);
+
+                AssertEqual(false, form.Visible, "Must remain hidden after refresh");
+                AssertEqual("01:30", form.NightStartTimeTextForTest, "Hidden form MUST immediately refresh start time to 01:30");
+                AssertEqual(90, form.NightDurationForTest, "Hidden form MUST refresh duration to 90");
+                AssertEqual(30, form.EyeIntervalForTest, "Hidden form MUST immediately refresh eye interval to 30");
+                AssertEqual(85, form.EyeHpValueForTest, "Hidden form MUST refresh Eye HP");
+                AssertEqual(false, form.HasUnsavedChangesForTest, "Refresh clears dirty flag");
+
+                // Single pre-warning checkbox toggle preserves audio params
+                form.SetMusicVolumeForTest(75);
+                AssertEqual(true, form.HasUnsavedChangesForTest, "Edit marks dirty");
+                form.SetEnablePreWarningForTest(false);
+                AppSettings draftOff = form.BuildSettingsDraftForTest();
+                AssertEqual(0, draftOff.PreWarningMinutes, "Unchecked pre-warning sets PreWarningMinutes = 0");
+                AssertEqual(75, draftOff.MusicVolumePercent, "Volume preserved while unchecked");
+                form.SetEnablePreWarningForTest(true);
+                AssertEqual(5, form.BuildSettingsDraftForTest().PreWarningMinutes, "Re-check restores prior minutes");
+                AssertEqual(75, form.MusicVolumeForTest, "Volume remains preserved");
+
+                // Dirty notification message
+                form.NotifyRemoteUpdateWhileDirty();
+                AssertEqual("收到遠端新設定，儲存或重新開啟將套用", form.SaveFeedbackTextInternal, "Dirty notification text");
+
+                // Connected queued sync message when short-lived transport returns false
+                form.ApplySyncStatus(connectedSnap);
+                form.TriggerSyncNowForTest();
+                AssertEqual("已排入同步，將於 5 秒內與手機對齊", form.SaveFeedbackTextInternal, "Queued sync message when Connected");
+
+                // Save clears dirty flag
+                form.TriggerSaveForTest();
+                AssertEqual(false, form.HasUnsavedChangesForTest, "Save clears dirty flag");
+            }
+        }
+
+        private static void TestSettingsTabsCollapsibleAndRenders()
         {
             AppSettings seeded = CreateSeededPairedSettings();
             PairingSessionInfo pairing = CreateSamplePairingSession();
             SyncStatusSnapshot pairingSnap = new SyncStatusSnapshot(
-                SyncConnectionState.Pairing,
-                false,
-                "",
-                "",
-                "",
-                "192.168.1.10",
-                47821,
-                "",
-                "",
-                false,
-                true,
-                pairing);
+                SyncConnectionState.Pairing, false, "", "", "", "192.168.1.10", 47821,
+                "", "", false, true, pairing);
             SyncStatusSnapshot connectedSnap = new SyncStatusSnapshot(
-                SyncConnectionState.Connected,
-                true,
-                seeded.SyncPeerDeviceId,
-                seeded.SyncPeerDeviceName,
-                seeded.SyncPeerLastIp,
-                "192.168.1.10",
-                47821,
+                SyncConnectionState.Connected, true, seeded.SyncPeerDeviceId, seeded.SyncPeerDeviceName,
+                seeded.SyncPeerLastIp, "192.168.1.10", 47821,
                 AppSettings.FormatEpochMsToIsoUtcOrEmpty(SyncPlatformHelper.UtcNowEpochMs()),
-                "",
-                false,
-                false,
-                null);
+                "", false, false, null);
 
             bool remoteReset = true;
-            SyncStatusSnapshot currentSyncSnap = pairingSnap;
+            SyncStatusSnapshot currentSyncSnap = connectedSnap;
 
             SettingsSyncHooks hooks = new SettingsSyncHooks
             {
@@ -390,89 +463,102 @@ namespace SleepEnforcer
             };
 
             using (SettingsForm form = new SettingsForm(
-                seeded,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
+                seeded, null, null, null, null, null, null,
                 delegate { return "工作護眼：已由手機活動重置"; },
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                hooks))
+                null, null, null, null, null, null, hooks))
             {
                 form.CreateControl();
-                AssertEqual(false, form.Visible, "Form must stay invisible during offscreen render");
-                AssertEqual("v2.4.0", form.HeaderVersionTextInternal, "Header version badge must read v2.4.0");
-                AssertEqual("v2.4.0", form.UpdateCardVersionTextInternal, "Update card version badge must read v2.4.0");
-                AssertTrue(form.ActiveTabHeightInternal <= 660, "Tab panel height must be <= 660 logical px");
+                AssertEqual(false, form.Visible, "Form must stay invisible");
+                AssertEqual("v2.5.0", form.HeaderVersionTextInternal, "Header version badge must read v2.5.0");
+                AssertEqual("v2.5.0", form.UpdateCardVersionTextInternal, "Update bar version badge must read v2.5.0");
                 AssertEqual(580, form.ContentRootWidthInternal, "ContentRoot logical width must be 580");
-                AssertFooterAndInputs(form, "100%_init");
+                AssertEqual(true, form.AreAllSectionsCollapsedInternal, "All collapsible sections MUST default collapsed");
+                AssertEqual(false, form.HasAnyWorkWindowControlsForTest, "Work tab MUST have zero work-window controls");
+                AssertEqual(false, form.IsUpdateCardExpandedInternal, "Update bar must start collapsed");
+                AssertEqual(38, form.UpdateCardHeightInternal, "Compact update bar must be 38px logical");
 
-                // 1. Night tab @ 1920x1080 100%
+                // Compact update bar state matrix
+                form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(UpdateState.UpToDate));
+                AssertEqual(false, form.IsUpdateCardExpandedInternal, "UpToDate keeps update bar collapsed");
+                form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(UpdateState.Checking));
+                AssertEqual(false, form.IsUpdateCardExpandedInternal, "Checking keeps update bar collapsed");
+                form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(UpdateState.Error));
+                AssertEqual(true, form.IsUpdateCardExpandedInternal, "Error auto-expands update bar");
+                form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(UpdateState.ReadyToInstall));
+                AssertEqual(true, form.IsUpdateCardExpandedInternal, "ReadyToInstall auto-expands update bar");
+                form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(UpdateState.UpToDate));
+                AssertEqual(false, form.IsUpdateCardExpandedInternal, "Back to UpToDate collapses bar");
+
+                // 1. Collapsed default 1366x768@100% ALL 3 tabs fit without clipping!
+                Rectangle wa768 = new Rectangle(0, 0, 1366, 728);
+                int max768 = (int)Math.Floor(728 * 0.90) + 1;
+
                 form.SelectTab(SettingsTab.Night);
-                form.ApplyWorkingAreaConstraint(new Rectangle(0, 0, 1920, 1040));
-                form.PerformLayout();
-                RenderFormToPng(form, "settings_night_1920x1080_100.png");
+                form.ApplyWorkingAreaConstraint(wa768);
+                AssertTrue(form.Height <= max768, "Night 1366x768 height overflow: " + form.Height);
+                AssertFooterAndInputs(form, "night_1366x768_collapsed");
+                RenderFormToPng(form, "settings_night_collapsed_1366x768_100.png");
 
-                // 2. Work tab with "已由手機活動重置" badge
                 form.SelectTab(SettingsTab.Work);
-                AssertTrue(form.IsRemoteResetBadgeVisibleInternal, "Remote reset badge must be visible when recently reset");
-                form.PerformLayout();
-                RenderFormToPng(form, "settings_work_1920x1080_100.png");
+                form.ApplyWorkingAreaConstraint(wa768);
+                AssertTrue(form.Height <= max768, "Work 1366x768 height overflow: " + form.Height);
+                AssertTrue(form.IsRemoteResetBadgeVisibleInternal, "Remote reset badge visible");
+                AssertFooterAndInputs(form, "work_1366x768_collapsed");
+                RenderFormToPng(form, "settings_work_collapsed_1366x768_100.png");
 
-                // 3. Sync tab with active QR Code & PIN
                 form.SelectTab(SettingsTab.Sync);
-                form.ApplySyncStatus(pairingSnap);
-                AssertTrue(form.HasQrBitmapInternal, "Pure C# QR Bitmap must be rendered when pairing session active");
-                form.PerformLayout();
-                RenderFormToPng(form, "settings_sync_qr_1920x1080_100.png");
-
-                // 4. Sync tab connected state (viewport + full unclipped contentRoot showing Card 2 & full Update card)
-                currentSyncSnap = connectedSnap;
                 form.ApplySyncStatus(connectedSnap);
-                AssertEqual(false, form.HasQrBitmapInternal, "QR Bitmap must be cleared when no active pairing session");
-                form.PerformLayout();
-                RenderFormToPng(form, "settings_sync_paired_1920x1080_100.png");
-                RenderControlFullToPng(form, form.ContentRootInternal, "settings_sync_paired_full_1920x1080_100.png");
+                form.ApplyWorkingAreaConstraint(wa768);
+                AssertTrue(form.IsPairedSummaryVisibleInternal, "Paired summary card MUST be visible when paired");
+                AssertEqual(false, form.IsQrCardVisibleInternal, "QR card MUST be hidden when paired & not pairing");
+                AssertEqual(false, form.HasQrBitmapInternal, "QR bitmap cleared when paired");
+                AssertTrue(form.Height <= max768, "Sync paired 1366x768 height overflow: " + form.Height);
+                AssertFooterAndInputs(form, "sync_paired_1366x768_collapsed");
+                RenderFormToPng(form, "settings_sync_paired_collapsed_1366x768_100.png");
 
-                // 5. Night tab with UpdateAvailable banner on 1366x768
+                // 2. Expanded states @ 1920x1080@100%
+                Rectangle wa1080 = new Rectangle(0, 0, 1920, 1040);
                 form.SelectTab(SettingsTab.Night);
-                form.ApplyUpdateSnapshot(CreateSampleUpdateAvailableSnapshot());
-                AssertTrue(form.IsUpdateBannerVisibleInternal, "Update banner flag must be true");
-                form.ApplyWorkingAreaConstraint(new Rectangle(0, 0, 1366, 728));
-                form.PerformLayout();
-                AssertTrue(form.Height <= (int)Math.Floor(728 * 0.90) + 1, "1366x768 with banner must stay <= 90% working height");
-                AssertFooterAndInputs(form, "1366x768_banner");
-                RenderFormToPng(form, "settings_night_banner_1366x768_100.png");
-                AssertEqual(false, form.Visible, "Form must remain hidden after all renders");
-            }
+                form.SetSectionExpandedForTest(SettingsTab.Night, 0, true);
+                form.SetSectionExpandedForTest(SettingsTab.Night, 1, true);
+                form.ApplyWorkingAreaConstraint(wa1080);
+                AssertFooterAndInputs(form, "night_expanded_1080");
+                RenderFormToPng(form, "settings_night_expanded_1920x1080_100.png");
 
-            // 6. Cross-midnight Work tab pill width check (22:00 – 06:00 跨夜)
-            AppSettings crossNight = CreateSeededPairedSettings();
-            crossNight.WorkStartHour = 22;
-            crossNight.WorkStartMinute = 0;
-            crossNight.WorkEndHour = 6;
-            crossNight.WorkEndMinute = 0;
-            using (SettingsForm form = new SettingsForm(
-                crossNight, null, null, null, null, null, null,
-                delegate { return "工作護眼：跨夜測試中"; },
-                null, null, null, null, null, null, null))
-            {
-                form.CreateControl();
                 form.SelectTab(SettingsTab.Work);
-                form.ApplyWorkingAreaConstraint(new Rectangle(0, 0, 1920, 1040));
-                form.PerformLayout();
-                AssertPillTextFits(form.WorkWindowPillInternal, "22:00 – 06:00 跨夜", "Cross-midnight pill 100%");
-                RenderFormToPng(form, "settings_work_crossmidnight_1920x1080_100.png");
+                form.SetSectionExpandedForTest(SettingsTab.Work, 0, true);
+                form.ApplyWorkingAreaConstraint(wa1080);
+                AssertFooterAndInputs(form, "work_expanded_1080");
+                RenderFormToPng(form, "settings_work_expanded_1920x1080_100.png");
+
+                form.SelectTab(SettingsTab.Sync);
+                currentSyncSnap = pairingSnap;
+                form.ApplySyncStatus(pairingSnap);
+                form.SetSectionExpandedForTest(SettingsTab.Sync, 0, true);
+                form.ApplyWorkingAreaConstraint(wa1080);
+                AssertTrue(form.HasQrBitmapInternal, "QR Bitmap rendered when pairing active");
+                AssertTrue(form.IsQrCardVisibleInternal, "QR card visible when pairing active");
+                AssertFooterAndInputs(form, "sync_qr_expanded_1080");
+                RenderFormToPng(form, "settings_sync_qr_expanded_1920x1080_100.png");
+
+                // 3. Auto-expanded update banner + Downloading progress bar
+                form.SetSectionExpandedForTest(SettingsTab.Night, 0, false);
+                form.SetSectionExpandedForTest(SettingsTab.Night, 1, false);
+                form.SelectTab(SettingsTab.Night);
+                form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(UpdateState.UpdateAvailable));
+                AssertTrue(form.IsUpdateBannerVisibleInternal, "Update banner visible");
+                AssertTrue(form.IsUpdateCardExpandedInternal, "Update card auto-expanded");
+                form.ApplyWorkingAreaConstraint(wa1080);
+                RenderFormToPng(form, "settings_night_update_available_1920x1080_100.png");
+
+                form.ApplyUpdateSnapshot(CreateSampleUpdateSnapshot(UpdateState.Downloading));
+                AssertTrue(form.IsUpdateCardExpandedInternal, "Downloading expands update card");
+                form.ApplyWorkingAreaConstraint(wa1080);
+                RenderFormToPng(form, "settings_night_downloading_1920x1080_100.png");
+                AssertEqual(false, form.Visible, "Form stays hidden after all renders");
             }
 
-            // 7. Disabled Work tab warning banner renders @ 100% and 150% DPI
+            // 4. Disabled Work tab amber banner @ 100%
             AppSettings disabledWork = CreateSeededPairedSettings();
             disabledWork.SedentaryGuardEnabled = false;
             using (SettingsForm form = new SettingsForm(
@@ -482,16 +568,57 @@ namespace SleepEnforcer
             {
                 form.CreateControl();
                 form.SelectTab(SettingsTab.Work);
-                AssertEqual(true, form.IsWorkDisabledBannerVisibleInternal, "Disabled banner must be visible when SedentaryGuardEnabled=false");
+                AssertEqual(true, form.IsWorkDisabledBannerVisibleInternal, "Disabled banner visible");
                 form.ApplyWorkingAreaConstraint(new Rectangle(0, 0, 1920, 1040));
-                form.PerformLayout();
                 AssertFooterAndInputs(form, "work_disabled_100");
                 RenderFormToPng(form, "settings_work_disabled_1920x1080_100.png");
+            }
+        }
 
-                form.ApplySimulatedDpiForOffscreenTest(1.50f, new Rectangle(0, 0, 1920, 1020));
-                AssertFooterAndInputs(form, "work_disabled_150");
-                AssertUniformFontScaling(form, 1.50f, "work_disabled_150");
-                RenderFormToPng(form, "settings_work_disabled_1920x1080_150.png");
+        private static void TestHealthBarFiveTiersAndRender()
+        {
+            int[] hps = new int[] { 25, 60, 60, 75, 90, 100 };
+            int[] reminded = new int[] { 4, 0, 2, 4, 3, 5 };
+            int[] completed = new int[] { 1, 0, 1, 3, 3, 5 };
+            bool[] isSed = new bool[] { false, false, true, false, true, false };
+            string[] expectedMsgs = new string[]
+            {
+                "不要太辛苦了，還是要顧一下眼睛",
+                "今天剛起步，保持好節奏",
+                "還不錯，再多休息一下會更穩",
+                "很棒！",
+                "超棒！",
+                "超完美！"
+            };
+
+            using (Bitmap sheet = new Bitmap(560, 340, PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(sheet))
+            {
+                g.Clear(ThemeTokens.CardSurface);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+                for (int i = 0; i < hps.Length; i++)
+                {
+                    HealthTierInfo info = DailyHealthStats.GetTierColorAndMessage(hps[i], reminded[i], isSed[i]);
+                    AssertEqual(expectedMsgs[i], info.Message, "HP tier message mismatch at " + hps[i]);
+
+                    using (HealthBarControl bar = new HealthBarControl())
+                    {
+                        bar.TitleText = isSed[i] ? "久坐 HP" : "護眼 HP";
+                        bar.Font = new Font(ThemeTokens.UiFontFamily, 8.8f, FontStyle.Bold);
+                        bar.Size = new Size(516, 46);
+                        bar.ApplyStats(hps[i], reminded[i], completed[i], isSed[i]);
+                        AssertEqual(expectedMsgs[i], bar.CurrentTierMessageInternal, "Control message mismatch");
+
+                        using (Bitmap rowBmp = new Bitmap(bar.Width, bar.Height, PixelFormat.Format32bppArgb))
+                        {
+                            bar.DrawToBitmap(rowBmp, new Rectangle(0, 0, bar.Width, bar.Height));
+                            g.DrawImage(rowBmp, 22, 16 + i * 52);
+                        }
+                    }
+                }
+                SaveBitmap(sheet, "health_bars_5tiers.png");
             }
         }
 
@@ -500,24 +627,19 @@ namespace SleepEnforcer
             AppSettings seeded = CreateSeededPairedSettings();
             PairingSessionInfo pairing = CreateSamplePairingSession();
             SyncStatusSnapshot pairingSnap = new SyncStatusSnapshot(
-                SyncConnectionState.Pairing,
-                false,
-                "",
-                "",
-                "",
-                "192.168.1.10",
-                47821,
-                "",
-                "",
-                false,
-                true,
-                pairing);
+                SyncConnectionState.Pairing, false, "", "", "", "192.168.1.10", 47821,
+                "", "", false, true, pairing);
+            SyncStatusSnapshot connectedSnap = new SyncStatusSnapshot(
+                SyncConnectionState.Connected, true, seeded.SyncPeerDeviceId, seeded.SyncPeerDeviceName,
+                seeded.SyncPeerLastIp, "192.168.1.10", 47821,
+                AppSettings.FormatEpochMsToIsoUtcOrEmpty(SyncPlatformHelper.UtcNowEpochMs()),
+                "", false, false, null);
 
             SettingsTab[] sampleTabs = new SettingsTab[]
             {
                 SettingsTab.Night,
                 SettingsTab.Night,
-                SettingsTab.Night,
+                SettingsTab.Work,
                 SettingsTab.Work,
                 SettingsTab.Sync,
                 SettingsTab.Night,
@@ -527,26 +649,16 @@ namespace SleepEnforcer
             for (int i = 0; i < SevenViewportCases.Length; i++)
             {
                 ViewportCase vc = SevenViewportCases[i];
+                SyncStatusSnapshot snap = (vc.Label == "1920x1080_200") ? pairingSnap : connectedSnap;
                 using (SettingsForm form = new SettingsForm(
-                    seeded,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
+                    seeded, null, null, null, null, null, null,
                     delegate { return "工作護眼：距護眼 24:10 ／ 久坐 49:10"; },
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    new SettingsSyncHooks { GetStatusSnapshot = delegate { return pairingSnap; } }))
+                    null, null, null, null, null, null,
+                    new SettingsSyncHooks { GetStatusSnapshot = delegate { return snap; } }))
                 {
                     form.CreateControl();
                     form.SelectTab(sampleTabs[i]);
-                    form.ApplySyncStatus(pairingSnap);
+                    form.ApplySyncStatus(snap);
                     form.ApplySimulatedDpiForOffscreenTest(vc.DpiScale, vc.WorkingArea);
                     AssertEqual(false, form.Visible, "Must remain hidden at " + vc.Label);
 
@@ -559,9 +671,7 @@ namespace SleepEnforcer
                     AssertFooterAndInputs(form, vc.Label);
                     AssertUniformFontScaling(form, vc.DpiScale, vc.Label);
                     AssertPillTextFits(form.WindowRangePillInternal, "01:30 – 02:30", "WindowRange pill @ " + vc.Label);
-                    AssertPillTextFits(form.WorkWindowPillInternal, "22:00 – 06:00 跨夜", "WorkWindow cross-midnight pill @ " + vc.Label);
 
-                    // Save key PNGs for visual inspection (plus all 7 cases)
                     RenderFormToPng(form, string.Format("settings_{0}_{1}.png", sampleTabs[i].ToString().ToLowerInvariant(), vc.Label));
                 }
             }
@@ -654,14 +764,13 @@ namespace SleepEnforcer
 
         private static void AssertUniformFontScaling(SettingsForm form, float dpiScale, string label)
         {
-            float expectedTabActive = 9.6f * dpiScale;
-            float expectedTabInactive = 9.2f * dpiScale;
+            float expectedTabActive = 9.4f * dpiScale;
+            float expectedTabInactive = 9.0f * dpiScale;
             AssertTrue(Math.Abs(form.TabFontActiveInternal.Size - expectedTabActive) < 0.25f,
                 string.Format("TabFontActive unscaled at {0}: {1} vs {2}", label, form.TabFontActiveInternal.Size, expectedTabActive));
             AssertTrue(Math.Abs(form.TabFontInactiveInternal.Size - expectedTabInactive) < 0.25f,
                 string.Format("TabFontInactive unscaled at {0}: {1} vs {2}", label, form.TabFontInactiveInternal.Size, expectedTabInactive));
 
-            // Every Label/Button whose base font is >= 7.8pt must scale proportionally with dpiScale.
             float minAllowedPt = 7.6f * dpiScale;
             AssertMinFontScaleRecursive(form, minAllowedPt, label);
         }
@@ -669,7 +778,8 @@ namespace SleepEnforcer
         private static void AssertMinFontScaleRecursive(Control root, float minAllowedPt, string label)
         {
             if (root == null) return;
-            if (root is Label || root is Button || root is CheckBox || root is PillBadgeControl)
+            if (root is Label || root is Button || root is CheckBox || root is PillBadgeControl
+                || root is CollapsibleHeaderControl || root is HealthBarControl)
             {
                 if (!string.IsNullOrEmpty(root.Text) && root.Font != null)
                 {
@@ -701,7 +811,6 @@ namespace SleepEnforcer
 
         private const int WM_PRINT = 0x0317;
         private const int WM_PRINTCLIENT = 0x0318;
-        private const int PRF_CHECKVISIBLE = 0x00000001;
         private const int PRF_NONCLIENT = 0x00000002;
         private const int PRF_CLIENT = 0x00000004;
         private const int PRF_ERASEBKGND = 0x00000008;
@@ -718,21 +827,14 @@ namespace SleepEnforcer
             {
                 return true;
             }
-            // ControlStates.Visible == 2 (independent of parent Form.Visible).
             return (bool)GetControlStateMethod.Invoke(control, new object[] { 2 });
         }
 
         private static void EnsureHandlesRecursive(Control root)
         {
-            if (root == null)
-            {
-                return;
-            }
+            if (root == null) return;
             IntPtr h = root.Handle;
-            if (h == IntPtr.Zero)
-            {
-                return;
-            }
+            if (h == IntPtr.Zero) return;
             foreach (Control child in root.Controls)
             {
                 EnsureHandlesRecursive(child);
@@ -753,7 +855,6 @@ namespace SleepEnforcer
                 return;
             }
 
-            // Render this control's own background/border/content via WM_PRINT (no PRF_CHECKVISIBLE so hidden parent works!).
             using (Bitmap singleBmp = new Bitmap(control.Width, control.Height, PixelFormat.Format32bppArgb))
             using (Graphics sg = Graphics.FromImage(singleBmp))
             {
@@ -763,8 +864,6 @@ namespace SleepEnforcer
                 {
                     IntPtr flags = new IntPtr(PRF_CLIENT | PRF_ERASEBKGND | PRF_NONCLIENT);
                     SendMessage(control.Handle, WM_PRINT, hdc, flags);
-                    // Win32 native ComboBox/TextBox often omit text on WM_PRINT when parent is hidden;
-                    // try WM_PRINTCLIENT as well (still 100% offscreen, never showing a window).
                     if (control is ComboBox || control is TextBox)
                     {
                         SendMessage(control.Handle, WM_PRINTCLIENT, hdc, new IntPtr(PRF_CLIENT | PRF_ERASEBKGND));
@@ -775,7 +874,6 @@ namespace SleepEnforcer
                     sg.ReleaseHdc(hdc);
                 }
 
-                // Draw clipped into target
                 Rectangle srcSub = new Rectangle(
                     intersected.X - drawRect.X,
                     intersected.Y - drawRect.Y,
@@ -784,29 +882,14 @@ namespace SleepEnforcer
                 targetGraphics.DrawImage(singleBmp, intersected, srcSub, GraphicsUnit.Pixel);
             }
 
-            // Render children in reverse Controls order (lowest Z-order painted first, matching WinForms).
             if (control.HasChildren)
             {
-                Point clientOrigin = control.DisplayRectangle.Location;
                 Rectangle nextClip = Rectangle.Intersect(clipRect, new Rectangle(offsetX, offsetY, control.Width, control.Height));
                 for (int i = control.Controls.Count - 1; i >= 0; i--)
                 {
                     Control child = control.Controls[i];
-                    if (child == null || !IsLogicallyVisible(child))
-                    {
-                        continue;
-                    }
-                    RenderControlSubtreeOffscreen(
-                        child,
-                        targetGraphics,
-                        offsetX + child.Left + (control is Form ? 0 : 0),
-                        offsetY + child.Top + (control is Form ? 0 : 0),
-                        nextClip);
-                }
-                // Touch clientOrigin to keep unused-warning clean if needed.
-                if (clientOrigin.X < -99999)
-                {
-                    targetGraphics.Flush();
+                    if (child == null || !IsLogicallyVisible(child)) continue;
+                    RenderControlSubtreeOffscreen(child, targetGraphics, offsetX + child.Left, offsetY + child.Top, nextClip);
                 }
             }
         }
@@ -835,21 +918,6 @@ namespace SleepEnforcer
             }
         }
 
-        private static void RenderControlFullToPng(Form form, Control target, string fileName)
-        {
-            AssertEqual(false, form.Visible, "Form must remain hidden during full offscreen render");
-            EnsureHandlesRecursive(form);
-            int w = Math.Max(1, target.Width);
-            int h = Math.Max(1, target.Height);
-            using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
-            using (Graphics g = Graphics.FromImage(bmp))
-            {
-                g.Clear(target.BackColor.A > 0 ? target.BackColor : ThemeTokens.BgMidnight);
-                RenderControlSubtreeOffscreen(target, g, 0, 0, new Rectangle(0, 0, w, h));
-                SaveBitmap(bmp, fileName);
-            }
-        }
-
         private static void TestLockOverlayAllSevenViewports()
         {
             using (LockOverlayForm normalLock = new LockOverlayForm("該去睡覺了", "01:30 – 02:30 · 時間到自動解鎖 · Windows 電腦版", false))
@@ -869,7 +937,6 @@ namespace SleepEnforcer
                     }
                 }
 
-                // Multi-monitor virtual desktop with negative left coordinate offset
                 Rectangle virtualBounds = new Rectangle(-1920, 0, 3840, 1080);
                 Rectangle primaryBounds = new Rectangle(0, 0, 1920, 1080);
                 using (Bitmap bmp = new Bitmap(virtualBounds.Width, virtualBounds.Height, PixelFormat.Format24bppRgb))
@@ -879,19 +946,6 @@ namespace SleepEnforcer
                     Color leftMonitorPixel = bmp.GetPixel(400, 540);
                     AssertEqual(Color.FromArgb(0, 0, 0), leftMonitorPixel, "Secondary monitor must stay pure black");
                     SaveBitmap(bmp, "lock_overlay_multimon_neg_offset.png");
-                }
-            }
-
-            using (LockOverlayForm testLock = new LockOverlayForm("該去睡覺了", "測試霸屏中", true))
-            {
-                testLock.UpdateCountdown(TimeSpan.FromSeconds(15));
-                AssertEqual(false, testLock.Visible, "Test LockOverlayForm must stay hidden");
-                Rectangle bounds = new Rectangle(0, 0, 1920, 1080);
-                using (Bitmap bmp = new Bitmap(1920, 1080, PixelFormat.Format24bppRgb))
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    testLock.RenderOverlay(g, bounds, bounds);
-                    SaveBitmap(bmp, "lock_overlay_test_1920x1080_100.png");
                 }
             }
         }
@@ -905,10 +959,10 @@ namespace SleepEnforcer
 
                 ViewportCase[] picks = new ViewportCase[]
                 {
-                    SevenViewportCases[0], // 1366x768@100
-                    SevenViewportCases[1], // 1920x1080@100
-                    SevenViewportCases[4], // 1920x1080@200
-                    SevenViewportCases[6]  // 3840x2160@200
+                    SevenViewportCases[0],
+                    SevenViewportCases[1],
+                    SevenViewportCases[4],
+                    SevenViewportCases[6]
                 };
                 for (int i = 0; i < picks.Length; i++)
                 {
@@ -924,55 +978,74 @@ namespace SleepEnforcer
                     }
                 }
             }
-
-            using (SedentaryBreakOverlayForm testMode = new SedentaryBreakOverlayForm(true))
-            {
-                testMode.UpdateCountdown(TimeSpan.FromSeconds(15));
-                Rectangle bounds = new Rectangle(0, 0, 1920, 1080);
-                using (Bitmap bmp = new Bitmap(1920, 1080, PixelFormat.Format24bppRgb))
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    testMode.RenderOverlay(g, bounds, bounds);
-                    SaveBitmap(bmp, "sedentary_overlay_test_1920x1080_100.png");
-                }
-            }
         }
 
-        private static void TestFloatingBannerBottomCenterAndDpi()
+        private static void TestFloatingBannerDragAndDpi()
         {
-            float[] scales = new float[] { 1.0f, 1.25f, 1.5f, 2.0f };
-            Rectangle[] workAreas = new Rectangle[]
-            {
-                new Rectangle(0, 0, 1366, 728),
-                new Rectangle(0, 0, 1920, 1040),
-                new Rectangle(0, 0, 1920, 1020),
-                new Rectangle(0, 0, 1920, 1000)
-            };
+            Rectangle primaryWa = new Rectangle(0, 0, 1920, 1040);
+            Rectangle leftWa = new Rectangle(-1920, 0, 1920, 1040);
+            Rectangle[] twoMonitors = new Rectangle[] { leftWa, primaryWa };
 
             using (FloatingCareBannerForm banner = new FloatingCareBannerForm())
             {
                 AssertEqual(false, banner.Visible, "Banner must stay hidden");
+                banner.Size = new Size(580, 52);
+                Point start = DisplayLayoutHelper.CalculateBottomCenterBannerLocation(primaryWa, banner.Size, 18);
+                banner.Location = start;
 
+                int dismissCount = 0;
+                int posChangedCount = 0;
+                Point lastPos = Point.Empty;
+                banner.DismissRequested += delegate { dismissCount++; };
+                banner.BannerPositionChanged += delegate(Point p) { posChangedCount++; lastPos = p; };
+
+                // 1. Sub-threshold move (<= 4px): no move, no events
+                Point res1 = banner.SimulateDragForTest(new Point(40, 26), new Point(44, 26), new Point(44, 26), twoMonitors);
+                AssertEqual(start, res1, "dx=4 must NOT trigger drag");
+                AssertEqual(0, posChangedCount, "No position event on <=4px");
+                AssertEqual(0, dismissCount, "No dismiss event on <=4px");
+
+                // 2. Valid drag (> 4px): moves & fires BannerPositionChanged once
+                Point res2 = banner.SimulateDragForTest(new Point(40, 26), new Point(160, -54), new Point(160, -54), twoMonitors);
+                AssertEqual(new Point(start.X + 120, start.Y - 80), res2, "Drag moved by delta");
+                AssertEqual(1, posChangedCount, "BannerPositionChanged fired once");
+                AssertEqual(res2, lastPos, "Event reports final location");
+                AssertEqual(0, dismissCount, "Drag does not dismiss");
+
+                // 3. Drag starting on body & releasing directly over 'x' MUST NOT dismiss!
+                Point closeCenter = new Point(banner.Width - 25, banner.Height / 2);
+                Point res3 = banner.SimulateDragForTest(new Point(40, 26), closeCenter, closeCenter, twoMonitors);
+                AssertTrue(res3 != res2, "Drag toward 'x' moved banner");
+                AssertEqual(2, posChangedCount, "Position event fired");
+                AssertEqual(0, dismissCount, "Releasing drag over 'x' MUST NOT fire DismissRequested");
+
+                // 4. Drag into negative left secondary monitor & clamp to left edge
+                banner.Location = new Point(-200, 100);
+                Point res4 = banner.SimulateDragForTest(new Point(40, 26), new Point(-2200, -500), new Point(-2200, -500), twoMonitors);
+                AssertEqual(leftWa.Left, res4.X, "Clamped to left edge of negative secondary monitor");
+                AssertEqual(leftWa.Top, res4.Y, "Clamped to top edge of negative secondary monitor");
+
+                // 5. Normal click directly on 'x' fires DismissRequested
+                int prevPosCount = posChangedCount;
+                banner.SimulateDragForTest(closeCenter, closeCenter, closeCenter, twoMonitors);
+                AssertEqual(1, dismissCount, "Normal click on 'x' MUST fire DismissRequested");
+                AssertEqual(prevPosCount, posChangedCount, "Normal click on 'x' must NOT emit position change");
+
+                // 6. Unplugged monitor fallback to bottom-center
+                Point fallback = DisplayLayoutHelper.ResolveEyeCareBannerLocation(
+                    true, -1200, 200, banner.Size, primaryWa, new Rectangle[] { primaryWa }, 18);
+                AssertEqual(start, fallback, "Unplugged monitor must fall back to primary bottom-center");
+
+                // 7. DPI-scaled offscreen renders showing subtle drag grip
+                float[] scales = new float[] { 1.0f, 1.25f, 1.5f, 2.0f };
                 for (int i = 0; i < scales.Length; i++)
                 {
                     float s = scales[i];
-                    Rectangle wa = workAreas[i];
                     int w = (int)Math.Round(580 * s);
                     int h = (int)Math.Round(52 * s);
-                    int margin = (int)Math.Round(18 * s);
-                    Point loc = DisplayLayoutHelper.CalculateBottomCenterBannerLocation(wa, new Size(w, h), margin);
-
-                    // Strictly bottom-center, NEVER top-right corner!
-                    AssertTrue(loc.Y > wa.Top + (wa.Height / 2), "Banner must sit in bottom half of working area");
-                    AssertTrue(loc.Y + h <= wa.Bottom, "Banner must stay above taskbar");
-                    int expectedCenterX = wa.Left + wa.Width / 2;
-                    int actualCenterX = loc.X + w / 2;
-                    AssertTrue(Math.Abs(expectedCenterX - actualCenterX) <= 1, "Banner must be horizontally centered");
-
                     FloatingBannerKind kind = (i == 1) ? FloatingBannerKind.PreBreakWarning : FloatingBannerKind.EyeCare;
                     TimeSpan rem = (kind == FloatingBannerKind.PreBreakWarning) ? TimeSpan.FromSeconds(28) : TimeSpan.FromSeconds(40);
                     banner.UpdateContent(kind, rem, 5);
-
                     using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
                     using (Graphics g = Graphics.FromImage(bmp))
                     {

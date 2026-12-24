@@ -78,6 +78,16 @@ namespace SleepEnforcer
             }
         }
 
+        public void CaptureInitialForegroundWindow(IntPtr hwnd)
+        {
+            if (_previousForegroundHwnd == IntPtr.Zero
+                && hwnd != IntPtr.Zero
+                && !NativeMethods.IsShellOrDesktopWindow(hwnd))
+            {
+                _previousForegroundHwnd = hwnd;
+            }
+        }
+
         public void RefreshMonitorGeometry()
         {
             _virtualBounds = NativeMethods.GetVirtualScreenBounds();

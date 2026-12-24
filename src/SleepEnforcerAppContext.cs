@@ -90,7 +90,9 @@ namespace SleepEnforcer
             _lockController = new LockSessionController();
             _sedentaryStateMachine = new SedentaryBreakStateMachine(_settings, DateTime.Now, DateTime.UtcNow);
             _sedentaryController = new SedentaryBreakController();
+            _sedentaryController.SetSavedBannerPosition(_settings.HasCustomEyeCareBannerPos, _settings.EyeCareBannerX, _settings.EyeCareBannerY);
             _sedentaryController.BannerDismissRequested += OnSedentaryBannerDismissed;
+            _sedentaryController.BannerPositionChanged += OnSedentaryBannerPositionChanged;
             _sedentaryController.EmergencyUnlockCompleted += HandleSedentaryEmergencyUnlock;
             _activeInputDetector = new ActiveInputDetector();
             _melodyPlayer = new WindowsSleepMelodyPlayer();
@@ -131,6 +133,7 @@ namespace SleepEnforcer
                 false);
             _syncCoordinator.PairingCompleted += OnSyncPairingCompleted;
             _syncCoordinator.RemoteSettingsApplied += OnSyncRemoteSettingsApplied;
+            _syncCoordinator.LastSyncUtcUpdated += OnSyncLastSyncUtcUpdated;
             _syncCoordinator.RemoteActivityResetReceived += OnSyncRemoteActivityResetReceived;
             _syncCoordinator.RemoteLockAlignReceived += OnSyncRemoteLockAlignReceived;
             _syncCoordinator.RemoteUnpaired += OnSyncRemoteUnpaired;
@@ -274,7 +277,7 @@ namespace SleepEnforcer
             catch
             {
             }
-            return new SemanticVersion(2, 4, 0);
+            return new SemanticVersion(2, 5, 0);
         }
 
         private bool IsGuardBusy()
@@ -713,6 +716,18 @@ namespace SleepEnforcer
                 merged.DeferredNightUpdatedAtUtc = prev.DeferredNightUpdatedAtUtc;
                 merged.DeferredNightSourceDeviceId = prev.DeferredNightSourceDeviceId;
 
+                // Preserve local-only daily health stats and dragged eye-care banner coordinates.
+                merged.HealthStatsDate = prev.HealthStatsDate;
+                merged.EyeRemindedCount = prev.EyeRemindedCount;
+                merged.EyeCompletedCount = prev.EyeCompletedCount;
+                merged.EyeHp = prev.EyeHp;
+                merged.SedentaryRemindedCount = prev.SedentaryRemindedCount;
+                merged.SedentaryCompletedCount = prev.SedentaryCompletedCount;
+                merged.SedentaryHp = prev.SedentaryHp;
+                merged.HasCustomEyeCareBannerPos = prev.HasCustomEyeCareBannerPos;
+                merged.EyeCareBannerX = prev.EyeCareBannerX;
+                merged.EyeCareBannerY = prev.EyeCareBannerY;
+
                 merged.Sanitize();
 
                 if (DidNightCategoryChange(prev, merged))
@@ -802,11 +817,6 @@ namespace SleepEnforcer
         private static bool DidWorkCategoryChange(AppSettings a, AppSettings b)
         {
             return a.SedentaryGuardEnabled != b.SedentaryGuardEnabled
-                || a.WorkStartHour != b.WorkStartHour
-                || a.WorkStartMinute != b.WorkStartMinute
-                || a.WorkEndHour != b.WorkEndHour
-                || a.WorkEndMinute != b.WorkEndMinute
-                || DidBoolArraysDiffer(a.WorkEnabledDays, b.WorkEnabledDays)
                 || a.EyeCareIntervalMinutes != b.EyeCareIntervalMinutes
                 || a.EyeCareDurationSeconds != b.EyeCareDurationSeconds
                 || a.SedentaryMultiplier != b.SedentaryMultiplier
@@ -904,6 +914,108 @@ namespace SleepEnforcer
             }
         }
 
+        private void UpdateTrayScheduleAndVisuals(AppSettings savedSnapshot)
+        {
+            if (_scheduleMenuItem != null && savedSnapshot != null)
+            {
+                _scheduleMenuItem.Text = savedSnapshot.ScheduleEnabled
+                    ? "排程：" + savedSnapshot.FormatWindowRange() + "（" + savedSnapshot.DurationMinutes + " 分鐘）"
+                    : "排程：已暫停";
+            }
+            UpdateTrayVisuals(_lockController.IsLocked);
+        }
+
+        private void RefreshSettingsFormAfterExternalChange(AppSettings savedSnapshot, bool notifyIfDirty)
+        {
+            if (savedSnapshot == null)
+            {
+                return;
+            }
+
+            if (_settingsForm != null && !_settingsForm.IsDisposed)
+            {
+                if (!_settingsForm.Visible || !_settingsForm.HasUnsavedChanges)
+                {
+                    _settingsForm.RefreshFromSettings(savedSnapshot);
+                }
+                else
+                {
+                    _settingsForm.UpdateBaseSettings(savedSnapshot);
+                    if (notifyIfDirty)
+                    {
+                        _settingsForm.NotifyRemoteUpdateWhileDirty();
+                    }
+                }
+                _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
+            }
+
+            UpdateTrayScheduleAndVisuals(savedSnapshot);
+        }
+
+        private void ApplyAndPersistHealthReward(HealthRewardEvent rewardEvent, DateTime localNow)
+        {
+            bool changed;
+            AppSettings snapshot;
+            lock (_settingsSync)
+            {
+                changed = DailyHealthStats.ApplyRewardEvent(_settings, rewardEvent, localNow);
+                if (changed)
+                {
+                    AppSettings.Save(_settings, _settingsPath);
+                }
+                snapshot = _settings.Clone();
+            }
+
+            if (changed && _settingsForm != null && !_settingsForm.IsDisposed)
+            {
+                _settingsForm.RefreshHealthStatsUi(snapshot);
+            }
+        }
+
+        private void OnSyncLastSyncUtcUpdated(string lastSyncUtc, string peerLastIp)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _uiContext.Post(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                AppSettings savedSnapshot;
+                lock (_settingsSync)
+                {
+                    _settings.LastSyncUtc = lastSyncUtc ?? "";
+                    if (!string.IsNullOrWhiteSpace(peerLastIp))
+                    {
+                        _settings.SyncPeerLastIp = peerLastIp.Trim();
+                    }
+                    _settings.Sanitize();
+                    savedSnapshot = _settings.Clone();
+                    AppSettings.Save(_settings, _settingsPath);
+                }
+
+                // Heartbeat timestamp only: update base settings & status pill without triggering dirty banner.
+                if (_settingsForm != null && !_settingsForm.IsDisposed)
+                {
+                    if (!_settingsForm.Visible)
+                    {
+                        _settingsForm.RefreshFromSettings(savedSnapshot);
+                    }
+                    else
+                    {
+                        _settingsForm.UpdateBaseSettings(savedSnapshot);
+                    }
+                    _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
+                }
+                UpdateTrayScheduleAndVisuals(savedSnapshot);
+            }, null);
+        }
+
         private void OnSyncPairingCompleted(AppSettings updatedSettings)
         {
             if (_disposed || updatedSettings == null)
@@ -932,11 +1044,7 @@ namespace SleepEnforcer
                     AppSettings.Save(_settings, _settingsPath);
                 }
 
-                if (_settingsForm != null && !_settingsForm.IsDisposed)
-                {
-                    _settingsForm.UpdateBaseSettings(savedSnapshot);
-                    _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
-                }
+                RefreshSettingsFormAfterExternalChange(savedSnapshot, false);
             }, null);
         }
 
@@ -1009,17 +1117,7 @@ namespace SleepEnforcer
                 _lastPrimaryWarningForStart = DateTime.MinValue;
                 _lastOneMinuteWarningForStart = DateTime.MinValue;
 
-                if (_settingsForm != null && !_settingsForm.IsDisposed)
-                {
-                    if (_settingsForm.Visible)
-                    {
-                        _settingsForm.RefreshFromSettings(savedSnapshot);
-                    }
-                    else
-                    {
-                        _settingsForm.UpdateBaseSettings(savedSnapshot);
-                    }
-                }
+                RefreshSettingsFormAfterExternalChange(savedSnapshot, true);
 
                 // Do NOT echo back to peer and do NOT auto-show SettingsForm.
                 EvaluateState();
@@ -1086,10 +1184,7 @@ namespace SleepEnforcer
                 if (savedSnapshot != null)
                 {
                     _syncCoordinator.UpdateSettingsSnapshot(savedSnapshot);
-                    if (_settingsForm != null && !_settingsForm.IsDisposed)
-                    {
-                        _settingsForm.UpdateBaseSettings(savedSnapshot);
-                    }
+                    RefreshSettingsFormAfterExternalChange(savedSnapshot, false);
                     EvaluateState();
                 }
             }, null);
@@ -1124,11 +1219,7 @@ namespace SleepEnforcer
                     AppSettings.Save(_settings, _settingsPath);
                 }
 
-                if (_settingsForm != null && !_settingsForm.IsDisposed)
-                {
-                    _settingsForm.UpdateBaseSettings(savedSnapshot);
-                    _settingsForm.ApplySyncStatus(_syncCoordinator.GetStatusSnapshot());
-                }
+                RefreshSettingsFormAfterExternalChange(savedSnapshot, false);
             }, null);
         }
 
@@ -1185,6 +1276,30 @@ namespace SleepEnforcer
             }
         }
 
+        private void OnSedentaryBannerPositionChanged(Point finalLocation)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            AppSettings savedSnapshot;
+            lock (_settingsSync)
+            {
+                _settings.HasCustomEyeCareBannerPos = true;
+                _settings.EyeCareBannerX = finalLocation.X;
+                _settings.EyeCareBannerY = finalLocation.Y;
+                _settings.Sanitize();
+                savedSnapshot = _settings.Clone();
+                AppSettings.Save(_settings, _settingsPath);
+            }
+
+            if (_settingsForm != null && !_settingsForm.IsDisposed)
+            {
+                _settingsForm.UpdateBaseSettings(savedSnapshot);
+            }
+        }
+
         private void OnSedentaryBannerDismissed()
         {
             if (_disposed)
@@ -1192,7 +1307,8 @@ namespace SleepEnforcer
                 return;
             }
 
-            _sedentaryStateMachine.DismissCurrentBanner(DateTime.UtcNow);
+            HealthRewardEvent rewardEvent = _sedentaryStateMachine.DismissCurrentBanner(DateTime.UtcNow);
+            ApplyAndPersistHealthReward(rewardEvent, DateTime.Now);
             EvaluateState();
         }
 
@@ -1204,7 +1320,8 @@ namespace SleepEnforcer
             }
 
             bool wasTest = (_sedentaryStateMachine.State == SedentaryGuardState.TestSedentaryBreak);
-            _sedentaryStateMachine.CompleteEmergencyUnlock(DateTime.UtcNow);
+            HealthRewardEvent rewardEvent = _sedentaryStateMachine.CompleteEmergencyUnlock(DateTime.UtcNow);
+            ApplyAndPersistHealthReward(rewardEvent, DateTime.Now);
             _sedentaryController.ForceReleaseAll(true, false);
             EvaluateState();
 
@@ -1350,7 +1467,7 @@ namespace SleepEnforcer
                 case SedentaryGuardState.Disabled:
                     return "工作護眼：已停用";
                 case SedentaryGuardState.OutsideWorkHours:
-                    return "工作護眼：非工作時段（" + _settings.FormatWorkWindowRange() + "）";
+                    return "工作護眼：待機中 · 偵測到使用自動起算";
                 case SedentaryGuardState.YieldedToNightLock:
                     return "工作護眼：夜間睡眠鎖優先中";
                 case SedentaryGuardState.Working:
@@ -1360,7 +1477,7 @@ namespace SleepEnforcer
                     }
                     if (snapshot.IsIdleResting)
                     {
-                        return "工作護眼：離座重置待命中";
+                        return "工作護眼：待機中 · 偵測到使用自動起算";
                     }
                     if (snapshot.SedentaryMultiplier <= 1)
                     {
@@ -1500,17 +1617,7 @@ namespace SleepEnforcer
                 _sedentaryStateMachine.UpdateSettings(savedDeferred, now, utcNow);
                 _lastPrimaryWarningForStart = DateTime.MinValue;
                 _lastOneMinuteWarningForStart = DateTime.MinValue;
-                if (_settingsForm != null && !_settingsForm.IsDisposed)
-                {
-                    if (_settingsForm.Visible)
-                    {
-                        _settingsForm.RefreshFromSettings(savedDeferred);
-                    }
-                    else
-                    {
-                        _settingsForm.UpdateBaseSettings(savedDeferred);
-                    }
-                }
+                RefreshSettingsFormAfterExternalChange(savedDeferred, true);
             }
 
             // 4. Bedtime pre-lock reminders (audio/notification).
@@ -1520,6 +1627,7 @@ namespace SleepEnforcer
             TimeSpan idleDuration = _activeInputDetector.GetEffectiveIdleDuration();
             SedentaryTickSnapshot snap = _sedentaryStateMachine.Tick(now, utcNow, idleDuration, false);
             _lastSedentarySnapshot = snap;
+            ApplyAndPersistHealthReward(snap.HealthRewardEvent, now);
 
             if (snap.ShouldEmitEyeCarePreWarningBalloon)
             {
@@ -1664,7 +1772,7 @@ namespace SleepEnforcer
             switch (snapshot.State)
             {
                 case SedentaryGuardState.OutsideWorkHours:
-                    return "工作護眼非時段";
+                    return "待機中自動起算";
                 case SedentaryGuardState.YieldedToNightLock:
                     return "夜間睡眠鎖優先";
                 case SedentaryGuardState.Working:
@@ -1674,7 +1782,7 @@ namespace SleepEnforcer
                     }
                     if (snapshot.IsIdleResting)
                     {
-                        return "離座重置待命";
+                        return "待機中自動起算";
                     }
                     if (snapshot.SedentaryMultiplier <= 1)
                     {
@@ -1828,6 +1936,7 @@ namespace SleepEnforcer
                     {
                         _syncCoordinator.PairingCompleted -= OnSyncPairingCompleted;
                         _syncCoordinator.RemoteSettingsApplied -= OnSyncRemoteSettingsApplied;
+                        _syncCoordinator.LastSyncUtcUpdated -= OnSyncLastSyncUtcUpdated;
                         _syncCoordinator.RemoteActivityResetReceived -= OnSyncRemoteActivityResetReceived;
                         _syncCoordinator.RemoteLockAlignReceived -= OnSyncRemoteLockAlignReceived;
                         _syncCoordinator.RemoteUnpaired -= OnSyncRemoteUnpaired;
@@ -1836,6 +1945,7 @@ namespace SleepEnforcer
                     }
 
                     _sedentaryController.BannerDismissRequested -= OnSedentaryBannerDismissed;
+                    _sedentaryController.BannerPositionChanged -= OnSedentaryBannerPositionChanged;
                     _sedentaryController.EmergencyUnlockCompleted -= HandleSedentaryEmergencyUnlock;
                     _sedentaryController.ForceReleaseAll();
                     _sedentaryController.Dispose();

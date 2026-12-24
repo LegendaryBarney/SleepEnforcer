@@ -34,6 +34,7 @@ namespace SleepEnforcer
         private const int BaseHeightPx = 52;
         private const int BaseBottomMarginPx = 18;
         private const int BaseCornerRadiusPx = 12;
+        private const int DragThresholdPx = 4;
 
         private FloatingBannerKind _kind = FloatingBannerKind.EyeCare;
         private string _messageText = "";
@@ -45,7 +46,29 @@ namespace SleepEnforcer
         private Size _lastRegionSize = Size.Empty;
         private float _lastRegionDpiScale = 0.0f;
 
+        private bool _hasCustomPos;
+        private int _savedCustomX;
+        private int _savedCustomY;
+        private bool _pressedOnClose;
+        private bool _pointerDownOnBody;
+        private bool _isDragging;
+        private Point _dragStartScreen;
+        private Point _dragStartFormOrigin;
+
         public event Action DismissRequested;
+        public event Action<Point> BannerPositionChanged;
+
+        public bool HasCustomPosition
+        {
+            get { return _hasCustomPos; }
+        }
+
+        public void SetSavedCustomPosition(bool hasCustomPos, int x, int y)
+        {
+            _hasCustomPos = hasCustomPos;
+            _savedCustomX = x;
+            _savedCustomY = y;
+        }
 
         public FloatingCareBannerForm()
         {
@@ -207,14 +230,43 @@ namespace SleepEnforcer
             }
         }
 
+        private static Rectangle[] GetAllWorkingAreas()
+        {
+            try
+            {
+                Screen[] screens = Screen.AllScreens;
+                if (screens != null && screens.Length > 0)
+                {
+                    Rectangle[] areas = new Rectangle[screens.Length];
+                    for (int i = 0; i < screens.Length; i++)
+                    {
+                        areas[i] = screens[i].WorkingArea;
+                    }
+                    return areas;
+                }
+            }
+            catch
+            {
+            }
+            return new Rectangle[] { NativeMethods.GetPrimaryMonitorWorkArea() };
+        }
+
         private Point ComputeLayoutAndApplyRegion()
         {
             UpdateScaleAndSize();
             ApplyRoundedRegion();
 
-            Rectangle workArea = NativeMethods.GetPrimaryMonitorWorkArea();
+            Rectangle primaryWorkArea = NativeMethods.GetPrimaryMonitorWorkArea();
+            Rectangle[] allWorkAreas = GetAllWorkingAreas();
             int bottomMargin = (int)Math.Round(BaseBottomMarginPx * _dpiScale);
-            return DisplayLayoutHelper.CalculateBottomCenterBannerLocation(workArea, Size, bottomMargin);
+            return DisplayLayoutHelper.ResolveEyeCareBannerLocation(
+                _hasCustomPos,
+                _savedCustomX,
+                _savedCustomY,
+                Size,
+                primaryWorkArea,
+                allWorkAreas,
+                bottomMargin);
         }
 
         private void ApplyRoundedRegion()
@@ -264,33 +316,125 @@ namespace SleepEnforcer
             base.OnFormClosing(e);
         }
 
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left)
+            {
+                return;
+            }
+
+            Rectangle closeRect = GetEffectiveCloseButtonRect();
+            if (closeRect.Contains(e.Location))
+            {
+                _pressedOnClose = true;
+                _pointerDownOnBody = false;
+                _isDragging = false;
+            }
+            else
+            {
+                _pressedOnClose = false;
+                _pointerDownOnBody = true;
+                _isDragging = false;
+                _dragStartScreen = Cursor.Position;
+                _dragStartFormOrigin = Location;
+                Capture = true;
+            }
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            bool inside = _closeButtonRect.Contains(e.Location);
+            if (_pointerDownOnBody)
+            {
+                Point screenNow = Cursor.Position;
+                int dx = screenNow.X - _dragStartScreen.X;
+                int dy = screenNow.Y - _dragStartScreen.Y;
+                if (!_isDragging && (Math.Abs(dx) > DragThresholdPx || Math.Abs(dy) > DragThresholdPx))
+                {
+                    _isDragging = true;
+                    Cursor = Cursors.SizeAll;
+                }
+
+                if (_isDragging)
+                {
+                    Point desired = new Point(_dragStartFormOrigin.X + dx, _dragStartFormOrigin.Y + dy);
+                    Point clamped = DisplayLayoutHelper.ClampBannerLocationToWorkingAreas(desired, Size, GetAllWorkingAreas());
+                    _hasCustomPos = true;
+                    _savedCustomX = clamped.X;
+                    _savedCustomY = clamped.Y;
+                    if (IsHandleCreated && !IsDisposed)
+                    {
+                        NativeMethods.SetWindowPos(
+                            Handle,
+                            NativeMethods.HWND_TOPMOST,
+                            clamped.X,
+                            clamped.Y,
+                            Width,
+                            Height,
+                            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+                    }
+                    else
+                    {
+                        Location = clamped;
+                    }
+                }
+                return;
+            }
+
+            bool inside = GetEffectiveCloseButtonRect().Contains(e.Location);
             if (inside != _closeHovered)
             {
                 _closeHovered = inside;
                 Cursor = inside ? Cursors.Hand : Cursors.Default;
-                Invalidate(_closeButtonRect);
+                Invalidate(GetEffectiveCloseButtonRect());
             }
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (_closeHovered)
+            if (!_pointerDownOnBody && _closeHovered)
             {
                 _closeHovered = false;
                 Cursor = Cursors.Default;
-                Invalidate(_closeButtonRect);
+                Invalidate(GetEffectiveCloseButtonRect());
             }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left && _closeButtonRect.Contains(e.Location))
+            if (e.Button != MouseButtons.Left)
+            {
+                return;
+            }
+
+            bool wasDragging = _isDragging;
+            bool wasPressedOnClose = _pressedOnClose;
+            Point finalLoc = _hasCustomPos ? new Point(_savedCustomX, _savedCustomY) : Location;
+
+            _pointerDownOnBody = false;
+            _pressedOnClose = false;
+            _isDragging = false;
+            if (Capture)
+            {
+                Capture = false;
+            }
+
+            Rectangle closeRect = GetEffectiveCloseButtonRect();
+            Cursor = closeRect.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+
+            if (wasDragging)
+            {
+                // Never fire DismissRequested when a drag ends (even if released directly over 'x').
+                Action<Point> posHandler = BannerPositionChanged;
+                if (posHandler != null)
+                {
+                    posHandler(finalLoc);
+                }
+            }
+            else if (wasPressedOnClose && closeRect.Contains(e.Location))
             {
                 Action handler = DismissRequested;
                 if (handler != null)
@@ -298,6 +442,87 @@ namespace SleepEnforcer
                     handler();
                 }
             }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && _pointerDownOnBody)
+            {
+                _pointerDownOnBody = false;
+                _isDragging = false;
+                _pressedOnClose = false;
+                Cursor = Cursors.Default;
+            }
+        }
+
+        private static Rectangle ComputeCloseButtonRect(int width, int height, float scale)
+        {
+            int closeSize = Math.Max(22, (int)Math.Round(26f * scale));
+            int rightPadding = Math.Max(10, (int)Math.Round(12f * scale));
+            return new Rectangle(
+                width - rightPadding - closeSize,
+                (height - closeSize) / 2,
+                closeSize,
+                closeSize);
+        }
+
+        private Rectangle GetEffectiveCloseButtonRect()
+        {
+            if (_closeButtonRect.IsEmpty)
+            {
+                _closeButtonRect = ComputeCloseButtonRect(Width, Height, _dpiScale);
+            }
+            return _closeButtonRect;
+        }
+
+        /// <summary>
+        /// Pure offscreen drag state/geometry test harness (never calls Show or SetWindowPos).
+        /// </summary>
+        internal Point SimulateDragForTest(Point downLocal, Point moveLocal, Point upLocal, Rectangle[] workAreas)
+        {
+            _closeButtonRect = ComputeCloseButtonRect(Width, Height, _dpiScale);
+            Rectangle closeRect = _closeButtonRect;
+
+            bool pressedClose = closeRect.Contains(downLocal);
+            bool downBody = !pressedClose;
+            bool dragging = false;
+            Point origin = Location;
+
+            if (downBody)
+            {
+                int dx = moveLocal.X - downLocal.X;
+                int dy = moveLocal.Y - downLocal.Y;
+                if (Math.Abs(dx) > DragThresholdPx || Math.Abs(dy) > DragThresholdPx)
+                {
+                    dragging = true;
+                    Point desired = new Point(origin.X + dx, origin.Y + dy);
+                    Point clamped = DisplayLayoutHelper.ClampBannerLocationToWorkingAreas(desired, Size, workAreas);
+                    _hasCustomPos = true;
+                    _savedCustomX = clamped.X;
+                    _savedCustomY = clamped.Y;
+                    Location = clamped;
+                }
+            }
+
+            if (dragging)
+            {
+                Action<Point> posHandler = BannerPositionChanged;
+                if (posHandler != null)
+                {
+                    posHandler(Location);
+                }
+            }
+            else if (pressedClose && closeRect.Contains(upLocal))
+            {
+                Action handler = DismissRequested;
+                if (handler != null)
+                {
+                    handler();
+                }
+            }
+
+            return Location;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -328,15 +553,11 @@ namespace SleepEnforcer
             int radius = Math.Max(6, (int)Math.Round(BaseCornerRadiusPx * scale));
             int stripeWidth = Math.Max(4, (int)Math.Round(4f * scale));
             int closeSize = Math.Max(22, (int)Math.Round(26f * scale));
-            int rightPadding = Math.Max(10, (int)Math.Round(12f * scale));
             int chipGap = Math.Max(8, (int)Math.Round(10f * scale));
-            int leftPadding = stripeWidth + Math.Max(12, (int)Math.Round(14f * scale));
+            int gripOffset = stripeWidth + Math.Max(7, (int)Math.Round(8f * scale));
+            int leftPadding = gripOffset + Math.Max(10, (int)Math.Round(12f * scale));
 
-            _closeButtonRect = new Rectangle(
-                width - rightPadding - closeSize,
-                (height - closeSize) / 2,
-                closeSize,
-                closeSize);
+            _closeButtonRect = ComputeCloseButtonRect(width, height, scale);
 
             ThemeTokens.DrawLeftStripeCard(
                 g,
@@ -346,6 +567,27 @@ namespace SleepEnforcer
                 borderColor,
                 stripeColor,
                 stripeWidth);
+
+            // Subtle 6-dot drag grip indicating the banner can be repositioned with the mouse
+            int dotD = Math.Max(2, (int)Math.Round(2.5f * scale));
+            int dotGapX = Math.Max(3, (int)Math.Round(3.5f * scale));
+            int dotGapY = Math.Max(4, (int)Math.Round(4.5f * scale));
+            int gripTop = (height - (dotD * 3 + dotGapY * 2)) / 2;
+            using (SolidBrush gripBrush = new SolidBrush(Color.FromArgb(95, ThemeTokens.TextMuted.R, ThemeTokens.TextMuted.G, ThemeTokens.TextMuted.B)))
+            {
+                for (int r = 0; r < 3; r++)
+                {
+                    for (int c = 0; c < 2; c++)
+                    {
+                        g.FillEllipse(
+                            gripBrush,
+                            gripOffset + c * (dotD + dotGapX),
+                            gripTop + r * (dotD + dotGapY),
+                            dotD,
+                            dotD);
+                    }
+                }
+            }
 
             // Monospace countdown chip (GraphicsUnit.Pixel scaled by dpiScale)
             float textPx = ThemeTokens.ToPixelSize(9.8f, scale);
