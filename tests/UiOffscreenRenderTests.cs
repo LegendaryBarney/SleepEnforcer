@@ -564,6 +564,7 @@ namespace SleepEnforcer
                 form.ApplyWorkingAreaConstraint(wa1080);
                 AssertTrue(form.HasQrBitmapInternal, "QR Bitmap rendered when pairing active");
                 AssertTrue(form.IsQrCardVisibleInternal, "QR card visible when pairing active");
+                AssertPinBoxGeometry(form, "sync_qr_expanded_1080");
                 AssertFooterAndInputs(form, "sync_qr_expanded_1080");
                 RenderFormToPng(form, "settings_sync_qr_expanded_1920x1080_100.png");
 
@@ -795,9 +796,19 @@ namespace SleepEnforcer
                 {
                     AssertPairedPeerSummaryGeometry(form, ctx);
                 }
+                else
+                {
+                    AssertPinBoxGeometry(form, ctx);
+                }
                 if (expanded)
                 {
                     AssertSyncAdvancedExpandedGeometry(form, ctx);
+                }
+                if (form.Height < form.IdealWindowHeightInternal)
+                {
+                    AssertTrue(form.IsScrollHostAutoScrollInternal,
+                        string.Format("[{0}] _scrollHost.AutoScroll must be true when Height ({1}) < idealHeight ({2})",
+                            ctx, form.Height, form.IdealWindowHeightInternal));
                 }
                 if (!string.IsNullOrEmpty(fileName))
                 {
@@ -1082,6 +1093,50 @@ namespace SleepEnforcer
             string txt = (c.Text ?? "").Replace("\n", " ").Replace("\r", "");
             if (txt.Length > 24) txt = txt.Substring(0, 24) + "...";
             return string.IsNullOrEmpty(txt) ? c.GetType().Name : string.Format("{0}(\"{1}\")", c.GetType().Name, txt);
+        }
+
+        private static void AssertPinBoxGeometry(SettingsForm form, string context)
+        {
+            Control pinTitleCtrl = form.PinTitleLabelInternal;
+            WrappedTextLabel pinTitle = pinTitleCtrl as WrappedTextLabel;
+            WrappedTextLabel pinMeta = form.PinMetaLabelInternal;
+
+            AssertTrue(pinTitleCtrl is WrappedTextLabel && pinTitle != null,
+                "[" + context + "] _lblPinTitle must be a WrappedTextLabel");
+            AssertTrue(pinMeta != null, "[" + context + "] _lblPinMeta must not be null");
+            AssertTrue(IsLogicallyVisible(pinTitle), "[" + context + "] _lblPinTitle must be visible");
+            AssertTrue(IsLogicallyVisible(pinMeta), "[" + context + "] _lblPinMeta must be visible");
+            AssertTrue(pinTitle.Parent != null && pinTitle.Parent == pinMeta.Parent,
+                "[" + context + "] _lblPinTitle and _lblPinMeta must share _pinBox parent");
+
+            Rectangle cr = pinTitle.Parent.ClientRectangle;
+            AssertTrue(cr.Contains(pinTitle.Bounds),
+                string.Format("[{0}] _lblPinTitle {1} outside _pinBox {2}", context, pinTitle.Bounds, cr));
+            AssertTrue(cr.Contains(pinMeta.Bounds),
+                string.Format("[{0}] _lblPinMeta {1} outside _pinBox {2}", context, pinMeta.Bounds, cr));
+
+            Rectangle inter = Rectangle.Intersect(pinTitle.Bounds, pinMeta.Bounds);
+            AssertTrue(inter.Width <= 0 || inter.Height <= 0,
+                string.Format("[{0}] _lblPinTitle {1} overlaps _lblPinMeta {2}", context, pinTitle.Bounds, pinMeta.Bounds));
+            AssertTrue(pinTitle.Right <= pinMeta.Left,
+                string.Format("[{0}] _lblPinTitle Right {1} must sit strictly left of _lblPinMeta Left {2}", context, pinTitle.Right, pinMeta.Left));
+
+            int titleReqW = pinTitle.MeasureNaturalSingleLineWidth();
+            int titleReqH = pinTitle.MeasureRequiredHeight(pinTitle.Width);
+            int metaReqW = pinMeta.MeasureNaturalSingleLineWidth();
+            int metaReqH = pinMeta.MeasureRequiredHeight(pinMeta.Width);
+
+            AssertTrue(pinTitle.Width >= titleReqW,
+                string.Format("[{0}] _lblPinTitle width {1} < natural {2}", context, pinTitle.Width, titleReqW));
+            AssertTrue(pinTitle.Height >= titleReqH,
+                string.Format("[{0}] _lblPinTitle height {1} < measured {2}", context, pinTitle.Height, titleReqH));
+            AssertTrue(pinMeta.Width >= metaReqW,
+                string.Format("[{0}] _lblPinMeta width {1} < natural {2}", context, pinMeta.Width, metaReqW));
+            AssertTrue(pinMeta.Height >= metaReqH,
+                string.Format("[{0}] _lblPinMeta height {1} < measured {2}", context, pinMeta.Height, metaReqH));
+            AssertEqual(FontStyle.Regular, pinMeta.Font.Style, "[" + context + "] _lblPinMeta must use Regular font style");
+            AssertEqual(pinTitle.Font.FontFamily.Name, pinMeta.Font.FontFamily.Name,
+                "[" + context + "] _lblPinMeta must use same UI font family as _lblPinTitle");
         }
 
         private static void AssertPairedPeerSummaryGeometry(SettingsForm form, string context)

@@ -253,7 +253,7 @@ namespace SleepEnforcer
         private WrappedTextLabel _lblQrPlaceholder;
         private WrappedTextLabel _lblPeerInfo;
         private RoundedCardPanel _pinBox;
-        private Label _lblPinTitle;
+        private WrappedTextLabel _lblPinTitle;
         private WrappedTextLabel _lblPinValue;
         private WrappedTextLabel _lblPinMeta;
         private WrappedTextLabel _lblPairingHint;
@@ -889,6 +889,31 @@ namespace SleepEnforcer
             get { return _lblPairedMeta; }
         }
 
+        internal WrappedTextLabel PinTitleLabelInternal
+        {
+            get { return _lblPinTitle; }
+        }
+
+        internal WrappedTextLabel PinMetaLabelInternal
+        {
+            get { return _lblPinMeta; }
+        }
+
+        internal bool IsScrollHostAutoScrollInternal
+        {
+            get { return _scrollHost != null && _scrollHost.AutoScroll; }
+        }
+
+        internal int IdealWindowHeightInternal
+        {
+            get
+            {
+                int autoScrollMarginH = _scrollHost != null ? _scrollHost.AutoScrollMargin.Height : 0;
+                int nonClientHeight = Math.Max(0, Height - ClientSize.Height);
+                return _contentRoot.Height + autoScrollMarginH + _footerBar.Height + nonClientHeight;
+            }
+        }
+
         internal RoundedCardPanel SyncAdvancedBodyInternal
         {
             get { return _bodySyncAdvanced; }
@@ -1238,6 +1263,16 @@ namespace SleepEnforcer
             }
 
             Size = new Size(targetWidth, targetHeight);
+
+            if (!needsScroll && Height < idealHeight)
+            {
+                needsScroll = true;
+                int clampedW = Math.Min(Math.Max(320, workingArea.Width - 24), desiredWidth + scrollBarWidth);
+                if (clampedW > Width)
+                {
+                    Width = clampedW;
+                }
+            }
 
             if (_scrollHost != null)
             {
@@ -2145,11 +2180,14 @@ namespace SleepEnforcer
             _pinBox.Location = new Point(rx, _lblPeerInfo.Bottom + S(5));
             _pinBox.Width = rw;
             int pinInnerW = _pinBox.ClientSize.Width;
-            _lblPinTitle.Location = new Point(S(10), S(6));
-            int pinMetaLeft = _lblPinTitle.Right + S(6);
+            int pinTitleW = Math.Max(S(60), _lblPinTitle.MeasureNaturalSingleLineWidth() + S(4));
+            int pinTitleH = _lblPinTitle.MeasureRequiredHeight(pinTitleW);
+            int pinMetaLeft = S(10) + pinTitleW + S(6);
             int pinMetaW = Math.Max(S(60), pinInnerW - S(10) - pinMetaLeft);
             int pinMetaH = _lblPinMeta.MeasureRequiredHeight(pinMetaW);
-            _lblPinMeta.SetBounds(pinMetaLeft, S(5), pinMetaW, pinMetaH);
+            int pinHeaderH = Math.Max(pinTitleH, pinMetaH);
+            _lblPinTitle.SetBounds(S(10), S(5) + (pinHeaderH - pinTitleH) / 2, pinTitleW, pinTitleH);
+            _lblPinMeta.SetBounds(pinMetaLeft, S(5) + (pinHeaderH - pinMetaH) / 2, pinMetaW, pinMetaH);
             int pinValTop = Math.Max(_lblPinTitle.Bottom, _lblPinMeta.Bottom) + S(2);
             int pinValH = Math.Max(S(28), _lblPinValue.MeasureRequiredHeight(Math.Max(S(60), pinInnerW - S(20))));
             _lblPinValue.SetBounds(S(10), pinValTop, Math.Max(S(60), pinInnerW - S(20)), pinValH);
@@ -3359,18 +3397,21 @@ namespace SleepEnforcer
             _pinBox.Size = new Size(rw, 58);
             _panelSyncUnpairedOrPairing.Controls.Add(_pinBox);
 
-            _lblPinTitle = new Label();
-            _lblPinTitle.Text = "6 位數備援配對碼";
-            _lblPinTitle.Font = new Font(ThemeTokens.UiFontFamily, 8.1f, FontStyle.Regular);
-            _lblPinTitle.ForeColor = ThemeTokens.TextMuted;
-            _lblPinTitle.BackColor = ThemeTokens.InputSurface;
-            _lblPinTitle.AutoSize = true;
+            _lblPinTitle = CreateWrappedLabel(
+                "6 位數備援配對碼",
+                new Font(ThemeTokens.UiFontFamily, 8.4f, FontStyle.Regular),
+                ThemeTokens.TextMuted,
+                ThemeTokens.InputSurface,
+                true,
+                false,
+                ContentAlignment.MiddleLeft);
+            _lblPinTitle.Size = new Size(124, 18);
             _lblPinTitle.Location = new Point(10, 6);
             _pinBox.Controls.Add(_lblPinTitle);
 
             _lblPinMeta = CreateWrappedLabel(
                 "未啟用",
-                new Font(ThemeTokens.MonoFontFamily, 8.1f, FontStyle.Bold),
+                new Font(ThemeTokens.UiFontFamily, 8.3f, FontStyle.Regular),
                 ThemeTokens.TextMuted,
                 ThemeTokens.InputSurface,
                 true,
