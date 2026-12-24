@@ -23,6 +23,7 @@ import com.sleepenforcer.domain.sync.NightSchedulePayload
 import com.sleepenforcer.domain.sync.PairInitRespPayload
 import com.sleepenforcer.domain.sync.PairInitType
 import com.sleepenforcer.domain.sync.PairResponsePayload
+import com.sleepenforcer.domain.sync.PingPongPayload
 import com.sleepenforcer.domain.sync.ReplayNonceCache
 import com.sleepenforcer.domain.sync.Ses1DecodeResult
 import com.sleepenforcer.domain.sync.StatePayload
@@ -34,6 +35,7 @@ import com.sleepenforcer.domain.sync.SyncJsonResult
 import com.sleepenforcer.domain.sync.SyncMsgType
 import com.sleepenforcer.domain.sync.SyncProtocol
 import com.sleepenforcer.domain.work.WorkGuardSettings
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -65,6 +67,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class SyncCoordinatorAndroidTest {
 
     @Test
@@ -583,6 +586,304 @@ class SyncCoordinatorAndroidTest {
         assertFalse(snap.coarseLocationGranted)
     }
 
+    @Test
+    fun legacySyncAckNeverUpdatesLastSyncOrClaimsJustSyncedAndAlignsActiveLock() = runTest {
+        assertEquals(5_000L, SyncCoordinator.FOREGROUND_POLL_INTERVAL_MS)
+        assertEquals(15_000L, SyncCoordinator.BACKGROUND_WIFI_POLL_INTERVAL_MS)
+
+        val nowMs = 1_766_548_000_000L
+        val priorSyncMs = nowMs - 120_000L
+        val lockEndMs = nowMs + 3_600_000L
+        val masterKey = SyncCrypto.randomBytes(32)
+        val replyAckRef = AtomicReference(
+            SyncAckPayload(
+                deviceId = "win-host-0001",
+                acceptedCategories = emptyList(),
+                rejectedNightLockActive = false,
+                activeScheduledLockEndMs = 0L
+            )
+        )
+        val server = LoopbackMockWindowsServer(
+            sessionIdHex = "0102030405060708",
+            pairSecretBytes = "123456".toByteArray(Charsets.UTF_8),
+            hostFlags = SyncFlags(),
+            hostStateProvider = { StatePayload("win-host-0001", "PC", nowMs, SyncFlags()) },
+            nowMsProvider = { nowMs },
+            preSharedMasterKey = masterKey,
+            stateExchangeReplyProvider = {
+                SyncMsgType.SyncAck to SyncJsonCodec.encodeSyncAck(replyAckRef.get())
+            }
+        )
+        server.start()
+        try {
+            val repo = SettingsRepository(InMemoryPreferencesDataStore())
+            val vault = FakeAesGcmKeyVault()
+            repo.saveWrappedMasterKey(vault.wrap(masterKey))
+            repo.saveSyncSettings(
+                repo.getSyncSettings().copy(
+                    deviceId = "android-01",
+                    deviceName = "S24",
+                    paired = true,
+                    peerDeviceId = "win-host-0001",
+                    peerDeviceName = "PC",
+                    peerLastIp = "127.0.0.1",
+                    peerLastPort = server.tcpPort,
+                    lastSyncEpochMs = priorSyncMs
+                )
+            )
+            val alignedEnds = mutableListOf<Long>()
+            val coordinator = SyncCoordinator(
+                syncStore = repo,
+                keyVault = vault,
+                transport = LanSyncTransport(allowLoopbackForTest = true),
+                scope = TestScope(UnconfinedTestDispatcher(testScheduler)),
+                nowMsProvider = { nowMs },
+                foregroundPollIntervalMs = 0L
+            )
+            coordinator.setCallbacks(
+                SyncCallbacks(onAlignedLockEndChanged = { alignedEnds.add(it) })
+            )
+
+            // 1. 舊版 v2.4.0 只回空 SyncAck -> 絕不推進 lastSyncEpochMs、絕不顯示「剛才同步」
+            val snap1 = coordinator.triggerImmediateSync()
+            assertEquals(SyncConnectionState.Connected, snap1.connectionState)
+            assertEquals(SyncCoordinator.MSG_LEGACY_HOST_UPDATE_HINT, snap1.statusMessage)
+            assertFalse(snap1.statusMessage.contains("剛才同步"))
+            assertEquals(priorSyncMs, snap1.lastSyncEpochMs)
+            assertEquals(priorSyncMs, repo.getSyncSettings().lastSyncEpochMs)
+            assertTrue(alignedEnds.isEmpty())
+
+            // 2. 舊版 SyncAck 若帶有效 activeScheduledLockEndMs -> 安全對齊鎖定結束時間，仍不偽造 lastSyncEpochMs
+            replyAckRef.set(
+                SyncAckPayload(
+                    deviceId = "win-host-0001",
+                    acceptedCategories = emptyList(),
+                    rejectedNightLockActive = true,
+                    activeScheduledLockEndMs = lockEndMs
+                )
+            )
+            val snap2 = coordinator.triggerImmediateSync()
+            assertEquals(SyncConnectionState.Connected, snap2.connectionState)
+            assertEquals(SyncCoordinator.MSG_LEGACY_HOST_UPDATE_HINT, snap2.statusMessage)
+            assertFalse(snap2.statusMessage.contains("剛才同步"))
+            assertEquals(priorSyncMs, snap2.lastSyncEpochMs)
+            assertEquals(priorSyncMs, repo.getSyncSettings().lastSyncEpochMs)
+            assertEquals(lockEndMs, repo.getSyncSettings().alignedLockEndEpochMs)
+            assertEquals(listOf(lockEndMs), alignedEnds)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun unexpectedReplyFrameTypeSetsErrorAndLeavesLastSyncUntouched() = runTest {
+        val nowMs = 1_766_548_000_000L
+        val priorSyncMs = nowMs - 90_000L
+        val masterKey = SyncCrypto.randomBytes(32)
+        val server = LoopbackMockWindowsServer(
+            sessionIdHex = "0102030405060708",
+            pairSecretBytes = "123456".toByteArray(Charsets.UTF_8),
+            hostFlags = SyncFlags(),
+            hostStateProvider = { StatePayload("win-host-0001", "PC", nowMs, SyncFlags()) },
+            nowMsProvider = { nowMs },
+            preSharedMasterKey = masterKey,
+            stateExchangeReplyProvider = {
+                SyncMsgType.Pong to SyncJsonCodec.encodePingPong(PingPongPayload("win-host-0001", nowMs))
+            }
+        )
+        server.start()
+        try {
+            val repo = SettingsRepository(InMemoryPreferencesDataStore())
+            val vault = FakeAesGcmKeyVault()
+            repo.saveWrappedMasterKey(vault.wrap(masterKey))
+            repo.saveSyncSettings(
+                repo.getSyncSettings().copy(
+                    deviceId = "android-01",
+                    deviceName = "S24",
+                    paired = true,
+                    peerDeviceId = "win-host-0001",
+                    peerDeviceName = "PC",
+                    peerLastIp = "127.0.0.1",
+                    peerLastPort = server.tcpPort,
+                    lastSyncEpochMs = priorSyncMs
+                )
+            )
+            val coordinator = SyncCoordinator(
+                syncStore = repo,
+                keyVault = vault,
+                transport = LanSyncTransport(allowLoopbackForTest = true),
+                scope = TestScope(UnconfinedTestDispatcher(testScheduler)),
+                nowMsProvider = { nowMs },
+                foregroundPollIntervalMs = 0L
+            )
+
+            val snap = coordinator.triggerImmediateSync()
+            assertEquals(SyncConnectionState.Error, snap.connectionState)
+            assertEquals(SyncCoordinator.MSG_UNEXPECTED_SYNC_REPLY, snap.statusMessage)
+            assertFalse(snap.statusMessage.contains("剛才同步"))
+            assertEquals(priorSyncMs, snap.lastSyncEpochMs)
+            assertEquals(priorSyncMs, repo.getSyncSettings().lastSyncEpochMs)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun singleFrameStateExchangeWithRejectedNightLockAlignsWithoutBouncingLockAlign() = runTest {
+        val zone = ZoneId.of("UTC")
+        val lockStart = LocalDateTime.of(2026, 12, 24, 1, 0, 0)
+        val lockEnd = lockStart.plusHours(1)
+        val nowMs = lockStart.plusMinutes(10).atZone(zone).toInstant().toEpochMilli()
+        val lockEndMs = lockEnd.atZone(zone).toInstant().toEpochMilli()
+        val masterKey = SyncCrypto.randomBytes(32)
+        val server = LoopbackMockWindowsServer(
+            sessionIdHex = "0102030405060708",
+            pairSecretBytes = "123456".toByteArray(Charsets.UTF_8),
+            hostFlags = SyncFlags(),
+            hostStateProvider = {
+                StatePayload(
+                    deviceId = "win-host-0001",
+                    deviceName = "PC",
+                    sentAtMs = nowMs,
+                    flags = SyncFlags(),
+                    activeScheduledLockEndMs = lockEndMs,
+                    rejectedNightLockActive = true,
+                    nightSchedule = NightSchedulePayload(
+                        updatedAtMs = nowMs + 500L,
+                        sourceDeviceId = "win-host-0001",
+                        scheduleEnabled = false,
+                        startHour = 4,
+                        startMinute = 0,
+                        durationMinutes = 30,
+                        enabledDaysMask = DayOfWeekMask.EVERY_DAY,
+                        preWarningMinutes = 5,
+                        reminderMessage = "延遲套用"
+                    )
+                )
+            },
+            nowMsProvider = { nowMs },
+            preSharedMasterKey = masterKey
+        )
+        server.start()
+        try {
+            val repo = SettingsRepository(InMemoryPreferencesDataStore())
+            val vault = FakeAesGcmKeyVault()
+            repo.saveWrappedMasterKey(vault.wrap(masterKey))
+            repo.saveSyncSettings(
+                repo.getSyncSettings().copy(
+                    deviceId = "android-01",
+                    deviceName = "S24",
+                    paired = true,
+                    peerDeviceId = "win-host-0001",
+                    peerDeviceName = "PC",
+                    peerLastIp = "127.0.0.1",
+                    peerLastPort = server.tcpPort,
+                    lastSyncEpochMs = 1_000L
+                )
+            )
+            val alignedEnds = mutableListOf<Long>()
+            val coordinator = SyncCoordinator(
+                syncStore = repo,
+                keyVault = vault,
+                transport = LanSyncTransport(allowLoopbackForTest = true),
+                scope = TestScope(UnconfinedTestDispatcher(testScheduler)),
+                nowMsProvider = { nowMs },
+                zoneIdProvider = { zone },
+                foregroundPollIntervalMs = 0L
+            )
+            coordinator.setCallbacks(
+                SyncCallbacks(
+                    currentSleepSettings = { SleepSettings(scheduleEnabled = true, startHour = 1, startMinute = 0, durationMinutes = 60) },
+                    onAlignedLockEndChanged = { alignedEnds.add(it) }
+                )
+            )
+
+            val snap = coordinator.triggerImmediateSync()
+            assertEquals(SyncConnectionState.Connected, snap.connectionState)
+            assertEquals(SyncCoordinator.MSG_NIGHT_LOCK_ALIGNED, snap.statusMessage)
+            assertEquals(nowMs, snap.lastSyncEpochMs)
+            assertEquals(lockEndMs, repo.getSyncSettings().alignedLockEndEpochMs)
+            assertNotNull(repo.getSyncSettings().deferredNightSchedule)
+            assertEquals(listOf(lockEndMs), alignedEnds)
+            // 絕不回彈 LockAlign 幀
+            assertEquals(listOf(SyncMsgType.StateExchange), server.receivedMsgTypes.toList())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun mismatchedDeviceIdResponsesAreRejectedWithoutUpdatingLastSync() = runTest {
+        val nowMs = 1_766_548_000_000L
+        val priorSyncMs = nowMs - 60_000L
+        val masterKey = SyncCrypto.randomBytes(32)
+        val server = LoopbackMockWindowsServer(
+            sessionIdHex = "0102030405060708",
+            pairSecretBytes = "123456".toByteArray(Charsets.UTF_8),
+            hostFlags = SyncFlags(),
+            hostStateProvider = {
+                StatePayload(
+                    deviceId = "intruder-pc",
+                    deviceName = "OTHER-PC",
+                    sentAtMs = nowMs,
+                    flags = SyncFlags(),
+                    nightSchedule = NightSchedulePayload(
+                        updatedAtMs = nowMs,
+                        sourceDeviceId = "intruder-pc",
+                        scheduleEnabled = false,
+                        startHour = 4,
+                        startMinute = 0,
+                        durationMinutes = 30,
+                        enabledDaysMask = DayOfWeekMask.EVERY_DAY,
+                        preWarningMinutes = 5,
+                        reminderMessage = "不應覆蓋"
+                    )
+                )
+            },
+            nowMsProvider = { nowMs },
+            preSharedMasterKey = masterKey
+        )
+        server.start()
+        try {
+            val repo = SettingsRepository(InMemoryPreferencesDataStore())
+            val vault = FakeAesGcmKeyVault()
+            repo.saveWrappedMasterKey(vault.wrap(masterKey))
+            repo.saveSyncSettings(
+                repo.getSyncSettings().copy(
+                    deviceId = "android-01",
+                    deviceName = "S24",
+                    paired = true,
+                    peerDeviceId = "win-host-0001",
+                    peerDeviceName = "PC",
+                    peerLastIp = "127.0.0.1",
+                    peerLastPort = server.tcpPort,
+                    lastSyncEpochMs = priorSyncMs
+                )
+            )
+            var appliedSleep: SleepSettings? = null
+            val coordinator = SyncCoordinator(
+                syncStore = repo,
+                keyVault = vault,
+                transport = LanSyncTransport(allowLoopbackForTest = true),
+                scope = TestScope(UnconfinedTestDispatcher(testScheduler)),
+                nowMsProvider = { nowMs },
+                foregroundPollIntervalMs = 0L
+            )
+            coordinator.setCallbacks(
+                SyncCallbacks(onApplySyncedSleepSettings = { appliedSleep = it })
+            )
+
+            val snap = coordinator.triggerImmediateSync()
+            assertEquals(SyncConnectionState.Error, snap.connectionState)
+            assertEquals(SyncCoordinator.MSG_PEER_DEVICE_MISMATCH, snap.statusMessage)
+            assertEquals(priorSyncMs, snap.lastSyncEpochMs)
+            assertEquals(priorSyncMs, repo.getSyncSettings().lastSyncEpochMs)
+            assertNull(appliedSleep)
+        } finally {
+            server.close()
+        }
+    }
+
     // =========================================================================
     // Test doubles & loopback mock Windows host
     // =========================================================================
@@ -666,7 +967,8 @@ class SyncCoordinatorAndroidTest {
         private val hostStateProvider: () -> StatePayload,
         private val nowMsProvider: () -> Long,
         preSharedMasterKey: ByteArray? = null,
-        private val incomingVerifyNowMsProvider: () -> Long = nowMsProvider
+        private val incomingVerifyNowMsProvider: () -> Long = nowMsProvider,
+        private val stateExchangeReplyProvider: (() -> Pair<SyncMsgType, String>)? = null
     ) {
         private val serverSocket = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         private val running = AtomicBoolean(false)
@@ -793,9 +1095,11 @@ class SyncCoordinatorAndroidTest {
 
                 when (decoded.msgType) {
                     SyncMsgType.StateExchange -> {
+                        val (replyType, replyJson) = stateExchangeReplyProvider?.invoke()
+                            ?: (SyncMsgType.StateExchange to SyncJsonCodec.encodeState(hostStateProvider()))
                         val replyFrame = SyncProtocol.encodeSes1Frame(
-                            msgType = SyncMsgType.StateExchange,
-                            plaintextJson = SyncJsonCodec.encodeState(hostStateProvider()),
+                            msgType = replyType,
+                            plaintextJson = replyJson,
                             encKey = sessionKeys.encKey,
                             macKey = sessionKeys.macKey,
                             timestampEpochMs = nowMsProvider()

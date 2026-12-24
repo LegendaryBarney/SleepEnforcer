@@ -3,12 +3,15 @@ package com.sleepenforcer.android.work
 import android.app.KeyguardManager
 import android.content.Context
 import android.os.PowerManager
+import com.sleepenforcer.android.data.HealthStatsStore
 import com.sleepenforcer.android.data.SettingsRepository
 import com.sleepenforcer.android.data.WorkGuardSettingsStore
 import com.sleepenforcer.android.platform.NotificationHelper
 import com.sleepenforcer.android.platform.PermissionChecker
 import com.sleepenforcer.domain.CountdownFormatter
 import com.sleepenforcer.domain.sync.ActivityResetReason
+import com.sleepenforcer.domain.work.DailyHealthStats
+import com.sleepenforcer.domain.work.HealthRewardEvent
 import com.sleepenforcer.domain.work.WorkGuardSettings
 import com.sleepenforcer.domain.work.WorkGuardSnapshot
 import com.sleepenforcer.domain.work.WorkGuardState
@@ -24,9 +27,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Android 亮屏護眼與工作久坐守護協調中樞（design.md §7.2 B & C）。
@@ -45,10 +52,13 @@ class WorkGuardCoordinator(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val localNowProvider: () -> LocalDateTime = { LocalDateTime.now() },
     private val nowInstantProvider: () -> Instant = { Instant.now() },
-    private val overlayLauncher: (Context) -> Boolean = { SedentaryBreakOverlayActivity.launchSafely(it) }
+    private val overlayLauncher: (Context) -> Boolean = { SedentaryBreakOverlayActivity.launchSafely(it) },
+    private val healthStatsStore: HealthStatsStore? = null
 ) {
     private val appContext: Context = context.applicationContext
     private val lock = Any()
+    private val healthStatsMutex = Mutex()
+    private val pendingHealthWrites = AtomicInteger(0)
 
     private val stateMachine = WorkGuardStateMachine(
         initialSettings = WorkGuardSettings(),
@@ -100,6 +110,9 @@ class WorkGuardCoordinator(
     private val _sensorStatus = MutableStateFlow(WorkSensorStatus())
     val sensorStatus: StateFlow<WorkSensorStatus> = _sensorStatus.asStateFlow()
 
+    private val _healthStats = MutableStateFlow(DailyHealthStats.initialFor(localNowProvider().toLocalDate()))
+    val healthStats: StateFlow<DailyHealthStats> = _healthStats.asStateFlow()
+
     fun setSyncListeners(
         onLocalSettingsChanged: (suspend () -> Unit)?,
         onLocalActivityMove: (suspend (ActivityResetReason) -> Unit)?
@@ -111,15 +124,22 @@ class WorkGuardCoordinator(
     suspend fun initialize() {
         notificationHelper.ensureChannelsCreated()
         val loaded = settingsStore.getWorkGuardSettings()
+        val initLocal = localNowProvider()
+        val today = initLocal.toLocalDate()
+        val loadedStats = healthStatsStore?.getHealthStats(today) ?: DailyHealthStats.initialFor(today)
         val interactive = readSystemInteractiveState()
         val keyguardLocked = readSystemKeyguardLockedState()
-        val snap = synchronized(lock) {
+        val (snap, edgeDate) = synchronized(lock) {
             currentSettings = loaded
             isInteractive = interactive
             isKeyguardLocked = keyguardLocked
-            stateMachine.updateSettings(loaded, localNowProvider(), nowInstantProvider())
-            tickLocked()
+            _healthStats.value = loadedStats.rolloverIfNewDay(today)
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            stateMachine.updateSettings(loaded, nowLocal, nowInstant)
+            tickLocked(nowLocal, nowInstant) to nowLocal.toLocalDate()
         }
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
     }
@@ -131,11 +151,14 @@ class WorkGuardCoordinator(
         notifySync: Boolean = true
     ): WorkGuardSettings {
         val clean = settingsStore.saveWorkGuardSettings(settings)
-        val snap = synchronized(lock) {
+        val (snap, edgeDate) = synchronized(lock) {
             currentSettings = clean
-            stateMachine.updateSettings(clean, localNowProvider(), nowInstantProvider())
-            tickLocked()
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            stateMachine.updateSettings(clean, nowLocal, nowInstant)
+            tickLocked(nowLocal, nowInstant) to nowLocal.toLocalDate()
         }
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
         if (notifySync) {
@@ -154,11 +177,14 @@ class WorkGuardCoordinator(
     fun startEyeCarePreview(
         durationSeconds: Int = WorkGuardSettings.DEFAULT_EYE_CARE_PREVIEW_SECONDS
     ): Boolean {
-        val snap = synchronized(lock) {
-            val started = stateMachine.startEyeCarePreview(nowInstantProvider(), durationSeconds)
+        val (snap, edgeDate) = synchronized(lock) {
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            val started = stateMachine.startEyeCarePreview(nowInstant, durationSeconds)
             if (!started) return false
-            tickLocked()
+            tickLocked(nowLocal, nowInstant) to nowLocal.toLocalDate()
         }
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
         return true
@@ -167,61 +193,81 @@ class WorkGuardCoordinator(
     fun startSedentaryBreakTest(
         durationSeconds: Int = WorkGuardSettings.DEFAULT_SEDENTARY_TEST_SECONDS
     ): Boolean {
-        val snap = synchronized(lock) {
-            val started = stateMachine.startSedentaryBreakTest(nowInstantProvider(), durationSeconds)
+        val (snap, edgeDate) = synchronized(lock) {
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            val started = stateMachine.startSedentaryBreakTest(nowInstant, durationSeconds)
             if (!started) return false
-            tickLocked()
+            tickLocked(nowLocal, nowInstant) to nowLocal.toLocalDate()
         }
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
         return true
     }
 
     fun dismissCurrentBanner() {
-        val snap = synchronized(lock) {
-            stateMachine.dismissCurrentBanner(nowInstantProvider())
-            tickLocked()
+        val (event, snap, edgeDate) = synchronized(lock) {
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            val dismissEvent = stateMachine.dismissCurrentBanner(nowInstant)
+            val nextSnap = tickLocked(nowLocal, nowInstant)
+            val effectiveEvent = if (dismissEvent != HealthRewardEvent.None) dismissEvent else nextSnap.healthRewardEvent
+            Triple(effectiveEvent, nextSnap, nowLocal.toLocalDate())
         }
+        handleHealthStatsOnEdge(event, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
     }
 
     fun completeEmergencyUnlock() {
-        val snap = synchronized(lock) {
-            stateMachine.completeEmergencyUnlock(nowInstantProvider())
-            tickLocked()
+        val (event, snap, edgeDate) = synchronized(lock) {
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            val unlockEvent = stateMachine.completeEmergencyUnlock(nowInstant)
+            val nextSnap = tickLocked(nowLocal, nowInstant)
+            val effectiveEvent = if (unlockEvent != HealthRewardEvent.None) unlockEvent else nextSnap.healthRewardEvent
+            Triple(effectiveEvent, nextSnap, nowLocal.toLocalDate())
         }
+        handleHealthStatsOnEdge(event, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
     }
 
     fun applyRemoteActivityReset(reason: ActivityResetReason = ActivityResetReason.PcIdle): Boolean {
-        val snap = synchronized(lock) {
-            val applied = stateMachine.applyRemoteActivityReset(nowInstantProvider())
+        val (snap, edgeDate) = synchronized(lock) {
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            val applied = stateMachine.applyRemoteActivityReset(nowInstant)
             if (!applied) return false
-            tickLocked()
+            tickLocked(nowLocal, nowInstant) to nowLocal.toLocalDate()
         }
         notificationHelper.cancelSedentaryPreBreakNotification()
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
         return true
     }
 
     fun onScreenStateChanged(isInteractive: Boolean, isKeyguardLocked: Boolean) {
-        val snap = synchronized(lock) {
+        val (snap, edgeDate) = synchronized(lock) {
             this.isInteractive = isInteractive
             this.isKeyguardLocked = isKeyguardLocked
-            tickLocked()
+            val nowLocal = localNowProvider()
+            tickLocked(nowLocal, nowInstantProvider()) to nowLocal.toLocalDate()
         }
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
     }
 
     fun onNightLockStateChanged(nightLockActive: Boolean) {
-        val snap = synchronized(lock) {
+        val (snap, edgeDate) = synchronized(lock) {
             this.isNightLockActive = nightLockActive
-            tickLocked()
+            val nowLocal = localNowProvider()
+            tickLocked(nowLocal, nowInstantProvider()) to nowLocal.toLocalDate()
         }
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
     }
@@ -240,12 +286,15 @@ class WorkGuardCoordinator(
     }
 
     private fun handleLocalActiveMove(reason: ActivityResetReason) {
-        val snap = synchronized(lock) {
-            val applied = stateMachine.applyLocalActivityReset(nowInstantProvider())
+        val (snap, edgeDate) = synchronized(lock) {
+            val nowLocal = localNowProvider()
+            val nowInstant = nowInstantProvider()
+            val applied = stateMachine.applyLocalActivityReset(nowInstant)
             if (!applied) return
-            tickLocked()
+            tickLocked(nowLocal, nowInstant) to nowLocal.toLocalDate()
         }
         notificationHelper.cancelSedentaryPreBreakNotification()
+        handleHealthStatsOnEdge(snap.healthRewardEvent, edgeDate)
         applySideEffects(snap)
         updateTickerAndSensors()
         scope.launch {
@@ -253,16 +302,72 @@ class WorkGuardCoordinator(
         }
     }
 
-    private fun tickLocked(): WorkGuardSnapshot {
+    private fun tickLocked(
+        localNow: LocalDateTime = localNowProvider(),
+        nowInstant: Instant = nowInstantProvider()
+    ): WorkGuardSnapshot {
         val next = stateMachine.tick(
-            localNow = localNowProvider(),
-            nowInstant = nowInstantProvider(),
+            localNow = localNow,
+            nowInstant = nowInstant,
             isInteractive = isInteractive,
             isKeyguardLocked = isKeyguardLocked,
             isNightLockActive = isNightLockActive
         )
         _snapshot.value = next
         return next
+    }
+
+    private fun handleHealthStatsOnEdge(event: HealthRewardEvent, eventDate: LocalDate) {
+        if (event != HealthRewardEvent.None) {
+            val updated = synchronized(lock) {
+                val next = _healthStats.value.rolloverIfNewDay(eventDate).applyEvent(event, eventDate)
+                _healthStats.value = next
+                next
+            }
+            val store = healthStatsStore ?: return
+            pendingHealthWrites.incrementAndGet()
+            scope.launch {
+                healthStatsMutex.withLock {
+                    val persisted = runCatching {
+                        store.applyHealthRewardEvent(event, eventDate)
+                    }.getOrNull()
+                    synchronized(lock) {
+                        val remaining = pendingHealthWrites.decrementAndGet()
+                        if (remaining == 0) {
+                            _healthStats.value = (persisted ?: updated).rolloverIfNewDay(localNowProvider().toLocalDate())
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        val rolledStats = synchronized(lock) {
+            val current = _healthStats.value
+            val rolled = current.rolloverIfNewDay(eventDate)
+            if (rolled != current) {
+                _healthStats.value = rolled
+                rolled
+            } else {
+                null
+            }
+        } ?: return
+
+        val store = healthStatsStore ?: return
+        pendingHealthWrites.incrementAndGet()
+        scope.launch {
+            healthStatsMutex.withLock {
+                val persisted = runCatching {
+                    store.saveHealthStats(rolledStats)
+                }.getOrNull()
+                synchronized(lock) {
+                    val remaining = pendingHealthWrites.decrementAndGet()
+                    if (remaining == 0 && persisted != null) {
+                        _healthStats.value = persisted.rolloverIfNewDay(localNowProvider().toLocalDate())
+                    }
+                }
+            }
+        }
     }
 
     private fun applySideEffects(snap: WorkGuardSnapshot) {
@@ -316,24 +421,24 @@ class WorkGuardCoordinator(
 
     private fun syncSensorsForSnapshot(snap: WorkGuardSnapshot) {
         val screenActive = isInteractive && !isKeyguardLocked
-        val shouldMonitorSensors = !isNightLockActive &&
+        val shouldMonitorSensors = currentSettings.enabled &&
+            !isNightLockActive &&
             screenActive &&
             (snap.state == WorkGuardState.Working ||
                 snap.state == WorkGuardState.EyeCareBanner ||
-                snap.state == WorkGuardState.PreBreakWarning) &&
-            !snap.isAllDayEyeCareOnlyMode
+                snap.state == WorkGuardState.PreBreakWarning)
 
         _sensorStatus.value = sensors.syncWithState(currentSettings, shouldMonitorSensors)
     }
 
     private fun shouldKeepTicking(snap: WorkGuardSnapshot): Boolean {
-        // 關屏立即停止 1Hz 協程（僅於真實/測試久坐霸屏維持牆鐘到期檢查）
+        // 關屏立即停止 1Hz 協程（僅於真實/測試久坐霸屏維持牆鐘到期檢查）；不再依賴工作時段或 allDayEyeCare
+        val screenActive = isInteractive && !isKeyguardLocked
         return !isNightLockActive && (
             snap.state == WorkGuardState.SedentaryBreakLock ||
                 snap.state == WorkGuardState.TestSedentaryBreak ||
-                ((isInteractive && !isKeyguardLocked) && (
+                (screenActive && (
                     currentSettings.enabled ||
-                        currentSettings.allDayEyeCare ||
                         snap.state == WorkGuardState.PreviewEyeCare
                     ))
             )
@@ -356,10 +461,13 @@ class WorkGuardCoordinator(
                 val myJob = coroutineContext[Job]
                 while (isActive) {
                     delay(TICK_INTERVAL_MS)
-                    val next = synchronized(lock) {
+                    val tickResult = synchronized(lock) {
                         if (!isActive || tickJob !== myJob) return@synchronized null
-                        tickLocked()
+                        val nowLocal = localNowProvider()
+                        tickLocked(nowLocal, nowInstantProvider()) to nowLocal.toLocalDate()
                     } ?: break
+                    val (next, edgeDate) = tickResult
+                    handleHealthStatsOnEdge(next.healthRewardEvent, edgeDate)
                     applySideEffects(next)
                     val stillMine = synchronized(lock) { isActive && tickJob === myJob }
                     if (!stillMine) break
@@ -432,7 +540,8 @@ class WorkGuardCoordinator(
                         context = appContext,
                         settingsStore = repo,
                         notificationHelper = notificationHelper,
-                        permissionChecker = permissionChecker
+                        permissionChecker = permissionChecker,
+                        healthStatsStore = repo
                     ).also { instance = it }
                 }
             }

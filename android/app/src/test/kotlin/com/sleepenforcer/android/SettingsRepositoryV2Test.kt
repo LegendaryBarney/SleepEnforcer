@@ -13,6 +13,8 @@ import com.sleepenforcer.domain.sync.SyncFlags
 import com.sleepenforcer.domain.sync.SyncLocalSettings
 import com.sleepenforcer.domain.sync.SyncProtocol
 import com.sleepenforcer.domain.update.UpdateSettings
+import com.sleepenforcer.domain.work.DailyHealthStats
+import com.sleepenforcer.domain.work.HealthRewardEvent
 import com.sleepenforcer.domain.work.WorkGuardSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -28,6 +30,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.time.DayOfWeek
+import java.time.LocalDate
 
 class SettingsRepositoryV2Test {
 
@@ -276,9 +279,103 @@ class SettingsRepositoryV2Test {
         }
 
         val repo = SettingsRepository(failingDataStore)
+        val today = LocalDate.of(2026, 12, 24)
         assertEquals(WorkGuardSettings(), repo.getWorkGuardSettings())
+        assertEquals(DailyHealthStats.initialFor(today), repo.getHealthStats(today))
         assertEquals(SyncLocalSettings(), repo.getSyncSettings())
         assertEquals(UpdateSettings(), repo.getUpdateSettings())
         assertEquals(SleepSettings(), repo.getCurrentSettings())
+    }
+
+    @Test
+    fun legacyV130PhysicalDataStoreUpgradesLosslesslyWithHealthStatsDefaults() = runTest {
+        val dir = tempFolder.newFolder("legacy-v130")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(dir, "sleep_enforcer_settings.preferences_pb") }
+        )
+        val repo = SettingsRepository(dataStore)
+        val today = LocalDate.of(2026, 12, 24)
+
+        dataStore.edit { prefs ->
+            prefs[SettingsRepository.KEY_WORK_GUARD_ENABLED] = true
+            prefs[SettingsRepository.KEY_WORK_ALL_DAY_EYE_CARE] = true
+            prefs[SettingsRepository.KEY_WORK_START_HOUR] = 10
+            prefs[SettingsRepository.KEY_WORK_START_MINUTE] = 15
+            prefs[SettingsRepository.KEY_WORK_END_HOUR] = 19
+            prefs[SettingsRepository.KEY_WORK_END_MINUTE] = 45
+            prefs[SettingsRepository.KEY_WORK_ENABLED_DAYS_CSV] = "MONDAY,FRIDAY"
+            prefs[SettingsRepository.KEY_WORK_EYE_INTERVAL_MINUTES] = 20
+            prefs[SettingsRepository.KEY_WORK_EYE_DURATION_SECONDS] = 45
+            prefs[SettingsRepository.KEY_WORK_SEDENTARY_MULTIPLIER] = 3
+            prefs[SettingsRepository.KEY_WORK_SEDENTARY_BREAK_MINUTES] = 6
+            prefs[SettingsRepository.KEY_WORK_STEP_DETECTION_ENABLED] = true
+            prefs[SettingsRepository.KEY_WORK_STEP_THRESHOLD] = 35
+            prefs[SettingsRepository.KEY_WORK_LOCATION_MOVE_ENABLED] = false
+        }
+
+        val work = repo.getWorkGuardSettings()
+        assertTrue(work.enabled)
+        assertTrue(work.allDayEyeCare)
+        assertEquals(10, work.workStartHour)
+        assertEquals(15, work.workStartMinute)
+        assertEquals(19, work.workEndHour)
+        assertEquals(45, work.workEndMinute)
+        assertEquals(setOf(DayOfWeek.MONDAY, DayOfWeek.FRIDAY), work.workDays)
+        assertEquals(20, work.eyeIntervalMinutes)
+        assertEquals(45, work.eyeDurationSeconds)
+        assertEquals(3, work.sedentaryMultiplier)
+        assertEquals(6, work.sedentaryBreakMinutes)
+
+        val stats = repo.getHealthStats(today)
+        assertEquals(DailyHealthStats.initialFor(today), stats)
+        assertEquals(60, stats.eyeHp)
+        assertEquals(60, stats.sedentaryHp)
+        assertEquals(0, stats.eyeRemindedCount)
+        assertEquals(0, stats.sedentaryRemindedCount)
+    }
+
+    @Test
+    fun healthStatsRoundTripMidnightRolloverAndBoundsSanitization() = runTest {
+        val dataStore = InMemoryPreferencesDataStore()
+        val repo = SettingsRepository(dataStore)
+        val day1 = LocalDate.of(2026, 12, 24)
+        val day2 = LocalDate.of(2026, 12, 25)
+
+        // 預設值 60 / 60 / 0 / 0
+        assertEquals(DailyHealthStats.initialFor(day1), repo.getHealthStats(day1))
+
+        // 單邊緣套用所有 4 種事件與 None
+        val afterEyeDone = repo.applyHealthRewardEvent(HealthRewardEvent.EyeCareCompleted, day1)
+        assertEquals(DailyHealthStats("2026-12-24", 1, 1, 70, 0, 0, 60), afterEyeDone)
+
+        val afterEyeSkip = repo.applyHealthRewardEvent(HealthRewardEvent.EyeCareSkipped, day1)
+        assertEquals(DailyHealthStats("2026-12-24", 2, 1, 55, 0, 0, 60), afterEyeSkip)
+
+        val afterSedDone = repo.applyHealthRewardEvent(HealthRewardEvent.SedentaryCompleted, day1)
+        assertEquals(DailyHealthStats("2026-12-24", 2, 1, 55, 1, 1, 75), afterSedDone)
+
+        val afterSedSkip = repo.applyHealthRewardEvent(HealthRewardEvent.SedentarySkipped, day1)
+        assertEquals(DailyHealthStats("2026-12-24", 2, 1, 55, 2, 1, 55), afterSedSkip)
+
+        assertEquals(afterSedSkip, repo.applyHealthRewardEvent(HealthRewardEvent.None, day1))
+
+        // 越界值讀取時自動淨化鉗制於 0..100、次數 >= 0
+        dataStore.edit { prefs ->
+            prefs[SettingsRepository.KEY_EYE_HP] = 200
+            prefs[SettingsRepository.KEY_SEDENTARY_HP] = -30
+            prefs[SettingsRepository.KEY_EYE_REMINDED_COUNT] = -5
+            prefs[SettingsRepository.KEY_SEDENTARY_COMPLETED_COUNT] = -1
+        }
+        val sanitized = repo.getHealthStats(day1)
+        assertEquals(100, sanitized.eyeHp)
+        assertEquals(0, sanitized.sedentaryHp)
+        assertEquals(0, sanitized.eyeRemindedCount)
+        assertEquals(0, sanitized.sedentaryCompletedCount)
+
+        // 跨日 00:00 自動歸零至 60/60/0/0；新日套用事件從 60 起算
+        assertEquals(DailyHealthStats.initialFor(day2), repo.getHealthStats(day2))
+        val day2AfterEvent = repo.applyHealthRewardEvent(HealthRewardEvent.EyeCareCompleted, day2)
+        assertEquals(DailyHealthStats("2026-12-25", 1, 1, 70, 0, 0, 60), day2AfterEvent)
     }
 }

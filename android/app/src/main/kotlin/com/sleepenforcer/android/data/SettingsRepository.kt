@@ -26,6 +26,8 @@ import com.sleepenforcer.domain.sync.SyncProtocol
 import com.sleepenforcer.domain.update.SemanticVersion
 import com.sleepenforcer.domain.update.UpdatePolicy
 import com.sleepenforcer.domain.update.UpdateSettings
+import com.sleepenforcer.domain.work.DailyHealthStats
+import com.sleepenforcer.domain.work.HealthRewardEvent
 import com.sleepenforcer.domain.work.WorkGuardSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -33,6 +35,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.IOException
 import java.time.DayOfWeek
+import java.time.LocalDate
 
 private val Context.sleepEnforcerDataStore: DataStore<Preferences> by preferencesDataStore(
     name = SettingsRepository.DATASTORE_NAME
@@ -42,6 +45,13 @@ interface WorkGuardSettingsStore {
     val workGuardSettingsFlow: Flow<WorkGuardSettings>
     suspend fun getWorkGuardSettings(): WorkGuardSettings
     suspend fun saveWorkGuardSettings(settings: WorkGuardSettings): WorkGuardSettings
+}
+
+interface HealthStatsStore {
+    val healthStatsFlow: Flow<DailyHealthStats>
+    suspend fun getHealthStats(today: LocalDate): DailyHealthStats
+    suspend fun applyHealthRewardEvent(event: HealthRewardEvent, today: LocalDate): DailyHealthStats
+    suspend fun saveHealthStats(stats: DailyHealthStats): DailyHealthStats
 }
 
 interface SyncSettingsStore {
@@ -64,7 +74,7 @@ interface SyncSettingsStore {
  */
 class SettingsRepository(
     private val dataStore: DataStore<Preferences>
-) : MuteRecoveryStore, UpdateSettingsStore, WorkGuardSettingsStore, SyncSettingsStore {
+) : MuteRecoveryStore, UpdateSettingsStore, WorkGuardSettingsStore, HealthStatsStore, SyncSettingsStore {
     constructor(context: Context) : this(context.applicationContext.sleepEnforcerDataStore)
 
     val settingsFlow: Flow<SleepSettings> = dataStore.data
@@ -230,6 +240,55 @@ class SettingsRepository(
         return clean
     }
 
+    override val healthStatsFlow: Flow<DailyHealthStats> = dataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs -> mapPreferencesToHealthStats(prefs, LocalDate.now()) }
+
+    override suspend fun getHealthStats(today: LocalDate): DailyHealthStats {
+        val prefs = dataStore.data
+            .catch { exception ->
+                if (exception is IOException) {
+                    emit(emptyPreferences())
+                } else {
+                    throw exception
+                }
+            }
+            .first()
+        return mapPreferencesToHealthStats(prefs, today)
+    }
+
+    override suspend fun applyHealthRewardEvent(
+        event: HealthRewardEvent,
+        today: LocalDate
+    ): DailyHealthStats {
+        var result = DailyHealthStats.initialFor(today)
+        dataStore.edit { prefs ->
+            val current = mapPreferencesToHealthStats(prefs, today)
+            val storedDate = prefs[KEY_HEALTH_STATS_DATE]
+            result = current.applyEvent(event, today)
+            if (event != HealthRewardEvent.None || storedDate != result.dateIso || result != current) {
+                writeHealthStats(prefs, result)
+            }
+        }
+        return result
+    }
+
+    override suspend fun saveHealthStats(stats: DailyHealthStats): DailyHealthStats {
+        val clean = stats.sanitized().let {
+            if (it.dateIso.isBlank()) it.copy(dateIso = LocalDate.now().toString()) else it
+        }
+        dataStore.edit { prefs ->
+            writeHealthStats(prefs, clean)
+        }
+        return clean
+    }
+
     override val syncSettingsFlow: Flow<SyncLocalSettings> = dataStore.data
         .catch { exception ->
             if (exception is IOException) {
@@ -385,6 +444,39 @@ class SettingsRepository(
         prefs[KEY_WORK_STEP_DETECTION_ENABLED] = clean.stepDetectionEnabled
         prefs[KEY_WORK_STEP_THRESHOLD] = clean.stepThreshold
         prefs[KEY_WORK_LOCATION_MOVE_ENABLED] = clean.locationMoveEnabled
+    }
+
+    private fun mapPreferencesToHealthStats(
+        prefs: Preferences,
+        today: LocalDate
+    ): DailyHealthStats {
+        val rawDate = prefs[KEY_HEALTH_STATS_DATE]
+        if (rawDate.isNullOrBlank()) {
+            return DailyHealthStats.initialFor(today)
+        }
+        val raw = DailyHealthStats(
+            dateIso = rawDate.trim(),
+            eyeRemindedCount = prefs[KEY_EYE_REMINDED_COUNT] ?: 0,
+            eyeCompletedCount = prefs[KEY_EYE_COMPLETED_COUNT] ?: 0,
+            eyeHp = prefs[KEY_EYE_HP] ?: DailyHealthStats.INITIAL_HP,
+            sedentaryRemindedCount = prefs[KEY_SEDENTARY_REMINDED_COUNT] ?: 0,
+            sedentaryCompletedCount = prefs[KEY_SEDENTARY_COMPLETED_COUNT] ?: 0,
+            sedentaryHp = prefs[KEY_SEDENTARY_HP] ?: DailyHealthStats.INITIAL_HP
+        )
+        return raw.rolloverIfNewDay(today)
+    }
+
+    private fun writeHealthStats(
+        prefs: MutablePreferences,
+        clean: DailyHealthStats
+    ) {
+        prefs[KEY_HEALTH_STATS_DATE] = clean.dateIso
+        prefs[KEY_EYE_REMINDED_COUNT] = clean.eyeRemindedCount
+        prefs[KEY_EYE_COMPLETED_COUNT] = clean.eyeCompletedCount
+        prefs[KEY_EYE_HP] = clean.eyeHp
+        prefs[KEY_SEDENTARY_REMINDED_COUNT] = clean.sedentaryRemindedCount
+        prefs[KEY_SEDENTARY_COMPLETED_COUNT] = clean.sedentaryCompletedCount
+        prefs[KEY_SEDENTARY_HP] = clean.sedentaryHp
     }
 
     private fun mapPreferencesToSyncSettings(prefs: Preferences): SyncLocalSettings {
@@ -548,6 +640,14 @@ class SettingsRepository(
         internal val KEY_WORK_STEP_DETECTION_ENABLED = booleanPreferencesKey("work_step_detection_enabled")
         internal val KEY_WORK_STEP_THRESHOLD = intPreferencesKey("work_step_threshold")
         internal val KEY_WORK_LOCATION_MOVE_ENABLED = booleanPreferencesKey("work_location_move_enabled")
+
+        internal val KEY_HEALTH_STATS_DATE = stringPreferencesKey("health_stats_date")
+        internal val KEY_EYE_REMINDED_COUNT = intPreferencesKey("eye_reminded_count")
+        internal val KEY_EYE_COMPLETED_COUNT = intPreferencesKey("eye_completed_count")
+        internal val KEY_EYE_HP = intPreferencesKey("eye_hp")
+        internal val KEY_SEDENTARY_REMINDED_COUNT = intPreferencesKey("sedentary_reminded_count")
+        internal val KEY_SEDENTARY_COMPLETED_COUNT = intPreferencesKey("sedentary_completed_count")
+        internal val KEY_SEDENTARY_HP = intPreferencesKey("sedentary_hp")
 
         internal val KEY_SYNC_DEVICE_ID = stringPreferencesKey("sync_device_id")
         internal val KEY_SYNC_DEVICE_NAME = stringPreferencesKey("sync_device_name")

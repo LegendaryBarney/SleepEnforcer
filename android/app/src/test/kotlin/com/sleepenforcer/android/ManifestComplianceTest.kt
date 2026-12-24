@@ -277,7 +277,7 @@ class ManifestComplianceTest {
     }
 
     @Test
-    fun buildGradleLocksApplicationIdVersionCode5AndVersionName130() {
+    fun buildGradleLocksApplicationIdVersionCode6AndVersionName140() {
         val appDir = resolveAppModuleDir()
         val gradleText = File(appDir, "build.gradle.kts").readText()
 
@@ -286,12 +286,12 @@ class ManifestComplianceTest {
             Regex("""applicationId\s*=\s*"com\.sleepenforcer\.android"""").containsMatchIn(gradleText)
         )
         assertTrue(
-            "versionCode must be 5 for android-v1.3.0 in-place upgrade",
-            Regex("""versionCode\s*=\s*5\b""").containsMatchIn(gradleText)
+            "versionCode must be 6 for android-v1.4.0 in-place upgrade",
+            Regex("""versionCode\s*=\s*6\b""").containsMatchIn(gradleText)
         )
         assertTrue(
-            "versionName must be 1.3.0",
-            Regex("""versionName\s*=\s*"1\.3\.0"""").containsMatchIn(gradleText)
+            "versionName must be 1.4.0",
+            Regex("""versionName\s*=\s*"1\.4\.0"""").containsMatchIn(gradleText)
         )
         assertFalse(
             "build.gradle.kts must never include camera-video (RECORD_AUDIO)",

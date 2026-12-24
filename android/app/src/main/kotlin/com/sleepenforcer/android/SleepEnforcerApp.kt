@@ -104,7 +104,7 @@ class SleepEnforcerApp : Application() {
         updateCoordinator = UpdateCoordinator.getInstance(this)
         updateCoordinator.setIsLockedProvider { coordinator.runtimeSnapshot.value.isLocked }
 
-        val currentVersion = SemanticVersion.parse(BuildConfig.VERSION_NAME) ?: SemanticVersion(1, 3, 0)
+        val currentVersion = SemanticVersion.parse(BuildConfig.VERSION_NAME) ?: SemanticVersion(1, 4, 0)
         appScope.launch {
             runCatching { workGuardCoordinator.initialize() }
             runCatching { syncCoordinator.initialize() }

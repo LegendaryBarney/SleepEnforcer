@@ -473,6 +473,9 @@ class SyncCoordinator(
                     is SyncJsonResult.Failure -> return null
                 }
                 val local = syncStore.getSyncSettings()
+                if (local.peerDeviceId.isNotBlank() && parsed.deviceId != local.peerDeviceId) {
+                    return null
+                }
                 val localSleep = callbacks.currentSleepSettings()
                 val localWork = callbacks.currentWorkSettings()
                 val merge = SyncConflictResolver.mergeState(
@@ -664,6 +667,15 @@ class SyncCoordinator(
                                 return
                             }
                         }
+                        if (refreshedLocal.peerDeviceId.isNotBlank() && parsed.deviceId != refreshedLocal.peerDeviceId) {
+                            publishSnapshot(
+                                local = refreshedLocal,
+                                state = SyncConnectionState.Error,
+                                statusMessage = MSG_PEER_DEVICE_MISMATCH,
+                                lastError = "Unexpected deviceId in sync response"
+                            )
+                            return
+                        }
                         val merge = SyncConflictResolver.mergeState(
                             nowMs = nowMsProvider(),
                             localSync = refreshedLocal,
@@ -685,8 +697,8 @@ class SyncCoordinator(
                         if (merge.effectiveAlignedLockEndMs != refreshedLocal.alignedLockEndEpochMs) {
                             callbacks.onAlignedLockEndChanged(merge.effectiveAlignedLockEndMs)
                         }
-                        // 防回音風暴：不回播同內容 SyncDelta；僅於防反悔閘門要求時主動推 LockAlign
-                        if (merge.shouldPushLockAlignEndMs > 0L) {
+                        // 防回音風暴：不回播同內容 SyncDelta；若遠端已於單幀 StateExchange 回報 rejectedNightLockActive 則不再反彈 LockAlign
+                        if (merge.shouldPushLockAlignEndMs > 0L && !parsed.rejectedNightLockActive) {
                             sendLockAlignLocked(
                                 local = merge.updatedSync,
                                 endEpochMs = merge.shouldPushLockAlignEndMs,
@@ -695,9 +707,9 @@ class SyncCoordinator(
                             )
                         }
                         val msg = if (merge.rejectedNightLockActive) {
-                            "夜間鎖定進行中，已延後套用遠端修改"
+                            MSG_NIGHT_LOCK_ALIGNED
                         } else {
-                            "已連線 · 剛才同步"
+                            MSG_SYNCED_JUST_NOW
                         }
                         publishSnapshot(merge.updatedSync, SyncConnectionState.Connected, msg)
                     }
@@ -710,37 +722,65 @@ class SyncCoordinator(
                                 return
                             }
                         }
-                        var updatedSync = refreshedLocal.copy(lastSyncEpochMs = nowMsProvider())
-                        var statusMsg = "已連線 · 剛才同步"
-                        if (ack.rejectedNightLockActive && ack.activeScheduledLockEndMs > nowMsProvider()) {
+                        if (refreshedLocal.peerDeviceId.isNotBlank() && ack.deviceId != refreshedLocal.peerDeviceId) {
+                            publishSnapshot(
+                                local = refreshedLocal,
+                                state = SyncConnectionState.Error,
+                                statusMessage = MSG_PEER_DEVICE_MISMATCH,
+                                lastError = "Unexpected deviceId in legacy SyncAck"
+                            )
+                            return
+                        }
+                        var updatedSync = refreshedLocal
+                        val ackNowMs = nowMsProvider()
+                        if (ack.activeScheduledLockEndMs > ackNowMs) {
                             val align = SyncConflictResolver.applyLockAlign(
-                                nowMs = nowMsProvider(),
-                                localSync = updatedSync,
+                                nowMs = ackNowMs,
+                                localSync = refreshedLocal,
                                 localActiveScheduledLockEndMs = callbacks.activeScheduledLockEndMs(),
                                 payload = LockAlignPayload(
                                     deviceId = ack.deviceId,
                                     activeScheduledLockEndMs = ack.activeScheduledLockEndMs,
                                     reminderMessage = localSleep.reminderMessage,
                                     windowRange = localSleep.formatWindowRange(),
-                                    flags = updatedSync.flags
+                                    flags = refreshedLocal.flags
                                 )
                             )
-                            updatedSync = align.updatedSync
+                            // 嚴格禁止舊版 SyncAck 更新或偽造 lastSyncEpochMs
+                            updatedSync = align.updatedSync.copy(lastSyncEpochMs = refreshedLocal.lastSyncEpochMs)
                             if (align.accepted && align.effectiveAlignedLockEndMs > refreshedLocal.alignedLockEndEpochMs) {
                                 callbacks.onAlignedLockEndChanged(align.effectiveAlignedLockEndMs)
                             }
-                            statusMsg = "電腦夜間鎖定進行中，已對齊結束時間"
                         }
-                        syncStore.saveSyncSettings(updatedSync)
-                        publishSnapshot(updatedSync, SyncConnectionState.Connected, statusMsg)
+                        if (updatedSync != refreshedLocal) {
+                            syncStore.saveSyncSettings(updatedSync)
+                        }
+                        publishSnapshot(updatedSync, SyncConnectionState.Connected, MSG_LEGACY_HOST_UPDATE_HINT)
                     }
 
-                    SyncMsgType.Unpair -> clearLocalPairingState()
+                    SyncMsgType.Unpair -> {
+                        val parsed = when (val decoded = SyncJsonCodec.decodeUnpair(reply.jsonText)) {
+                            is SyncJsonResult.Success -> decoded.value
+                            is SyncJsonResult.Failure -> {
+                                publishSnapshot(refreshedLocal, SyncConnectionState.Error, MSG_UNEXPECTED_SYNC_REPLY, decoded.reason)
+                                return
+                            }
+                        }
+                        if (refreshedLocal.peerDeviceId.isEmpty() || parsed.deviceId == refreshedLocal.peerDeviceId) {
+                            clearLocalPairingState()
+                        } else {
+                            publishSnapshot(refreshedLocal, SyncConnectionState.Error, MSG_PEER_DEVICE_MISMATCH)
+                        }
+                    }
 
                     else -> {
-                        val updatedSync = refreshedLocal.copy(lastSyncEpochMs = nowMsProvider())
-                        syncStore.saveSyncSettings(updatedSync)
-                        publishSnapshot(updatedSync, SyncConnectionState.Connected, "已連線 · 剛才同步")
+                        // 嚴格禁止非預期封包類型更新 lastSyncEpochMs 或顯示同步成功
+                        publishSnapshot(
+                            local = refreshedLocal,
+                            state = SyncConnectionState.Error,
+                            statusMessage = MSG_UNEXPECTED_SYNC_REPLY,
+                            lastError = "Unexpected msgType=${reply.msgType}"
+                        )
                     }
                 }
             }
@@ -1017,6 +1057,11 @@ class SyncCoordinator(
 
     companion object {
         const val MSG_CLOCK_SKEW = "兩端裝置時間差異過大（超過 5 分鐘），請開啟自動對時"
+        const val MSG_SYNCED_JUST_NOW = "已連線 · 剛才同步"
+        const val MSG_NIGHT_LOCK_ALIGNED = "電腦夜間鎖定進行中，已對齊結束時間"
+        const val MSG_LEGACY_HOST_UPDATE_HINT = "已連上舊版電腦（建議更新電腦版至 v2.5.0）"
+        const val MSG_UNEXPECTED_SYNC_REPLY = "收到非預期的同步回應格式"
+        const val MSG_PEER_DEVICE_MISMATCH = "同步回應來源裝置不符，已安全忽略"
         const val FOREGROUND_POLL_INTERVAL_MS = 5_000L
         const val BACKGROUND_WIFI_POLL_INTERVAL_MS = 15_000L
         private const val MAX_ACTIVITY_EVENT_CACHE = 128
