@@ -91,14 +91,29 @@ namespace SleepEnforcer
         private bool _isFirewallHintVisible;
         private bool _tcpBound;
         private bool _udpBound;
+        private DateTime _lastPeerContactUtc = DateTime.MinValue;
+        private bool _hasPendingLocalPush;
+        private Timer _livenessTimer;
         private bool _disposed;
 
         public event Action<AppSettings, SyncMergeResult> RemoteSettingsApplied;
+        public event Action<string, string> LastSyncUtcUpdated;
         public event Action<string, long> RemoteActivityResetReceived;
         public event Action<long, string, string> RemoteLockAlignReceived;
         public event Action RemoteUnpaired;
         public event Action<AppSettings> PairingCompleted;
         public event Action<SyncStatusSnapshot> StatusChanged;
+
+        public bool HasPendingLocalPush
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _hasPendingLocalPush;
+                }
+            }
+        }
 
         public int TcpListenPort
         {
@@ -157,12 +172,18 @@ namespace SleepEnforcer
                 allowLoopbackForTest,
                 bindLoopbackOnly,
                 this);
+
+            _livenessTimer = new Timer(OnLivenessTimerTick, null, Timeout.Infinite, Timeout.Infinite);
         }
 
         public void Start()
         {
             if (_disposed) return;
             _transport.Start();
+            if (_livenessTimer != null)
+            {
+                _livenessTimer.Change(5000, 5000);
+            }
             RaiseStatusChanged();
         }
 
@@ -227,14 +248,13 @@ namespace SleepEnforcer
 
         public void CancelPairingSession()
         {
+            DateTime nowUtc = _utcNowProvider();
             ActivePairingSession old;
             lock (_lock)
             {
                 old = _pairingSession;
                 _pairingSession = null;
-                _state = _settings.SyncPaired && _masterKey != null
-                    ? (_transport.HasActivePeerConnection ? SyncConnectionState.Connected : SyncConnectionState.Searching)
-                    : SyncConnectionState.Unpaired;
+                _state = ComputePairedFallbackStateLocked(nowUtc);
             }
             if (old != null)
             {
@@ -258,9 +278,7 @@ namespace SleepEnforcer
                         _pairingSession = null;
                         if (_state == SyncConnectionState.Pairing)
                         {
-                            _state = _settings.SyncPaired && _masterKey != null
-                                ? SyncConnectionState.Searching
-                                : SyncConnectionState.Unpaired;
+                            _state = ComputePairedFallbackStateLocked(nowUtc);
                         }
                     }
                     else
@@ -276,29 +294,40 @@ namespace SleepEnforcer
             return info;
         }
 
+        public void EvaluateLiveness()
+        {
+            bool transitioned = false;
+            DateTime nowUtc = _utcNowProvider();
+            lock (_lock)
+            {
+                transitioned = EvaluateLivenessLocked(nowUtc);
+            }
+            if (transitioned)
+            {
+                RaiseStatusChanged();
+            }
+        }
+
         public SyncStatusSnapshot GetStatusSnapshot()
         {
             PairingSessionInfo pairing = GetActivePairingSession();
+            DateTime nowUtc = _utcNowProvider();
+            SyncStatusSnapshot snapshot;
+            bool transitioned = false;
             lock (_lock)
             {
-                string localIp = _bindLoopbackOnly ? "127.0.0.1" : SyncPlatformHelper.GetPrimaryLocalIpv4(_allowLoopbackForTest);
-                bool firewallHint = !_udpBound || (!_tcpBound)
-                    || (_settings.SyncPaired && _state == SyncConnectionState.Searching && !_transport.HasActivePeerConnection);
-
-                return new SyncStatusSnapshot(
-                    _state,
-                    _settings.SyncPaired && _masterKey != null,
-                    _settings.SyncPeerDeviceId,
-                    _settings.SyncPeerDeviceName,
-                    _settings.SyncPeerLastIp,
-                    localIp,
-                    TcpListenPort > 0 ? TcpListenPort : _settings.SyncListenPort,
-                    _settings.LastSyncUtc,
-                    _lastErrorMessage,
-                    _isTimeSkewError,
-                    firewallHint || _isFirewallHintVisible,
-                    pairing);
+                transitioned = EvaluateLivenessLocked(nowUtc);
+                snapshot = BuildStatusSnapshotLocked(nowUtc, pairing);
             }
+            if (transitioned)
+            {
+                Action<SyncStatusSnapshot> handler = StatusChanged;
+                if (handler != null)
+                {
+                    try { handler(snapshot); } catch { }
+                }
+            }
+            return snapshot;
         }
 
         public bool NotifyLocalSettingsChanged(AppSettings settings)
@@ -318,6 +347,7 @@ namespace SleepEnforcer
                 {
                     return false;
                 }
+                _hasPendingLocalPush = true;
                 encKey = (byte[])_encKey.Clone();
                 macKey = (byte[])_macKey.Clone();
             }
@@ -333,7 +363,15 @@ namespace SleepEnforcer
                 macKey,
                 json);
 
-            return _transport.TryPushToActivePeer(frame);
+            bool pushed = _transport.TryPushToActivePeer(frame);
+            if (pushed)
+            {
+                lock (_lock)
+                {
+                    _hasPendingLocalPush = false;
+                }
+            }
+            return pushed;
         }
 
         public bool NotifyLocalActivityReset(string reason)
@@ -533,7 +571,18 @@ namespace SleepEnforcer
 
         bool ISyncTransportHost.IsCurrentlyConnectedToPeer()
         {
-            return _transport != null && _transport.HasActivePeerConnection;
+            if (_transport != null && _transport.HasActivePeerConnection)
+            {
+                return true;
+            }
+            DateTime nowUtc = _utcNowProvider();
+            lock (_lock)
+            {
+                return _settings.SyncPaired
+                    && _masterKey != null
+                    && _state == SyncConnectionState.Connected
+                    && IsPeerRecentlyAliveLocked(nowUtc);
+            }
         }
 
         void ISyncTransportHost.OnTransportBindState(bool tcpBound, bool udpBound, int actualTcpPort, int actualUdpPort)
@@ -759,6 +808,7 @@ namespace SleepEnforcer
                 _settings.Sanitize();
 
                 _state = SyncConnectionState.Connected;
+                _lastPeerContactUtc = SyncPlatformHelper.FromEpochMs(verifyNowMs);
                 _lastErrorMessage = "";
                 _isTimeSkewError = false;
                 _isFirewallHintVisible = false;
@@ -792,6 +842,12 @@ namespace SleepEnforcer
                 return;
             }
 
+            lock (_lock)
+            {
+                _lastPeerContactUtc = _utcNowProvider();
+                _state = SyncConnectionState.Connected;
+            }
+
             _transport.SetActivePeerConnection(connection);
             Action<AppSettings> pairedHandler = PairingCompleted;
             if (pairedHandler != null)
@@ -800,7 +856,7 @@ namespace SleepEnforcer
             }
             RaiseStatusChanged();
 
-            // Immediately send initial StateExchange encrypted with permanent masterKey.
+            // Optionally push initial StateExchange encrypted with permanent masterKey (compat with C# clients).
             try
             {
                 long nowMs = SyncPlatformHelper.ToEpochMs(_utcNowProvider());
@@ -824,11 +880,12 @@ namespace SleepEnforcer
 
             // Continue listening for authenticated SES1 frames on this socket.
             connection.SetReadTimeout(SyncConstants.PersistentIdleTimeoutMs);
-            ReadAuthenticatedLoop(connection, null, true, true);
+            ReadAuthenticatedLoop(connection, null, true);
         }
 
         private void RecordPairingFailure(ActivePairingSession session)
         {
+            DateTime nowUtc = _utcNowProvider();
             ActivePairingSession toDispose = null;
             lock (_lock)
             {
@@ -843,9 +900,7 @@ namespace SleepEnforcer
                     _pairingSession = null;
                     toDispose = session;
                     _lastErrorMessage = "配對碼錯誤次數過多（已達 5 次上限），請重新產生配對碼";
-                    _state = _settings.SyncPaired && _masterKey != null
-                        ? SyncConnectionState.Searching
-                        : SyncConnectionState.Unpaired;
+                    _state = ComputePairedFallbackStateLocked(nowUtc);
                 }
             }
             if (toDispose != null)
@@ -866,10 +921,10 @@ namespace SleepEnforcer
             Buffer.BlockCopy(magic4, 0, firstHeader, 0, 4);
             Buffer.BlockCopy(restHeader, 0, firstHeader, 4, restHeader.Length);
 
-            ReadAuthenticatedLoop(connection, firstHeader, false, false);
+            ReadAuthenticatedLoop(connection, firstHeader, false);
         }
 
-        private void ReadAuthenticatedLoop(SyncPeerConnection connection, byte[] firstHeader, bool alreadyRegistered, bool sentStateExchangeOnConn)
+        private void ReadAuthenticatedLoop(SyncPeerConnection connection, byte[] firstHeader, bool alreadyRegistered)
         {
             byte[] pendingHeader = firstHeader;
             bool registered = alreadyRegistered;
@@ -944,23 +999,34 @@ namespace SleepEnforcer
                     continue;
                 }
 
+                bool shouldRaiseStatus = false;
                 if (!registered)
                 {
                     registered = true;
                     _transport.SetActivePeerConnection(connection);
                     connection.SetReadTimeout(SyncConstants.PersistentIdleTimeoutMs);
-                    lock (_lock)
+                    shouldRaiseStatus = true;
+                }
+                DateTime contactUtc = SyncPlatformHelper.FromEpochMs(nowMs);
+                lock (_lock)
+                {
+                    _lastPeerContactUtc = contactUtc;
+                    if (_state != SyncConnectionState.Connected)
                     {
-                        _settings.SyncPeerLastIp = connection.RemoteIp.ToString();
-                        _state = SyncConnectionState.Connected;
-                        _lastErrorMessage = "";
-                        _isTimeSkewError = false;
-                        _isFirewallHintVisible = false;
+                        shouldRaiseStatus = true;
                     }
+                    _settings.SyncPeerLastIp = connection.RemoteIp.ToString();
+                    _state = SyncConnectionState.Connected;
+                    _lastErrorMessage = "";
+                    _isTimeSkewError = false;
+                    _isFirewallHintVisible = false;
+                }
+                if (shouldRaiseStatus)
+                {
                     RaiseStatusChanged();
                 }
 
-                if (!DispatchAuthenticatedMessage(connection, msgType, json, encKey, macKey, nowMs, ref sentStateExchangeOnConn))
+                if (!DispatchAuthenticatedMessage(connection, msgType, json, encKey, macKey, nowMs))
                 {
                     break;
                 }
@@ -968,15 +1034,9 @@ namespace SleepEnforcer
 
             if (registered)
             {
+                // Short-lived peer sockets close right after reading a response;
+                // never flip _state to Offline on EOF. Liveness uses the 45s contact window.
                 _transport.ClearActivePeerConnectionIfSame(connection);
-                lock (_lock)
-                {
-                    if (_settings.SyncPaired && _masterKey != null && !_transport.HasActivePeerConnection && _state == SyncConnectionState.Connected)
-                    {
-                        _state = SyncConnectionState.Offline;
-                    }
-                }
-                RaiseStatusChanged();
             }
         }
 
@@ -986,8 +1046,7 @@ namespace SleepEnforcer
             string json,
             byte[] encKey,
             byte[] macKey,
-            long nowMs,
-            ref bool sentStateExchangeOnConn)
+            long nowMs)
         {
             switch (msgType)
             {
@@ -1003,6 +1062,7 @@ namespace SleepEnforcer
                         AppSettings updated;
                         SyncMergeResult merge;
                         long activeEndMs = SafeGetActiveScheduledLockEndMs();
+                        DateTime contactUtc = SyncPlatformHelper.FromEpochMs(nowMs);
                         lock (_lock)
                         {
                             if (!string.IsNullOrEmpty(_settings.SyncPeerDeviceId)
@@ -1010,69 +1070,49 @@ namespace SleepEnforcer
                             {
                                 return true;
                             }
+                            _lastPeerContactUtc = contactUtc;
+                            _state = SyncConnectionState.Connected;
+                            _lastErrorMessage = "";
+                            _isTimeSkewError = false;
+                            _isFirewallHintVisible = false;
                             merge = SyncConflictResolver.ApplyRemoteState(_settings, incoming, nowMs, activeEndMs, true, _timeZone);
                             updated = _settings.Clone();
                         }
 
-                        SyncAckPayload ack = new SyncAckPayload
-                        {
-                            DeviceId = updated.DeviceId,
-                            AcceptedCategories = merge.AcceptedCategories,
-                            RejectedNightLockActive = merge.RejectedNightLockActive,
-                            ActiveScheduledLockEndMs = merge.NightLockAlignEndMsToSend > 0L
-                                ? merge.NightLockAlignEndMsToSend
-                                : (activeEndMs > nowMs ? activeEndMs : 0L)
-                        };
-                        connection.TryWriteFrame(SyncCrypto.BuildSes1Packet(
-                            SyncMsgType.SyncAck,
+                        long replyAlignEndMs = merge.NightLockAlignEndMsToSend > nowMs
+                            ? Math.Min(merge.NightLockAlignEndMsToSend, nowMs + SyncConstants.MaxLockAlignMs)
+                            : (activeEndMs > nowMs ? Math.Min(activeEndMs, nowMs + SyncConstants.MaxLockAlignMs) : 0L);
+
+                        StateExchangePayload hostState = SyncConflictResolver.BuildStateExchangePayload(
+                            updated,
+                            nowMs,
+                            replyAlignEndMs,
+                            merge.RejectedNightLockActive);
+                        bool wroteReply = connection.TryWriteFrame(SyncCrypto.BuildSes1Packet(
+                            SyncMsgType.StateExchange,
                             nowMs,
                             SyncCrypto.GenerateRandomBytes(16),
                             SyncCrypto.GenerateRandomBytes(16),
                             encKey,
                             macKey,
-                            SyncProtocol.SerializeSyncAck(ack)));
-
-                        if (merge.NightLockAlignEndMsToSend > nowMs)
+                            SyncProtocol.SerializeStateExchange(hostState)));
+                        if (wroteReply)
                         {
-                            LockAlignPayload align = new LockAlignPayload
+                            lock (_lock)
                             {
-                                DeviceId = updated.DeviceId,
-                                ActiveScheduledLockEndMs = Math.Min(merge.NightLockAlignEndMsToSend, nowMs + SyncConstants.MaxLockAlignMs),
-                                ReminderMessage = updated.ReminderMessage,
-                                WindowRange = updated.FormatWindowRange(),
-                                Flags = SyncCategoryFlags.FromSettings(updated)
-                            };
-                            connection.TryWriteFrame(SyncCrypto.BuildSes1Packet(
-                                SyncMsgType.LockAlign,
-                                nowMs,
-                                SyncCrypto.GenerateRandomBytes(16),
-                                SyncCrypto.GenerateRandomBytes(16),
-                                encKey,
-                                macKey,
-                                SyncProtocol.SerializeLockAlign(align)));
-                        }
-
-                        if (msgType == SyncMsgType.StateExchange && !sentStateExchangeOnConn)
-                        {
-                            sentStateExchangeOnConn = true;
-                            StateExchangePayload hostState = SyncConflictResolver.BuildStateExchangePayload(
-                                updated,
-                                nowMs,
-                                activeEndMs);
-                            connection.TryWriteFrame(SyncCrypto.BuildSes1Packet(
-                                SyncMsgType.StateExchange,
-                                nowMs,
-                                SyncCrypto.GenerateRandomBytes(16),
-                                SyncCrypto.GenerateRandomBytes(16),
-                                encKey,
-                                macKey,
-                                SyncProtocol.SerializeStateExchange(hostState)));
+                                _hasPendingLocalPush = false;
+                            }
                         }
 
                         if (merge.SettingsChanged)
                         {
                             Action<AppSettings, SyncMergeResult> applied = RemoteSettingsApplied;
                             if (applied != null) applied(updated, merge);
+                        }
+                        else
+                        {
+                            Action<string, string> lastSyncHandler = LastSyncUtcUpdated;
+                            if (lastSyncHandler != null) lastSyncHandler(updated.LastSyncUtc, updated.SyncPeerLastIp);
                         }
                         if (merge.EffectiveAlignedLockEndMs > nowMs)
                         {
@@ -1241,6 +1281,8 @@ namespace SleepEnforcer
                 _replayCache.Clear();
                 _seenActivityEventIds.Clear();
                 _activityEventQueue.Clear();
+                _lastPeerContactUtc = DateTime.MinValue;
+                _hasPendingLocalPush = false;
                 _state = SyncConnectionState.Unpaired;
                 _lastErrorMessage = "";
                 _isTimeSkewError = false;
@@ -1299,6 +1341,78 @@ namespace SleepEnforcer
             }
         }
 
+        private bool IsPeerRecentlyAliveLocked(DateTime nowUtc)
+        {
+            if (_lastPeerContactUtc == DateTime.MinValue)
+            {
+                return false;
+            }
+            return (nowUtc - _lastPeerContactUtc).TotalMilliseconds <= SyncConstants.PeerLivenessTimeoutMs;
+        }
+
+        private SyncConnectionState ComputePairedFallbackStateLocked(DateTime nowUtc)
+        {
+            if (!_settings.SyncPaired || _masterKey == null)
+            {
+                return SyncConnectionState.Unpaired;
+            }
+            if (IsPeerRecentlyAliveLocked(nowUtc))
+            {
+                return SyncConnectionState.Connected;
+            }
+            return _lastPeerContactUtc == DateTime.MinValue
+                ? SyncConnectionState.Searching
+                : SyncConnectionState.Offline;
+        }
+
+        private bool EvaluateLivenessLocked(DateTime nowUtc)
+        {
+            if (!_disposed && _settings.SyncPaired && _masterKey != null && _state == SyncConnectionState.Connected)
+            {
+                if (!IsPeerRecentlyAliveLocked(nowUtc))
+                {
+                    _state = SyncConnectionState.Offline;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private SyncStatusSnapshot BuildStatusSnapshotLocked(DateTime nowUtc, PairingSessionInfo pairing)
+        {
+            string localIp = _bindLoopbackOnly ? "127.0.0.1" : SyncPlatformHelper.GetPrimaryLocalIpv4(_allowLoopbackForTest);
+            bool timedOutAfterPairing = _settings.SyncPaired && _masterKey != null
+                && (_state == SyncConnectionState.Offline
+                    || (_state == SyncConnectionState.Searching && _lastPeerContactUtc != DateTime.MinValue && !IsPeerRecentlyAliveLocked(nowUtc)));
+            bool firewallHint = !_udpBound || !_tcpBound || timedOutAfterPairing;
+
+            return new SyncStatusSnapshot(
+                _state,
+                _settings.SyncPaired && _masterKey != null,
+                _settings.SyncPeerDeviceId,
+                _settings.SyncPeerDeviceName,
+                _settings.SyncPeerLastIp,
+                localIp,
+                TcpListenPort > 0 ? TcpListenPort : _settings.SyncListenPort,
+                _settings.LastSyncUtc,
+                _lastErrorMessage,
+                _isTimeSkewError,
+                firewallHint || _isFirewallHintVisible,
+                pairing);
+        }
+
+        private void OnLivenessTimerTick(object state)
+        {
+            if (_disposed) return;
+            try
+            {
+                EvaluateLiveness();
+            }
+            catch
+            {
+            }
+        }
+
         private void RaiseStatusChanged()
         {
             Action<SyncStatusSnapshot> handler = StatusChanged;
@@ -1312,6 +1426,13 @@ namespace SleepEnforcer
         {
             if (_disposed) return;
             _disposed = true;
+            Timer timer = _livenessTimer;
+            _livenessTimer = null;
+            if (timer != null)
+            {
+                try { timer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+                try { timer.Dispose(); } catch { }
+            }
             ActivePairingSession session;
             lock (_lock)
             {

@@ -9,6 +9,15 @@ namespace SleepEnforcer
             long nowUtcMs,
             long activeScheduledLockEndMs)
         {
+            return BuildStateExchangePayload(settings, nowUtcMs, activeScheduledLockEndMs, false);
+        }
+
+        public static StateExchangePayload BuildStateExchangePayload(
+            AppSettings settings,
+            long nowUtcMs,
+            long activeScheduledLockEndMs,
+            bool rejectedNightLockActive)
+        {
             if (settings == null)
             {
                 throw new ArgumentNullException("settings");
@@ -22,7 +31,8 @@ namespace SleepEnforcer
                 DeviceName = s.DeviceName,
                 SentAtMs = nowUtcMs,
                 Flags = flags,
-                ActiveScheduledLockEndMs = activeScheduledLockEndMs > nowUtcMs ? activeScheduledLockEndMs : 0L
+                ActiveScheduledLockEndMs = activeScheduledLockEndMs > nowUtcMs ? activeScheduledLockEndMs : 0L,
+                RejectedNightLockActive = rejectedNightLockActive
             };
 
             if (flags.Night)
@@ -60,11 +70,11 @@ namespace SleepEnforcer
                     UpdatedAtMs = AppSettings.ParseIsoUtcToEpochMsOrZero(s.WorkGuardUpdatedAtUtc),
                     SourceDeviceId = s.WorkGuardSourceDeviceId,
                     Enabled = s.SedentaryGuardEnabled,
-                    WorkStartHour = s.WorkStartHour,
-                    WorkStartMinute = s.WorkStartMinute,
-                    WorkEndHour = s.WorkEndHour,
-                    WorkEndMinute = s.WorkEndMinute,
-                    WorkDaysMask = AppSettings.DaysArrayToMask(s.WorkEnabledDays),
+                    WorkStartHour = AppSettings.DefaultWorkStartHour,
+                    WorkStartMinute = AppSettings.DefaultWorkStartMinute,
+                    WorkEndHour = AppSettings.DefaultWorkEndHour,
+                    WorkEndMinute = AppSettings.DefaultWorkEndMinute,
+                    WorkDaysMask = 62,
                     EyeIntervalMinutes = s.EyeCareIntervalMinutes,
                     EyeDurationSeconds = s.EyeCareDurationSeconds,
                     SedentaryMultiplier = s.SedentaryMultiplier,
@@ -169,9 +179,17 @@ namespace SleepEnforcer
                         settingsChanged = true;
                     }
                 }
-                else if (effectiveActiveLockEnd > nowUtcMs && IsNightScheduleDowngradeDuringLock(remote.NightSchedule, nowUtcMs, effectiveActiveLockEnd, tz))
+                else
                 {
-                    alignToSend = effectiveActiveLockEnd;
+                    if (localIsWindowsHost && localNightMs <= 0L && remote.NightSchedule.UpdatedAtMs <= 0L && nowUtcMs > 0L)
+                    {
+                        local.MarkNightScheduleModified(nowUtcMs);
+                        settingsChanged = true;
+                    }
+                    if (effectiveActiveLockEnd > nowUtcMs && IsNightScheduleDowngradeDuringLock(remote.NightSchedule, nowUtcMs, effectiveActiveLockEnd, tz))
+                    {
+                        alignToSend = effectiveActiveLockEnd;
+                    }
                 }
             }
 
@@ -214,9 +232,14 @@ namespace SleepEnforcer
                     result.AcceptedCategories.Add("audio");
                     settingsChanged = true;
                 }
+                else if (localIsWindowsHost && localAudioMs <= 0L && remote.AudioPrefs.UpdatedAtMs <= 0L && nowUtcMs > 0L)
+                {
+                    local.MarkAudioPrefsModified(nowUtcMs);
+                    settingsChanged = true;
+                }
             }
 
-            // 3. Work guard category
+            // 3. Work guard category (legacy work-window fields are no longer synchronized or applied)
             if (effectiveFlags.Work && remote.WorkGuard != null)
             {
                 long localWorkMs = AppSettings.ParseIsoUtcToEpochMsOrZero(local.WorkGuardUpdatedAtUtc);
@@ -228,11 +251,6 @@ namespace SleepEnforcer
                     localIsWindowsHost))
                 {
                     local.SedentaryGuardEnabled = remote.WorkGuard.Enabled;
-                    local.WorkStartHour = Clamp(remote.WorkGuard.WorkStartHour, 0, 23);
-                    local.WorkStartMinute = Clamp(remote.WorkGuard.WorkStartMinute, 0, 59);
-                    local.WorkEndHour = Clamp(remote.WorkGuard.WorkEndHour, 0, 23);
-                    local.WorkEndMinute = Clamp(remote.WorkGuard.WorkEndMinute, 0, 59);
-                    local.WorkEnabledDays = AppSettings.MaskToDaysArray(remote.WorkGuard.WorkDaysMask);
                     local.EyeCareIntervalMinutes = Clamp(remote.WorkGuard.EyeIntervalMinutes, AppSettings.MinEyeCareIntervalMinutes, AppSettings.MaxEyeCareIntervalMinutes);
                     local.EyeCareDurationSeconds = Clamp(remote.WorkGuard.EyeDurationSeconds, AppSettings.MinEyeCareDurationSeconds, AppSettings.MaxEyeCareDurationSeconds);
                     local.SedentaryMultiplier = Clamp(remote.WorkGuard.SedentaryMultiplier, AppSettings.MinSedentaryMultiplier, AppSettings.MaxSedentaryMultiplier);
@@ -240,6 +258,11 @@ namespace SleepEnforcer
                     local.WorkGuardUpdatedAtUtc = AppSettings.FormatEpochMsToIsoUtcOrEmpty(remote.WorkGuard.UpdatedAtMs);
                     local.WorkGuardSourceDeviceId = (remote.WorkGuard.SourceDeviceId ?? "").Trim().ToLowerInvariant();
                     result.AcceptedCategories.Add("work");
+                    settingsChanged = true;
+                }
+                else if (localIsWindowsHost && localWorkMs <= 0L && remote.WorkGuard.UpdatedAtMs <= 0L && nowUtcMs > 0L)
+                {
+                    local.MarkWorkGuardModified(nowUtcMs);
                     settingsChanged = true;
                 }
             }

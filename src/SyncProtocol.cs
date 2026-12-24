@@ -322,6 +322,10 @@ namespace SleepEnforcer
             AppendFlags(sb, p.Flags ?? new SyncCategoryFlags());
             sb.Append(",\"activeScheduledLockEndMs\":");
             sb.Append(p.ActiveScheduledLockEndMs.ToString(CultureInfo.InvariantCulture));
+            if (p.RejectedNightLockActive)
+            {
+                sb.Append(",\"rejectedNightLockActive\":true");
+            }
 
             if (p.NightSchedule != null)
             {
@@ -351,15 +355,14 @@ namespace SleepEnforcer
                 sb.Append(",\"enabled\":");
                 sb.Append(p.WorkGuard.Enabled ? "true" : "false");
                 sb.Append(",\"workStartHour\":");
-                sb.Append(p.WorkGuard.WorkStartHour.ToString(CultureInfo.InvariantCulture));
+                sb.Append(AppSettings.DefaultWorkStartHour.ToString(CultureInfo.InvariantCulture));
                 sb.Append(",\"workStartMinute\":");
-                sb.Append(p.WorkGuard.WorkStartMinute.ToString(CultureInfo.InvariantCulture));
+                sb.Append(AppSettings.DefaultWorkStartMinute.ToString(CultureInfo.InvariantCulture));
                 sb.Append(",\"workEndHour\":");
-                sb.Append(p.WorkGuard.WorkEndHour.ToString(CultureInfo.InvariantCulture));
+                sb.Append(AppSettings.DefaultWorkEndHour.ToString(CultureInfo.InvariantCulture));
                 sb.Append(",\"workEndMinute\":");
-                sb.Append(p.WorkGuard.WorkEndMinute.ToString(CultureInfo.InvariantCulture));
-                sb.Append(",\"workDaysMask\":");
-                sb.Append(p.WorkGuard.WorkDaysMask.ToString(CultureInfo.InvariantCulture));
+                sb.Append(AppSettings.DefaultWorkEndMinute.ToString(CultureInfo.InvariantCulture));
+                sb.Append(",\"workDaysMask\":62");
                 sb.Append(",\"eyeIntervalMinutes\":");
                 sb.Append(p.WorkGuard.EyeIntervalMinutes.ToString(CultureInfo.InvariantCulture));
                 sb.Append(",\"eyeDurationSeconds\":");
@@ -392,6 +395,9 @@ namespace SleepEnforcer
             if (!TryGetFlags(root, "flags", out flags)) return false;
             if (!TryGetRequiredInt64(root, "activeScheduledLockEndMs", out activeLockEndMs)) return false;
 
+            bool rejectedNightLockActive;
+            if (!TryGetOptionalBool(root, "rejectedNightLockActive", false, out rejectedNightLockActive)) return false;
+
             NightScheduleSyncData night = null;
             JsonValue nightNode;
             if (root.ObjectValue.TryGetValue("nightSchedule", out nightNode) && nightNode.Kind != JsonKind.Null)
@@ -420,6 +426,7 @@ namespace SleepEnforcer
                 SentAtMs = sentAtMs,
                 Flags = flags,
                 ActiveScheduledLockEndMs = activeLockEndMs,
+                RejectedNightLockActive = rejectedNightLockActive,
                 NightSchedule = night,
                 AudioPrefs = audio,
                 WorkGuard = work
@@ -752,24 +759,18 @@ namespace SleepEnforcer
             long updatedAtMs;
             string sourceId;
             bool enabled;
-            long wsH;
-            long wsM;
-            long weH;
-            long weM;
-            long mask;
             long eyeInt;
             long eyeDur;
             long mult;
             long breakMin;
-
             if (!TryGetRequiredInt64(node, "updatedAtMs", out updatedAtMs)) return false;
             if (!TryGetOptionalString(node, "sourceDeviceId", out sourceId)) return false;
             if (!TryGetRequiredBool(node, "enabled", out enabled)) return false;
-            if (!TryGetRequiredInt64(node, "workStartHour", out wsH) || wsH < 0 || wsH > 23) return false;
-            if (!TryGetRequiredInt64(node, "workStartMinute", out wsM) || wsM < 0 || wsM > 59) return false;
-            if (!TryGetRequiredInt64(node, "workEndHour", out weH) || weH < 0 || weH > 23) return false;
-            if (!TryGetRequiredInt64(node, "workEndMinute", out weM) || weM < 0 || weM > 59) return false;
-            if (!TryGetRequiredInt64(node, "workDaysMask", out mask) || mask < 0 || mask > 127) return false;
+            if (!TryIgnoreOptionalLegacyInt64(node, "workStartHour")) return false;
+            if (!TryIgnoreOptionalLegacyInt64(node, "workStartMinute")) return false;
+            if (!TryIgnoreOptionalLegacyInt64(node, "workEndHour")) return false;
+            if (!TryIgnoreOptionalLegacyInt64(node, "workEndMinute")) return false;
+            if (!TryIgnoreOptionalLegacyInt64(node, "workDaysMask")) return false;
             if (!TryGetRequiredInt64(node, "eyeIntervalMinutes", out eyeInt)) return false;
             if (!TryGetRequiredInt64(node, "eyeDurationSeconds", out eyeDur)) return false;
             if (!TryGetRequiredInt64(node, "sedentaryMultiplier", out mult)) return false;
@@ -780,11 +781,11 @@ namespace SleepEnforcer
                 UpdatedAtMs = updatedAtMs < 0L ? 0L : updatedAtMs,
                 SourceDeviceId = (sourceId ?? "").Trim().ToLowerInvariant(),
                 Enabled = enabled,
-                WorkStartHour = (int)wsH,
-                WorkStartMinute = (int)wsM,
-                WorkEndHour = (int)weH,
-                WorkEndMinute = (int)weM,
-                WorkDaysMask = (int)mask,
+                WorkStartHour = AppSettings.DefaultWorkStartHour,
+                WorkStartMinute = AppSettings.DefaultWorkStartMinute,
+                WorkEndHour = AppSettings.DefaultWorkEndHour,
+                WorkEndMinute = AppSettings.DefaultWorkEndMinute,
+                WorkDaysMask = 62,
                 EyeIntervalMinutes = ClampToRange(eyeInt, AppSettings.MinEyeCareIntervalMinutes, AppSettings.MaxEyeCareIntervalMinutes),
                 EyeDurationSeconds = ClampToRange(eyeDur, AppSettings.MinEyeCareDurationSeconds, AppSettings.MaxEyeCareDurationSeconds),
                 SedentaryMultiplier = ClampToRange(mult, AppSettings.MinSedentaryMultiplier, AppSettings.MaxSedentaryMultiplier),
@@ -830,6 +831,32 @@ namespace SleepEnforcer
             }
             value = node.BoolValue;
             return true;
+        }
+
+        private static bool TryGetOptionalBool(JsonValue obj, string key, bool defaultValue, out bool value)
+        {
+            value = defaultValue;
+            JsonValue node;
+            if (!obj.ObjectValue.TryGetValue(key, out node) || node.Kind == JsonKind.Null)
+            {
+                return true;
+            }
+            if (node.Kind != JsonKind.Bool)
+            {
+                return false;
+            }
+            value = node.BoolValue;
+            return true;
+        }
+
+        private static bool TryIgnoreOptionalLegacyInt64(JsonValue obj, string key)
+        {
+            JsonValue node;
+            if (!obj.ObjectValue.TryGetValue(key, out node) || node.Kind == JsonKind.Null)
+            {
+                return true;
+            }
+            return node.Kind == JsonKind.Integer;
         }
 
         private static bool TryGetRequiredInt64(JsonValue obj, string key, out long value)

@@ -61,6 +61,14 @@ namespace SleepEnforcer
         public const int MaxDeviceNameLength = 24;
         public const int MaxDeferredNightJsonLength = 8192;
 
+        public const int DefaultHealthHp = 60;
+        public const int MinHealthHp = 0;
+        public const int MaxHealthHp = 100;
+        public const int EyeCareCompleteHpDelta = 10;
+        public const int EyeCareSkipHpDelta = -15;
+        public const int SedentaryCompleteHpDelta = 15;
+        public const int SedentarySkipHpDelta = -20;
+
         [DataMember]
         public bool ScheduleEnabled { get; set; }
 
@@ -224,6 +232,36 @@ namespace SleepEnforcer
         [DataMember]
         public string DeferredNightSourceDeviceId { get; set; }
 
+        [DataMember]
+        public string HealthStatsDate { get; set; }
+
+        [DataMember]
+        public int EyeRemindedCount { get; set; }
+
+        [DataMember]
+        public int EyeCompletedCount { get; set; }
+
+        [DataMember]
+        public int EyeHp { get; set; }
+
+        [DataMember]
+        public int SedentaryRemindedCount { get; set; }
+
+        [DataMember]
+        public int SedentaryCompletedCount { get; set; }
+
+        [DataMember]
+        public int SedentaryHp { get; set; }
+
+        [DataMember]
+        public bool HasCustomEyeCareBannerPos { get; set; }
+
+        [DataMember]
+        public int EyeCareBannerX { get; set; }
+
+        [DataMember]
+        public int EyeCareBannerY { get; set; }
+
         public AppSettings()
         {
             ApplyDefaults();
@@ -291,6 +329,18 @@ namespace SleepEnforcer
             DeferredNightScheduleJson = "";
             DeferredNightUpdatedAtUtc = "";
             DeferredNightSourceDeviceId = "";
+
+            HealthStatsDate = "";
+            EyeRemindedCount = 0;
+            EyeCompletedCount = 0;
+            EyeHp = DefaultHealthHp;
+            SedentaryRemindedCount = 0;
+            SedentaryCompletedCount = 0;
+            SedentaryHp = DefaultHealthHp;
+
+            HasCustomEyeCareBannerPos = false;
+            EyeCareBannerX = 0;
+            EyeCareBannerY = 0;
         }
 
         private static string GetDefaultDeviceName()
@@ -582,6 +632,18 @@ namespace SleepEnforcer
             copy.DeferredNightUpdatedAtUtc = DeferredNightUpdatedAtUtc;
             copy.DeferredNightSourceDeviceId = DeferredNightSourceDeviceId;
 
+            copy.HealthStatsDate = HealthStatsDate;
+            copy.EyeRemindedCount = EyeRemindedCount;
+            copy.EyeCompletedCount = EyeCompletedCount;
+            copy.EyeHp = EyeHp;
+            copy.SedentaryRemindedCount = SedentaryRemindedCount;
+            copy.SedentaryCompletedCount = SedentaryCompletedCount;
+            copy.SedentaryHp = SedentaryHp;
+
+            copy.HasCustomEyeCareBannerPos = HasCustomEyeCareBannerPos;
+            copy.EyeCareBannerX = EyeCareBannerX;
+            copy.EyeCareBannerY = EyeCareBannerY;
+
             return copy.Sanitize();
         }
 
@@ -724,6 +786,32 @@ namespace SleepEnforcer
                 }
             }
 
+            if (string.IsNullOrWhiteSpace(HealthStatsDate))
+            {
+                HealthStatsDate = "";
+            }
+            else
+            {
+                string trimmedDate = HealthStatsDate.Trim();
+                DateTime unusedDate;
+                if (trimmedDate.Length == 10
+                    && DateTime.TryParseExact(trimmedDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out unusedDate))
+                {
+                    HealthStatsDate = trimmedDate;
+                }
+                else
+                {
+                    HealthStatsDate = "";
+                }
+            }
+
+            if (EyeRemindedCount < 0) EyeRemindedCount = 0;
+            if (EyeCompletedCount < 0) EyeCompletedCount = 0;
+            EyeHp = ClampInt(EyeHp, MinHealthHp, MaxHealthHp);
+            if (SedentaryRemindedCount < 0) SedentaryRemindedCount = 0;
+            if (SedentaryCompletedCount < 0) SedentaryCompletedCount = 0;
+            SedentaryHp = ClampInt(SedentaryHp, MinHealthHp, MaxHealthHp);
+
             return this;
         }
 
@@ -864,6 +952,165 @@ namespace SleepEnforcer
             {
                 return false;
             }
+        }
+    }
+
+    public enum HealthRewardEvent
+    {
+        None = 0,
+        EyeCareCompleted = 1,
+        EyeCareSkipped = 2,
+        SedentaryCompleted = 3,
+        SedentarySkipped = 4
+    }
+
+    public enum HealthHpTier
+    {
+        Low = 0,
+        Mid = 1,
+        Good = 2,
+        Great = 3,
+        Perfect = 4
+    }
+
+    public sealed class HealthTierInfo
+    {
+        public HealthHpTier Tier { get; private set; }
+        public string ColorHex { get; private set; }
+        public string GradientEndHex { get; private set; }
+        public string Message { get; private set; }
+
+        public HealthTierInfo(HealthHpTier tier, string colorHex, string gradientEndHex, string message)
+        {
+            Tier = tier;
+            ColorHex = colorHex ?? "";
+            GradientEndHex = gradientEndHex ?? "";
+            Message = message ?? "";
+        }
+    }
+
+    public static class DailyHealthStats
+    {
+        public const string ColorLowHex = "#FB7185";
+        public const string ColorMidHex = "#38BDF8";
+        public const string ColorGoodHex = "#4ADE80";
+        public const string ColorGreatHex = "#34D399";
+        public const string ColorFullStartHex = "#22C55E";
+        public const string ColorFullEndHex = "#7DD3FC";
+
+        public static string FormatLocalDate(DateTime localNow)
+        {
+            return localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+
+        public static bool RolloverIfNewDay(AppSettings settings, DateTime localNow)
+        {
+            return RolloverIfNewDay(settings, FormatLocalDate(localNow));
+        }
+
+        public static bool RolloverIfNewDay(AppSettings settings, string localToday)
+        {
+            if (settings == null || string.IsNullOrWhiteSpace(localToday))
+            {
+                return false;
+            }
+            string dayKey = localToday.Trim();
+            if (string.Equals(settings.HealthStatsDate, dayKey, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            settings.HealthStatsDate = dayKey;
+            settings.EyeRemindedCount = 0;
+            settings.EyeCompletedCount = 0;
+            settings.EyeHp = AppSettings.DefaultHealthHp;
+            settings.SedentaryRemindedCount = 0;
+            settings.SedentaryCompletedCount = 0;
+            settings.SedentaryHp = AppSettings.DefaultHealthHp;
+            return true;
+        }
+
+        public static bool ApplyRewardEvent(AppSettings settings, HealthRewardEvent rewardEvent, DateTime localNow)
+        {
+            return ApplyRewardEvent(settings, rewardEvent, FormatLocalDate(localNow));
+        }
+
+        public static bool ApplyRewardEvent(AppSettings settings, HealthRewardEvent rewardEvent, string localToday)
+        {
+            if (settings == null)
+            {
+                return false;
+            }
+            bool changed = RolloverIfNewDay(settings, localToday);
+            switch (rewardEvent)
+            {
+                case HealthRewardEvent.EyeCareCompleted:
+                    settings.EyeRemindedCount = Math.Max(0, settings.EyeRemindedCount) + 1;
+                    settings.EyeCompletedCount = Math.Max(0, settings.EyeCompletedCount) + 1;
+                    settings.EyeHp = ClampHp(settings.EyeHp + AppSettings.EyeCareCompleteHpDelta);
+                    return true;
+
+                case HealthRewardEvent.EyeCareSkipped:
+                    settings.EyeRemindedCount = Math.Max(0, settings.EyeRemindedCount) + 1;
+                    settings.EyeHp = ClampHp(settings.EyeHp + AppSettings.EyeCareSkipHpDelta);
+                    return true;
+
+                case HealthRewardEvent.SedentaryCompleted:
+                    settings.SedentaryRemindedCount = Math.Max(0, settings.SedentaryRemindedCount) + 1;
+                    settings.SedentaryCompletedCount = Math.Max(0, settings.SedentaryCompletedCount) + 1;
+                    settings.SedentaryHp = ClampHp(settings.SedentaryHp + AppSettings.SedentaryCompleteHpDelta);
+                    return true;
+
+                case HealthRewardEvent.SedentarySkipped:
+                    settings.SedentaryRemindedCount = Math.Max(0, settings.SedentaryRemindedCount) + 1;
+                    settings.SedentaryHp = ClampHp(settings.SedentaryHp + AppSettings.SedentarySkipHpDelta);
+                    return true;
+
+                case HealthRewardEvent.None:
+                default:
+                    return changed;
+            }
+        }
+
+        public static HealthTierInfo GetTierColorAndMessage(int hp, int remindedCount, bool isSedentary)
+        {
+            int clamped = ClampHp(hp);
+            if (clamped <= 39)
+            {
+                string lowMsg = isSedentary
+                    ? "不要太辛苦了，記得起來走一走"
+                    : "不要太辛苦了，還是要顧一下眼睛";
+                return new HealthTierInfo(HealthHpTier.Low, ColorLowHex, ColorLowHex, lowMsg);
+            }
+            if (clamped <= 69)
+            {
+                string midMsg = remindedCount <= 0
+                    ? "今天剛起步，保持好節奏"
+                    : "還不錯，再多休息一下會更穩";
+                return new HealthTierInfo(HealthHpTier.Mid, ColorMidHex, ColorMidHex, midMsg);
+            }
+            if (clamped <= 84)
+            {
+                return new HealthTierInfo(HealthHpTier.Good, ColorGoodHex, ColorGoodHex, "很棒！");
+            }
+            if (clamped <= 94)
+            {
+                return new HealthTierInfo(HealthHpTier.Great, ColorGreatHex, ColorGreatHex, "超棒！");
+            }
+            return new HealthTierInfo(HealthHpTier.Perfect, ColorFullStartHex, ColorFullEndHex, "超完美！");
+        }
+
+        public static string FormatDailySummaryText(int remindedCount, int completedCount)
+        {
+            int r = remindedCount < 0 ? 0 : remindedCount;
+            int c = completedCount < 0 ? 0 : completedCount;
+            return string.Format(CultureInfo.InvariantCulture, "今日提醒 {0} 次 · 完成 {1} 次", r, c);
+        }
+
+        private static int ClampHp(int hp)
+        {
+            if (hp < AppSettings.MinHealthHp) return AppSettings.MinHealthHp;
+            if (hp > AppSettings.MaxHealthHp) return AppSettings.MaxHealthHp;
+            return hp;
         }
     }
 }

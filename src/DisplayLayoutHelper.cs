@@ -68,5 +68,118 @@ namespace SleepEnforcer
 
             return new Point(x, y);
         }
+
+        /// <summary>
+        /// Clamps a dragged banner location so that the entire banner rectangle stays
+        /// within the nearest monitor working area (supports negative multi-monitor coordinates).
+        /// </summary>
+        public static Point ClampBannerLocationToWorkingAreas(
+            Point desired,
+            Size bannerSize,
+            Rectangle[] allWorkingAreas)
+        {
+            if (allWorkingAreas == null || allWorkingAreas.Length == 0)
+            {
+                return desired;
+            }
+
+            Rectangle bestArea = Rectangle.Empty;
+            bool found = false;
+            double bestEdgeDistSq = double.MaxValue;
+            long bestOverlapArea = -1L;
+            double bestCenterDistSq = double.MaxValue;
+
+            Rectangle desiredRect = new Rectangle(desired, bannerSize);
+            double desiredCx = desired.X + (bannerSize.Width / 2.0);
+            double desiredCy = desired.Y + (bannerSize.Height / 2.0);
+
+            for (int i = 0; i < allWorkingAreas.Length; i++)
+            {
+                Rectangle area = allWorkingAreas[i];
+                if (area.Width <= 0 || area.Height <= 0)
+                {
+                    continue;
+                }
+
+                double nearestX = desiredCx < area.Left ? area.Left : (desiredCx > area.Right ? area.Right : desiredCx);
+                double nearestY = desiredCy < area.Top ? area.Top : (desiredCy > area.Bottom ? area.Bottom : desiredCy);
+                double dxEdge = desiredCx - nearestX;
+                double dyEdge = desiredCy - nearestY;
+                double edgeDistSq = (dxEdge * dxEdge) + (dyEdge * dyEdge);
+
+                Rectangle overlap = Rectangle.Intersect(desiredRect, area);
+                long overlapArea = (overlap.Width > 0 && overlap.Height > 0)
+                    ? ((long)overlap.Width * (long)overlap.Height)
+                    : 0L;
+
+                double areaCx = area.Left + (area.Width / 2.0);
+                double areaCy = area.Top + (area.Height / 2.0);
+                double dxCenter = desiredCx - areaCx;
+                double dyCenter = desiredCy - areaCy;
+                double centerDistSq = (dxCenter * dxCenter) + (dyCenter * dyCenter);
+
+                bool isBetter = !found
+                    || edgeDistSq < bestEdgeDistSq
+                    || (edgeDistSq == bestEdgeDistSq && overlapArea > bestOverlapArea)
+                    || (edgeDistSq == bestEdgeDistSq && overlapArea == bestOverlapArea && centerDistSq < bestCenterDistSq);
+
+                if (isBetter)
+                {
+                    found = true;
+                    bestArea = area;
+                    bestEdgeDistSq = edgeDistSq;
+                    bestOverlapArea = overlapArea;
+                    bestCenterDistSq = centerDistSq;
+                }
+            }
+
+            if (!found)
+            {
+                return desired;
+            }
+
+            int maxX = bestArea.Right - bannerSize.Width;
+            int maxY = bestArea.Bottom - bannerSize.Height;
+            int x = maxX < bestArea.Left ? bestArea.Left : ClampInt(desired.X, bestArea.Left, maxX);
+            int y = maxY < bestArea.Top ? bestArea.Top : ClampInt(desired.Y, bestArea.Top, maxY);
+            return new Point(x, y);
+        }
+
+        /// <summary>
+        /// Resolves the initial eye-care banner location: uses the persisted custom position
+        /// when fully inside any current working area; otherwise falls back to the primary
+        /// monitor bottom-center location above the taskbar.
+        /// </summary>
+        public static Point ResolveEyeCareBannerLocation(
+            bool hasCustomPos,
+            int savedX,
+            int savedY,
+            Size bannerSize,
+            Rectangle primaryWorkingArea,
+            Rectangle[] allWorkingAreas,
+            int bottomMarginPx)
+        {
+            if (hasCustomPos && allWorkingAreas != null && allWorkingAreas.Length > 0)
+            {
+                Rectangle candidate = new Rectangle(savedX, savedY, bannerSize.Width, bannerSize.Height);
+                for (int i = 0; i < allWorkingAreas.Length; i++)
+                {
+                    Rectangle area = allWorkingAreas[i];
+                    if (area.Width > 0 && area.Height > 0 && area.Contains(candidate))
+                    {
+                        return new Point(savedX, savedY);
+                    }
+                }
+            }
+
+            return CalculateBottomCenterBannerLocation(primaryWorkingArea, bannerSize, bottomMarginPx);
+        }
+
+        private static int ClampInt(int value, int min, int max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
     }
 }

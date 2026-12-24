@@ -29,6 +29,7 @@ namespace SleepEnforcer
         public const int UdpPacketBytes = 28;
         public const int SocketTimeoutMs = 5000;
         public const int PersistentIdleTimeoutMs = 45000;
+        public const int PeerLivenessTimeoutMs = 45000;
         public const int BeaconIntervalMs = 3000;
         public const int ReconnectPollIntervalMs = 10000;
         public const int MaxConcurrentConnections = 8;
@@ -277,6 +278,7 @@ namespace SleepEnforcer
         public long SentAtMs { get; set; }
         public SyncCategoryFlags Flags { get; set; }
         public long ActiveScheduledLockEndMs { get; set; }
+        public bool RejectedNightLockActive { get; set; }
         public NightScheduleSyncData NightSchedule { get; set; }
         public AudioPrefsSyncData AudioPrefs { get; set; }
         public WorkGuardSyncData WorkGuard { get; set; }

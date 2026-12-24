@@ -8,6 +8,7 @@ namespace SleepEnforcer
     public enum SedentaryGuardState
     {
         Disabled = 0,
+        /// <summary>Deprecated in v2.5.0: auto-detect mode no longer enters this state.</summary>
         OutsideWorkHours = 1,
         Working = 2,
         EyeCareBanner = 3,
@@ -48,6 +49,7 @@ namespace SleepEnforcer
         public bool ShouldEmitSedentaryPreBreakBalloon { get; private set; }
         public bool ShouldEmitLocalIdleResetEvent { get; private set; }
         public bool IsRecentlyResetByRemote { get; private set; }
+        public HealthRewardEvent HealthRewardEvent { get; private set; }
 
         public bool ShouldShowBanner
         {
@@ -124,6 +126,43 @@ namespace SleepEnforcer
             bool shouldEmitSedentaryPreBreakBalloon,
             bool shouldEmitLocalIdleResetEvent,
             bool isRecentlyResetByRemote)
+            : this(
+                state,
+                previousState,
+                phaseRemaining,
+                timeUntilNextCycle,
+                timeUntilNextSedentaryBreak,
+                isNextCycleSedentaryBreak,
+                completedEyeCycles,
+                sedentaryMultiplier,
+                sedentaryBreakMinutes,
+                isIdleResting,
+                isPreBreakBannerDismissed,
+                shouldEmitEyeCarePreWarningBalloon,
+                shouldEmitSedentaryPreBreakBalloon,
+                shouldEmitLocalIdleResetEvent,
+                isRecentlyResetByRemote,
+                HealthRewardEvent.None)
+        {
+        }
+
+        public SedentaryTickSnapshot(
+            SedentaryGuardState state,
+            SedentaryGuardState previousState,
+            TimeSpan phaseRemaining,
+            TimeSpan timeUntilNextCycle,
+            TimeSpan timeUntilNextSedentaryBreak,
+            bool isNextCycleSedentaryBreak,
+            int completedEyeCycles,
+            int sedentaryMultiplier,
+            int sedentaryBreakMinutes,
+            bool isIdleResting,
+            bool isPreBreakBannerDismissed,
+            bool shouldEmitEyeCarePreWarningBalloon,
+            bool shouldEmitSedentaryPreBreakBalloon,
+            bool shouldEmitLocalIdleResetEvent,
+            bool isRecentlyResetByRemote,
+            HealthRewardEvent healthRewardEvent)
         {
             State = state;
             PreviousState = previousState;
@@ -140,6 +179,7 @@ namespace SleepEnforcer
             ShouldEmitSedentaryPreBreakBalloon = shouldEmitSedentaryPreBreakBalloon;
             ShouldEmitLocalIdleResetEvent = shouldEmitLocalIdleResetEvent;
             IsRecentlyResetByRemote = isRecentlyResetByRemote;
+            HealthRewardEvent = healthRewardEvent;
         }
     }
 
@@ -166,6 +206,7 @@ namespace SleepEnforcer
         private int _completedEyeCycles;
         private DateTime _phaseEndUtc;
         private bool _isIdleResting;
+        private bool _isEyeIdlePaused;
         private bool _preBreakBannerDismissed;
         private bool _eyeCarePreWarningEmittedForCycle;
         private bool _sedentaryPreBreakBalloonEmittedForCycle;
@@ -198,6 +239,7 @@ namespace SleepEnforcer
             _completedEyeCycles = 0;
             _phaseEndUtc = DateTime.MinValue;
             _isIdleResting = false;
+            _isEyeIdlePaused = false;
             _preBreakBannerDismissed = false;
             _eyeCarePreWarningEmittedForCycle = false;
             _sedentaryPreBreakBalloonEmittedForCycle = false;
@@ -228,7 +270,7 @@ namespace SleepEnforcer
 
             if (_state == SedentaryGuardState.PreviewEyeCare || _state == SedentaryGuardState.TestSedentaryBreak)
             {
-                if (keyParamsChanged || !_settings.SedentaryGuardEnabled || !_workPolicy.IsWithinWorkWindow(localNow))
+                if (keyParamsChanged || !_settings.SedentaryGuardEnabled)
                 {
                     ResetWorkCycleState();
                 }
@@ -239,13 +281,6 @@ namespace SleepEnforcer
             {
                 ResetWorkCycleState();
                 _state = SedentaryGuardState.Disabled;
-                return;
-            }
-
-            if (!_workPolicy.IsWithinWorkWindow(localNow))
-            {
-                ResetWorkCycleState();
-                _state = SedentaryGuardState.OutsideWorkHours;
                 return;
             }
 
@@ -300,7 +335,7 @@ namespace SleepEnforcer
             return StartSedentaryBreakTest(utcNow, DefaultSedentaryTestSeconds);
         }
 
-        public void DismissCurrentBanner(DateTime utcNow)
+        public HealthRewardEvent DismissCurrentBanner(DateTime utcNow)
         {
             if (_state == SedentaryGuardState.EyeCareBanner)
             {
@@ -311,38 +346,45 @@ namespace SleepEnforcer
                 _sedentaryPreBreakBalloonEmittedForCycle = false;
                 _state = SedentaryGuardState.Working;
                 _lastTickUtc = utcNow;
+                return HealthRewardEvent.EyeCareSkipped;
             }
-            else if (_state == SedentaryGuardState.PreviewEyeCare)
+            if (_state == SedentaryGuardState.PreviewEyeCare)
             {
                 _state = DetermineBaseState(_lastLocalNow);
                 _lastTickUtc = utcNow;
+                return HealthRewardEvent.None;
             }
-            else if (_state == SedentaryGuardState.PreBreakWarning)
+            if (_state == SedentaryGuardState.PreBreakWarning)
             {
                 // Hiding the 30-second warning banner NEVER skips the upcoming sedentary break.
                 _preBreakBannerDismissed = true;
+                return HealthRewardEvent.None;
             }
+            return HealthRewardEvent.None;
         }
 
-        public void DismissCurrentBanner()
+        public HealthRewardEvent DismissCurrentBanner()
         {
-            DismissCurrentBanner(_lastTickUtc);
+            return DismissCurrentBanner(_lastTickUtc);
         }
 
-        public void CompleteEmergencyUnlock(DateTime utcNow)
+        public HealthRewardEvent CompleteEmergencyUnlock(DateTime utcNow)
         {
             if (_state == SedentaryGuardState.SedentaryBreakLock)
             {
                 ResetWorkCycleState();
                 _state = DetermineBaseState(_lastLocalNow);
                 _lastTickUtc = utcNow;
+                return HealthRewardEvent.SedentarySkipped;
             }
-            else if (_state == SedentaryGuardState.TestSedentaryBreak)
+            if (_state == SedentaryGuardState.TestSedentaryBreak)
             {
                 _lastCompletedTestOutcome = SedentaryTestOutcome.EmergencyUnlocked;
                 _state = DetermineBaseState(_lastLocalNow);
                 _lastTickUtc = utcNow;
+                return HealthRewardEvent.None;
             }
+            return HealthRewardEvent.None;
         }
 
         public void OnSessionLockOrResume(DateTime utcNow)
@@ -392,9 +434,10 @@ namespace SleepEnforcer
             _lastLocalNow = localNow;
             _lastTickUtc = utcNow;
 
+            TimeSpan eyeResetThreshold = TimeSpan.FromSeconds(_settings.EyeCareDurationSeconds);
             TimeSpan idleResetThreshold = TimeSpan.FromMinutes(_settings.SedentaryBreakMinutes);
 
-            // Priority 1: Night sleep lock ALWAYS takes absolute precedence.
+            // Priority 1: Night sleep lock ALWAYS takes absolute precedence (zero HP penalty).
             if (isNightLockActive)
             {
                 ResetWorkCycleState();
@@ -408,14 +451,21 @@ namespace SleepEnforcer
             {
                 ResetWorkCycleState();
                 _state = DetermineBaseState(localNow);
-                if (_state == SedentaryGuardState.Working && idleDuration >= idleResetThreshold)
+                if (_state == SedentaryGuardState.Working)
                 {
-                    _isIdleResting = true;
+                    if (idleDuration >= idleResetThreshold)
+                    {
+                        _isIdleResting = true;
+                    }
+                    else if (idleDuration >= eyeResetThreshold)
+                    {
+                        _isEyeIdlePaused = true;
+                    }
                 }
                 return BuildSnapshot(previousState, utcNow);
             }
 
-            // Preview and test modes operate independently of work toggle/window (under night-lock priority).
+            // Preview and test modes operate independently of work toggle (under night-lock priority, zero HP impact).
             if (_state == SedentaryGuardState.PreviewEyeCare)
             {
                 if (utcNow >= _phaseEndUtc)
@@ -452,15 +502,7 @@ namespace SleepEnforcer
                 return BuildSnapshot(previousState, utcNow);
             }
 
-            // Outside configured work window (also releases an active sedentary break at end of shift).
-            if (!_workPolicy.IsWithinWorkWindow(localNow))
-            {
-                ResetWorkCycleState();
-                _state = SedentaryGuardState.OutsideWorkHours;
-                return BuildSnapshot(previousState, utcNow);
-            }
-
-            // Entering work hours from Disabled or OutsideWorkHours: start fresh from zero.
+            // Auto-detect mode: whenever enabled, enter Working immediately regardless of hour or day.
             if (_state == SedentaryGuardState.Disabled || _state == SedentaryGuardState.OutsideWorkHours)
             {
                 ResetWorkCycleState();
@@ -468,6 +510,10 @@ namespace SleepEnforcer
                 if (idleDuration >= idleResetThreshold)
                 {
                     _isIdleResting = true;
+                }
+                else if (idleDuration >= eyeResetThreshold)
+                {
+                    _isEyeIdlePaused = true;
                 }
                 return BuildSnapshot(previousState, utcNow);
             }
@@ -483,6 +529,11 @@ namespace SleepEnforcer
                     {
                         _isIdleResting = true;
                     }
+                    else if (idleDuration >= eyeResetThreshold)
+                    {
+                        _isEyeIdlePaused = true;
+                    }
+                    return BuildSnapshot(previousState, utcNow, false, false, HealthRewardEvent.SedentaryCompleted);
                 }
                 return BuildSnapshot(previousState, utcNow);
             }
@@ -504,14 +555,8 @@ namespace SleepEnforcer
                 return BuildSnapshot(previousState, utcNow);
             }
 
-            // User just returned from idle rest: clear latch and begin fresh from 00:00.
-            if (_isIdleResting)
-            {
-                _isIdleResting = false;
-                _workElapsed = TimeSpan.Zero;
-                return BuildSnapshot(previousState, utcNow);
-            }
-
+            // EyeCareBanner natural completion MUST take precedence over eyeResetThreshold idle pause
+            // so a user who looks away for the full 40s countdown still earns EyeCareCompleted (+10 HP).
             if (_state == SedentaryGuardState.EyeCareBanner)
             {
                 if (utcNow >= _phaseEndUtc)
@@ -522,7 +567,45 @@ namespace SleepEnforcer
                     _eyeCarePreWarningEmittedForCycle = false;
                     _sedentaryPreBreakBalloonEmittedForCycle = false;
                     _state = SedentaryGuardState.Working;
+                    if (idleDuration >= eyeResetThreshold)
+                    {
+                        _isEyeIdlePaused = true;
+                    }
+                    return BuildSnapshot(previousState, utcNow, false, false, HealthRewardEvent.EyeCareCompleted);
                 }
+                if (idleDuration >= eyeResetThreshold)
+                {
+                    // Short idle reached before countdown completed: pause/reset eye timer without penalty, keep _completedEyeCycles.
+                    _workElapsed = TimeSpan.Zero;
+                    _preBreakBannerDismissed = false;
+                    _eyeCarePreWarningEmittedForCycle = false;
+                    _sedentaryPreBreakBalloonEmittedForCycle = false;
+                    _state = SedentaryGuardState.Working;
+                    _isEyeIdlePaused = true;
+                    return BuildSnapshot(previousState, utcNow);
+                }
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // Short idle threshold (>= EyeCareDurationSeconds, < SedentaryBreakMinutes):
+            // reset current eye cycle timer without HP penalty and keep _completedEyeCycles intact.
+            if (idleDuration >= eyeResetThreshold)
+            {
+                _workElapsed = TimeSpan.Zero;
+                _preBreakBannerDismissed = false;
+                _eyeCarePreWarningEmittedForCycle = false;
+                _sedentaryPreBreakBalloonEmittedForCycle = false;
+                _state = SedentaryGuardState.Working;
+                _isEyeIdlePaused = true;
+                return BuildSnapshot(previousState, utcNow);
+            }
+
+            // User just returned from idle rest or eye pause: clear latches and begin fresh from 00:00.
+            if (_isIdleResting || _isEyeIdlePaused)
+            {
+                _isIdleResting = false;
+                _isEyeIdlePaused = false;
+                _workElapsed = TimeSpan.Zero;
                 return BuildSnapshot(previousState, utcNow);
             }
 
@@ -591,14 +674,9 @@ namespace SleepEnforcer
 
         private SedentaryGuardState DetermineBaseState(DateTime localNow)
         {
-            if (!_settings.SedentaryGuardEnabled)
-            {
-                return SedentaryGuardState.Disabled;
-            }
-
-            return _workPolicy.IsWithinWorkWindow(localNow)
+            return _settings.SedentaryGuardEnabled
                 ? SedentaryGuardState.Working
-                : SedentaryGuardState.OutsideWorkHours;
+                : SedentaryGuardState.Disabled;
         }
 
         private void ResetWorkCycleState()
@@ -606,6 +684,7 @@ namespace SleepEnforcer
             _workElapsed = TimeSpan.Zero;
             _completedEyeCycles = 0;
             _isIdleResting = false;
+            _isEyeIdlePaused = false;
             _preBreakBannerDismissed = false;
             _eyeCarePreWarningEmittedForCycle = false;
             _sedentaryPreBreakBalloonEmittedForCycle = false;
@@ -621,7 +700,7 @@ namespace SleepEnforcer
 
         private SedentaryTickSnapshot BuildSnapshot(SedentaryGuardState previousState, DateTime utcNow)
         {
-            return BuildSnapshot(previousState, utcNow, false, false);
+            return BuildSnapshot(previousState, utcNow, false, false, HealthRewardEvent.None);
         }
 
         private SedentaryTickSnapshot BuildSnapshot(
@@ -629,6 +708,16 @@ namespace SleepEnforcer
             DateTime utcNow,
             bool emitEyeCareBalloon,
             bool emitSedentaryBalloon)
+        {
+            return BuildSnapshot(previousState, utcNow, emitEyeCareBalloon, emitSedentaryBalloon, HealthRewardEvent.None);
+        }
+
+        private SedentaryTickSnapshot BuildSnapshot(
+            SedentaryGuardState previousState,
+            DateTime utcNow,
+            bool emitEyeCareBalloon,
+            bool emitSedentaryBalloon,
+            HealthRewardEvent healthRewardEvent)
         {
             bool emitLocalIdleReset = _localIdleResetEventPending;
             _localIdleResetEventPending = false;
@@ -707,7 +796,8 @@ namespace SleepEnforcer
                 emitEyeCareBalloon,
                 emitSedentaryBalloon,
                 emitLocalIdleReset,
-                isRecentlyResetByRemote);
+                isRecentlyResetByRemote,
+                healthRewardEvent);
         }
     }
 }

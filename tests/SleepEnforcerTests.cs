@@ -94,6 +94,10 @@ namespace SleepEnforcer.Tests
             RunTest("Sedentary SM: 15s eye-care & 30s sedentary pre-warning balloons fire once per cycle", TestSedentaryPreWarningBalloonsSingleEdge);
             RunTest("Sedentary SM: Local idle reset event fires once & ApplyRemoteActivityReset respects lock priority", TestSedentaryRemoteAndLocalActivityReset);
 
+            RunTest("Sedentary SM v2.5: Auto-detect weekend/night & dual idle thresholds (40s eye vs 5m full)", TestSedentaryAutoDetectWeekendAndDualIdleThresholds);
+            RunTest("DailyHealthStats: Rewards, zero-penalty states, clamping, rollover, 5-tier copy & JSON compat", TestDailyHealthStatsRewardsRolloverAndFiveTiers);
+            RunTest("Display v2.5: Draggable banner multi-monitor clamp & out-of-bounds fallback", TestDisplayDraggableBannerClampAndResolve);
+
             Console.WriteLine();
             Console.WriteLine("Results: {0} passed, {1} failed", _passed, _failed);
             return _failed == 0 ? 0 : 1;
@@ -1500,17 +1504,18 @@ namespace SleepEnforcer.Tests
             settings.SedentaryGuardEnabled = true;
             settings.ApplySedentaryPreset(SedentaryPreset.FlowBalanced); // 25m / 40s / x2 / 5m
 
-            // Start Monday 08:55 (outside work window)
+            // Start Monday 08:55 (outside legacy 09:00-18:00 work window -> auto-detect enters Working immediately!)
             DateTime localNow = new DateTime(2026, 12, 21, 8, 55, 0);
             DateTime utcNow = new DateTime(2026, 12, 21, 0, 55, 0, DateTimeKind.Utc);
             SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(settings, localNow, utcNow);
-            AssertEqual(SedentaryGuardState.OutsideWorkHours, sm.State, "Before 09:00 starts OutsideWorkHours");
+            AssertEqual(SedentaryGuardState.Working, sm.State, "Before 09:00 starts Working in auto-detect mode");
 
-            // Enter work window at 09:00
+            // Continue at 09:00 (fresh state machine starts cleanly from 00:00)
             localNow = new DateTime(2026, 12, 21, 9, 0, 0);
             utcNow = new DateTime(2026, 12, 21, 1, 0, 0, DateTimeKind.Utc);
+            sm = new SedentaryBreakStateMachine(settings, localNow, utcNow);
             SedentaryTickSnapshot snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
-            AssertEqual(SedentaryGuardState.Working, snap.State, "09:00 enters Working");
+            AssertEqual(SedentaryGuardState.Working, snap.State, "09:00 stays Working");
             AssertEqual(TimeSpan.FromMinutes(25), snap.TimeUntilNextCycle, "Initial TimeUntilNextCycle = 25m");
             AssertEqual(TimeSpan.FromMinutes(50), snap.TimeUntilNextSedentaryBreak, "Initial TimeUntilNextSedentaryBreak = 50m");
             AssertEqual(false, snap.IsNextCycleSedentaryBreak, "First cycle is eye-care, not sedentary");
@@ -1528,9 +1533,10 @@ namespace SleepEnforcer.Tests
             AssertEqual(false, snap.ShouldShowOverlay, "EyeCareBanner must NOT show overlay");
             AssertEqual(TimeSpan.FromSeconds(40), snap.PhaseRemaining, "EyeCareBanner remaining = 40s");
 
-            // Complete 40s eye-care naturally -> back to Working with CompletedEyeCycles=1
+            // Complete 40s eye-care naturally -> back to Working with CompletedEyeCycles=1 and EyeCareCompleted event
             snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(10), TimeSpan.Zero, false);
             AssertEqual(SedentaryGuardState.Working, snap.State, "After 40s returns to Working");
+            AssertEqual(HealthRewardEvent.EyeCareCompleted, snap.HealthRewardEvent, "EyeCareCompleted emitted on natural finish");
             AssertEqual(1, snap.CompletedEyeCycles, "CompletedEyeCycles incremented to 1");
             AssertEqual(true, snap.IsNextCycleSedentaryBreak, "Second cycle is sedentary break");
             AssertEqual(TimeSpan.FromMinutes(25), snap.TimeUntilNextSedentaryBreak, "25m to sedentary break");
@@ -1541,8 +1547,8 @@ namespace SleepEnforcer.Tests
             AssertEqual(true, snap.ShouldShowBanner, "PreBreakWarning shows banner initially");
             AssertEqual(TimeSpan.FromSeconds(30), snap.PhaseRemaining, "PreBreakWarning remaining = 30s");
 
-            // Dismissing the 30s warning banner hides banner ONLY, MUST NOT skip sedentary lock!
-            sm.DismissCurrentBanner(utcNow);
+            // Dismissing the 30s warning banner hides banner ONLY, MUST NOT skip sedentary lock and emits NO HP event!
+            AssertEqual(HealthRewardEvent.None, sm.DismissCurrentBanner(utcNow), "Dismissing PreBreakWarning gives no HP event");
             localNow = localNow.AddSeconds(10);
             utcNow = utcNow.AddSeconds(10);
             snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
@@ -1558,16 +1564,17 @@ namespace SleepEnforcer.Tests
             AssertEqual(true, snap.ShouldShowOverlay, "Overlay shown during SedentaryBreakLock");
             AssertEqual(TimeSpan.FromMinutes(5), snap.PhaseRemaining, "SedentaryBreakLock remaining = 5m");
 
-            // Complete 5m break -> back to Working with CompletedEyeCycles reset to 0
+            // Complete 5m break -> back to Working with CompletedEyeCycles reset to 0 and SedentaryCompleted event
             snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
             AssertEqual(SedentaryGuardState.Working, snap.State, "After 5m lock returns to Working");
+            AssertEqual(HealthRewardEvent.SedentaryCompleted, snap.HealthRewardEvent, "SedentaryCompleted emitted on natural finish");
             AssertEqual(0, snap.CompletedEyeCycles, "CompletedEyeCycles resets to 0");
             AssertEqual(false, snap.ShouldShowOverlay, "Overlay released");
 
-            // Verify manually dismissing EyeCareBanner advances CompletedEyeCycles++
+            // Verify manually dismissing EyeCareBanner advances CompletedEyeCycles++ and emits EyeCareSkipped
             snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(25), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
             AssertEqual(SedentaryGuardState.EyeCareBanner, snap.State, "Next 25m enters EyeCareBanner");
-            sm.DismissCurrentBanner(utcNow);
+            AssertEqual(HealthRewardEvent.EyeCareSkipped, sm.DismissCurrentBanner(utcNow), "Dismissing EyeCareBanner emits EyeCareSkipped");
             snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
             AssertEqual(SedentaryGuardState.Working, snap.State, "Dismissing EyeCareBanner returns to Working");
             AssertEqual(1, snap.CompletedEyeCycles, "Dismissing EyeCareBanner increments CompletedEyeCycles");
@@ -1723,21 +1730,21 @@ namespace SleepEnforcer.Tests
             snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
             AssertEqual(SedentaryGuardState.SedentaryBreakLock, snap.State, "Session lock must NOT bypass active SedentaryBreakLock");
 
-            // Crossing work-end time (18:00) releases SedentaryBreakLock cleanly
+            // Auto-detect mode: crossing legacy 18:00 keeps active SedentaryBreakLock running!
             localNow = new DateTime(2026, 12, 21, 18, 0, 0);
             utcNow = new DateTime(2026, 12, 21, 10, 0, 0, DateTimeKind.Utc);
             snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
-            AssertEqual(SedentaryGuardState.OutsideWorkHours, snap.State, "Crossing 18:00 releases SedentaryBreakLock");
-            AssertEqual(false, snap.ShouldShowOverlay, "Overlay released at work end");
+            AssertEqual(SedentaryGuardState.SedentaryBreakLock, snap.State, "Crossing legacy 18:00 keeps SedentaryBreakLock in auto-detect mode");
+            AssertEqual(true, snap.ShouldShowOverlay, "Overlay stays active past legacy 18:00");
 
-            // Emergency unlock releases SedentaryBreakLock and resets cycle
+            // Emergency unlock releases SedentaryBreakLock, resets cycle, and emits SedentarySkipped
             localNow = new DateTime(2026, 12, 21, 10, 0, 0);
             utcNow = new DateTime(2026, 12, 21, 2, 0, 0, DateTimeKind.Utc);
             settings.SedentaryMultiplier = 1;
             sm = new SedentaryBreakStateMachine(settings, localNow, utcNow);
             AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(25), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
             AssertEqual(SedentaryGuardState.SedentaryBreakLock, sm.State, "Entered SedentaryBreakLock");
-            sm.CompleteEmergencyUnlock(utcNow);
+            AssertEqual(HealthRewardEvent.SedentarySkipped, sm.CompleteEmergencyUnlock(utcNow), "Emergency unlock emits SedentarySkipped");
             snap = sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
             AssertEqual(SedentaryGuardState.Working, snap.State, "Emergency unlock returns to Working");
             AssertEqual(TimeSpan.FromMinutes(25), snap.TimeUntilNextCycle, "Emergency unlock restarts cycle at 0");
@@ -2600,6 +2607,243 @@ namespace SleepEnforcer.Tests
             sm.Tick(localNow, utcNow, TimeSpan.Zero, true);
             AssertEqual(SedentaryGuardState.YieldedToNightLock, sm.State, "Entered YieldedToNightLock");
             AssertEqual(false, sm.ApplyRemoteActivityReset(utcNow), "Remote reset ignored during YieldedToNightLock");
+        }
+
+        private static void TestSedentaryAutoDetectWeekendAndDualIdleThresholds()
+        {
+            AppSettings s = new AppSettings();
+            s.SedentaryGuardEnabled = true;
+            s.ApplySedentaryPreset(SedentaryPreset.FlowBalanced); // 25m / 40s / x2 / 5m
+
+            // Sunday 23:00 (outside legacy weekday 09:00-18:00) immediately enters Working!
+            DateTime localNow = new DateTime(2026, 12, 20, 23, 0, 0); // Sunday
+            DateTime utcNow = new DateTime(2026, 12, 20, 15, 0, 0, DateTimeKind.Utc);
+            SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AssertEqual(SedentaryGuardState.Working, sm.State, "Sunday 23:00 starts Working in auto-detect mode");
+
+            // Complete eye-care cycle 1 while user looks away for exact 40s (idleDuration == 40s at finish!)
+            SedentaryTickSnapshot snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(25), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, snap.State, "Entered EyeCareBanner");
+            localNow = localNow.AddSeconds(39); utcNow = utcNow.AddSeconds(39);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromSeconds(39), false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, snap.State, "Still EyeCareBanner at 39s");
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromSeconds(40), false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "Finished EyeCareBanner at 40s");
+            AssertEqual(HealthRewardEvent.EyeCareCompleted, snap.HealthRewardEvent, "Still awards EyeCareCompleted when looking away for full 40s");
+            AssertEqual(1, snap.CompletedEyeCycles, "CompletedEyeCycles == 1");
+
+            // Resume working (idle == 0), work 10m, then step away 45s (>=40s eye pause, <5m full reset)
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            sm.Tick(localNow, utcNow, TimeSpan.Zero, false);
+            snap = AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(TimeSpan.FromMinutes(15), snap.TimeUntilNextCycle, "10m elapsed into cycle 2");
+
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromSeconds(45), false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "45s short idle pauses in Working");
+            AssertEqual(HealthRewardEvent.None, snap.HealthRewardEvent, "45s short idle gives zero HP penalty");
+            AssertEqual(TimeSpan.FromMinutes(25), snap.TimeUntilNextCycle, "45s short idle resets eye elapsed to 0");
+            AssertEqual(1, snap.CompletedEyeCycles, "45s short idle MUST preserve CompletedEyeCycles");
+            AssertEqual(false, snap.ShouldEmitLocalIdleResetEvent, "45s short idle must NOT emit pc_idle sync reset");
+            AssertEqual(false, snap.IsIdleResting, "45s short idle does not latch full IsIdleResting");
+
+            // While still paused at 60s, time does not accumulate
+            localNow = localNow.AddSeconds(15); utcNow = utcNow.AddSeconds(15);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromSeconds(60), false);
+            AssertEqual(TimeSpan.FromMinutes(25), snap.TimeUntilNextCycle, "Paused at 60s does not accumulate");
+            AssertEqual(1, snap.CompletedEyeCycles, "CompletedEyeCycles still preserved at 60s");
+
+            // Reach 5m full idle reset -> clears CompletedEyeCycles and emits pc_idle once
+            localNow = localNow.AddMinutes(4); utcNow = utcNow.AddMinutes(4);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromMinutes(5), false);
+            AssertEqual(0, snap.CompletedEyeCycles, "5m idle resets CompletedEyeCycles");
+            AssertEqual(true, snap.IsIdleResting, "5m idle sets IsIdleResting");
+            AssertEqual(true, snap.ShouldEmitLocalIdleResetEvent, "5m idle emits pc_idle once");
+
+            // EyeCareBanner interrupted early by short idle (user was already idle 30s before banner began) -> NO penalty, preserves cycle
+            sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(25), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(10), TimeSpan.Zero, false); // CompletedEyeCycles=1
+            AssertEqual(1, sm.Tick(localNow, utcNow, TimeSpan.Zero, false).CompletedEyeCycles, "Cycle 1 complete");
+            // Reach PreBreakWarning then pause 40s -> returns to Working with NO penalty and preserves cycle 1
+            AdvanceBySteps(sm, ref localNow, ref utcNow, new TimeSpan(0, 24, 30), TimeSpan.FromSeconds(30), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.PreBreakWarning, sm.State, "In PreBreakWarning");
+            localNow = localNow.AddSeconds(1); utcNow = utcNow.AddSeconds(1);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromSeconds(40), false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "PreBreakWarning exits on 40s short idle");
+            AssertEqual(HealthRewardEvent.None, snap.HealthRewardEvent, "PreBreakWarning short idle gives no penalty");
+            AssertEqual(1, snap.CompletedEyeCycles, "CompletedEyeCycles preserved after PreBreakWarning short idle");
+
+            // EyeCareBanner early idle exit (before countdown finishes) -> NO penalty
+            s.SedentaryMultiplier = 2;
+            sm = new SedentaryBreakStateMachine(s, localNow, utcNow);
+            AdvanceBySteps(sm, ref localNow, ref utcNow, TimeSpan.FromMinutes(25), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, sm.State, "In EyeCareBanner");
+            localNow = localNow.AddSeconds(10); utcNow = utcNow.AddSeconds(10);
+            snap = sm.Tick(localNow, utcNow, TimeSpan.FromSeconds(40), false);
+            AssertEqual(SedentaryGuardState.Working, snap.State, "EyeCareBanner pauses smoothly on early 40s idle");
+            AssertEqual(HealthRewardEvent.None, snap.HealthRewardEvent, "Early 40s idle in EyeCareBanner gives NO HP penalty");
+        }
+
+        private static void TestDailyHealthStatsRewardsRolloverAndFiveTiers()
+        {
+            // 1. Defaults and v2.4.0 JSON upgrade (missing HP & banner pos fields)
+            string v240Json = "{\"ScheduleEnabled\":true,\"StartHour\":1,\"StartMinute\":30,\"DurationMinutes\":60,\"SedentaryGuardEnabled\":true}";
+            AppSettings upgraded = AppSettings.DeserializeFromJson(v240Json);
+            AssertEqual(60, upgraded.EyeHp, "Legacy upgrade defaults EyeHp=60");
+            AssertEqual(60, upgraded.SedentaryHp, "Legacy upgrade defaults SedentaryHp=60");
+            AssertEqual(0, upgraded.EyeRemindedCount, "Legacy upgrade defaults EyeRemindedCount=0");
+            AssertEqual(0, upgraded.SedentaryCompletedCount, "Legacy upgrade defaults SedentaryCompletedCount=0");
+            AssertEqual(false, upgraded.HasCustomEyeCareBannerPos, "Legacy upgrade defaults HasCustomEyeCareBannerPos=false");
+            AssertEqual(0, upgraded.EyeCareBannerX, "Legacy upgrade defaults X=0");
+            AssertEqual(0, upgraded.EyeCareBannerY, "Legacy upgrade defaults Y=0");
+
+            // 2. Rollover + rewards + clamping 0..100
+            string today = "2026-12-24";
+            DailyHealthStats.RolloverIfNewDay(upgraded, today);
+            AssertEqual(today, upgraded.HealthStatsDate, "Date initialized");
+            AssertEqual(60, upgraded.EyeHp, "Initial EyeHp=60");
+
+            DailyHealthStats.ApplyRewardEvent(upgraded, HealthRewardEvent.EyeCareCompleted, today);
+            AssertEqual(1, upgraded.EyeRemindedCount, "Eye rem 1");
+            AssertEqual(1, upgraded.EyeCompletedCount, "Eye comp 1");
+            AssertEqual(70, upgraded.EyeHp, "Eye +10 -> 70");
+
+            DailyHealthStats.ApplyRewardEvent(upgraded, HealthRewardEvent.EyeCareSkipped, today);
+            AssertEqual(2, upgraded.EyeRemindedCount, "Eye rem 2");
+            AssertEqual(1, upgraded.EyeCompletedCount, "Eye comp stays 1");
+            AssertEqual(55, upgraded.EyeHp, "Eye -15 -> 55");
+
+            for (int i = 0; i < 10; i++) DailyHealthStats.ApplyRewardEvent(upgraded, HealthRewardEvent.EyeCareSkipped, today);
+            AssertEqual(0, upgraded.EyeHp, "Eye clamped at 0");
+
+            for (int i = 0; i < 15; i++) DailyHealthStats.ApplyRewardEvent(upgraded, HealthRewardEvent.EyeCareCompleted, today);
+            AssertEqual(100, upgraded.EyeHp, "Eye clamped at 100");
+
+            DailyHealthStats.ApplyRewardEvent(upgraded, HealthRewardEvent.SedentaryCompleted, today);
+            AssertEqual(75, upgraded.SedentaryHp, "Sedentary +15 -> 75");
+            DailyHealthStats.ApplyRewardEvent(upgraded, HealthRewardEvent.SedentarySkipped, today);
+            AssertEqual(55, upgraded.SedentaryHp, "Sedentary -20 -> 55");
+            AssertEqual(2, upgraded.SedentaryRemindedCount, "Sedentary rem 2");
+            AssertEqual(1, upgraded.SedentaryCompletedCount, "Sedentary comp 1");
+            AssertEqual("今日提醒 2 次 · 完成 1 次", DailyHealthStats.FormatDailySummaryText(2, 1), "Summary text exact");
+
+            // 3. Explicit 0 HP survives JSON round-trip (does NOT reset to 60)
+            upgraded.EyeHp = 0;
+            upgraded.HasCustomEyeCareBannerPos = true;
+            upgraded.EyeCareBannerX = -500;
+            upgraded.EyeCareBannerY = 300;
+            AppSettings roundTrip = AppSettings.DeserializeFromJson(AppSettings.SerializeToJson(upgraded));
+            AssertEqual(0, roundTrip.EyeHp, "Explicit EyeHp=0 preserved across JSON round-trip");
+            AssertEqual(true, roundTrip.HasCustomEyeCareBannerPos, "HasCustomEyeCareBannerPos round-trips");
+            AssertEqual(-500, roundTrip.EyeCareBannerX, "Negative EyeCareBannerX round-trips");
+            AssertEqual(300, roundTrip.EyeCareBannerY, "EyeCareBannerY round-trips");
+
+            // 4. Midnight rollover resets both HP to 60 and counts to 0
+            AssertEqual(true, DailyHealthStats.RolloverIfNewDay(roundTrip, "2026-12-25"), "New day triggers rollover");
+            AssertEqual("2026-12-25", roundTrip.HealthStatsDate, "Date updated");
+            AssertEqual(60, roundTrip.EyeHp, "EyeHp reset to 60");
+            AssertEqual(60, roundTrip.SedentaryHp, "SedentaryHp reset to 60");
+            AssertEqual(0, roundTrip.EyeRemindedCount, "EyeRemindedCount reset to 0");
+            AssertEqual(0, roundTrip.SedentaryRemindedCount, "SedentaryRemindedCount reset to 0");
+            AssertEqual(false, DailyHealthStats.RolloverIfNewDay(roundTrip, "2026-12-25"), "Same day does not rollover");
+
+            // 5. Preview, Test, and Night-Lock preemption NEVER emit HP events
+            AppSettings g = new AppSettings();
+            g.SedentaryGuardEnabled = true;
+            DateTime ln = new DateTime(2026, 12, 24, 14, 0, 0);
+            DateTime un = new DateTime(2026, 12, 24, 6, 0, 0, DateTimeKind.Utc);
+            SedentaryBreakStateMachine sm = new SedentaryBreakStateMachine(g, ln, un);
+
+            sm.StartEyeCarePreview(un, 5);
+            AssertEqual(HealthRewardEvent.None, sm.DismissCurrentBanner(un.AddSeconds(1)), "Preview dismiss gives None");
+            sm.StartEyeCarePreview(un, 5);
+            AssertEqual(HealthRewardEvent.None, sm.Tick(ln.AddSeconds(6), un.AddSeconds(6), TimeSpan.Zero, false).HealthRewardEvent, "Preview timeout gives None");
+
+            sm.StartSedentaryBreakTest(un.AddSeconds(10), 5);
+            AssertEqual(HealthRewardEvent.None, sm.CompleteEmergencyUnlock(un.AddSeconds(12)), "Test unlock gives None");
+            sm.StartSedentaryBreakTest(un.AddSeconds(20), 5);
+            AssertEqual(HealthRewardEvent.None, sm.Tick(ln.AddSeconds(26), un.AddSeconds(26), TimeSpan.Zero, false).HealthRewardEvent, "Test timeout gives None");
+
+            ln = ln.AddSeconds(30); un = un.AddSeconds(30);
+            AdvanceBySteps(sm, ref ln, ref un, TimeSpan.FromMinutes(25), TimeSpan.FromMinutes(1), TimeSpan.Zero, false);
+            AssertEqual(SedentaryGuardState.EyeCareBanner, sm.State, "In EyeCareBanner");
+            AssertEqual(HealthRewardEvent.None, sm.Tick(ln.AddSeconds(1), un.AddSeconds(1), TimeSpan.Zero, true).HealthRewardEvent, "Night lock preempt gives None");
+
+            // 6. Exact 5-tier color & Traditional Chinese copy check
+            HealthTierInfo eyeLow = DailyHealthStats.GetTierColorAndMessage(39, 3, false);
+            AssertEqual("#FB7185", eyeLow.ColorHex, "Low hex");
+            AssertEqual("不要太辛苦了，還是要顧一下眼睛", eyeLow.Message, "Eye low copy");
+
+            HealthTierInfo sedLow = DailyHealthStats.GetTierColorAndMessage(0, 2, true);
+            AssertEqual("#FB7185", sedLow.ColorHex, "Low 0 hex");
+            AssertEqual("不要太辛苦了，記得起來走一走", sedLow.Message, "Sedentary low copy");
+
+            HealthTierInfo mid0 = DailyHealthStats.GetTierColorAndMessage(60, 0, false);
+            AssertEqual("#38BDF8", mid0.ColorHex, "Mid hex");
+            AssertEqual("今天剛起步，保持好節奏", mid0.Message, "Mid 0-reminded copy");
+
+            HealthTierInfo midPos = DailyHealthStats.GetTierColorAndMessage(69, 2, true);
+            AssertEqual("還不錯，再多休息一下會更穩", midPos.Message, "Mid >0-reminded copy");
+
+            HealthTierInfo good = DailyHealthStats.GetTierColorAndMessage(70, 1, false);
+            AssertEqual("#4ADE80", good.ColorHex, "Good hex");
+            AssertEqual("很棒！", good.Message, "Good copy");
+
+            HealthTierInfo great = DailyHealthStats.GetTierColorAndMessage(85, 2, false);
+            AssertEqual("#34D399", great.ColorHex, "Great hex");
+            AssertEqual("超棒！", great.Message, "Great copy");
+
+            HealthTierInfo full = DailyHealthStats.GetTierColorAndMessage(95, 4, true);
+            AssertEqual("#22C55E", full.ColorHex, "Perfect start hex");
+            AssertEqual("#7DD3FC", full.GradientEndHex, "Perfect end hex");
+            AssertEqual("超完美！", full.Message, "Perfect copy");
+        }
+
+        private static void TestDisplayDraggableBannerClampAndResolve()
+        {
+            Rectangle primary = new Rectangle(0, 0, 1920, 1040);
+            Rectangle leftSecondary = new Rectangle(-1920, 0, 1920, 1040);
+            Rectangle[] dual = new Rectangle[] { primary, leftSecondary };
+            Size banner = new Size(560, 52);
+
+            // Clamp outside top-right of primary
+            Point clampedTr = DisplayLayoutHelper.ClampBannerLocationToWorkingAreas(new Point(2500, -100), banner, dual);
+            AssertEqual(new Point(1360, 0), clampedTr, "Clamped to primary top-right bound");
+
+            // Clamp outside bottom-left of left negative-X secondary monitor
+            Point clampedBl = DisplayLayoutHelper.ClampBannerLocationToWorkingAreas(new Point(-2400, 1500), banner, dual);
+            AssertEqual(new Point(-1920, 988), clampedBl, "Clamped to left secondary bottom-left bound");
+
+            // Valid drag inside secondary monitor stays untouched
+            Point validLeft = DisplayLayoutHelper.ClampBannerLocationToWorkingAreas(new Point(-1200, 200), banner, dual);
+            AssertEqual(new Point(-1200, 200), validLeft, "Valid location inside left monitor unchanged");
+
+            // Resolve: no custom pos -> primary bottom-center
+            Point expectedDefault = DisplayLayoutHelper.CalculateBottomCenterBannerLocation(primary, banner, 18);
+            AssertEqual(
+                expectedDefault,
+                DisplayLayoutHelper.ResolveEyeCareBannerLocation(false, -1200, 200, banner, primary, dual, 18),
+                "No custom pos falls back to primary bottom-center");
+
+            // Resolve: custom pos inside secondary -> restored verbatim
+            AssertEqual(
+                new Point(-1200, 200),
+                DisplayLayoutHelper.ResolveEyeCareBannerLocation(true, -1200, 200, banner, primary, dual, 18),
+                "Valid custom pos on secondary monitor restored");
+
+            // Resolve: secondary monitor unplugged -> falls back to primary bottom-center
+            AssertEqual(
+                expectedDefault,
+                DisplayLayoutHelper.ResolveEyeCareBannerLocation(true, -1200, 200, banner, primary, new Rectangle[] { primary }, 18),
+                "Disconnected monitor custom pos falls back to primary bottom-center");
+
+            // Resolve: partially outside screen edge -> falls back to primary bottom-center
+            AssertEqual(
+                expectedDefault,
+                DisplayLayoutHelper.ResolveEyeCareBannerLocation(true, 1700, 200, banner, primary, new Rectangle[] { primary }, 18),
+                "Partially out-of-bounds custom pos falls back to primary bottom-center");
         }
     }
 }

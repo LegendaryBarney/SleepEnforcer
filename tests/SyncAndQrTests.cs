@@ -64,6 +64,9 @@ namespace SleepEnforcer.Tests
             RunTest("SyncCoordinator: StateExchange reconnect convergence, Unpair, and time skew", TestReconnectUnpairAndTimeSkew);
             RunTest("SyncCoordinator: Loopback UDP SEP1 probe -> unicast SEB1 reply", TestLoopbackUdpDiscovery);
             RunTest("SyncCoordinator: Non-RFC1918 loopback rejected when test flag false", TestDisallowLoopbackInProdMode);
+            RunTest("SyncProtocol: rejectedNightLockActive optional & legacy WorkGuard 5-key compat", TestProtocolRejectedFlagAndLegacyWorkGuardCompat);
+            RunTest("SyncCoordinator: 0 vs 0 initial convergence stamping & LastSyncUtcUpdated event", TestZeroVsZeroInitialConvergenceAndLastSyncEvent);
+            RunTest("SyncCoordinator: 45s liveness window, EOF non-offline, and pending local push", TestLiveness45sWindowEofNonOfflineAndPendingPush);
 
             RunTest("QrCodeEncoder: Versions 1-10 capacity, format/version BCH, RS syndromes, and Bitmap", TestQrCodeEncoderFull);
 
@@ -790,8 +793,13 @@ namespace SleepEnforcer.Tests
 
                     SyncMsgType replyType;
                     string replyJson;
-                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out replyType, out replyJson), "Read SyncAck");
-                    AssertEqual(SyncMsgType.SyncAck, replyType, "Expected SyncAck");
+                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out replyType, out replyJson), "Read single StateExchange reply");
+                    AssertEqual(SyncMsgType.StateExchange, replyType, "Expected single StateExchange reply (no leading SyncAck)");
+                    StateExchangePayload replyState;
+                    AssertTrue(SyncProtocol.TryDeserializeStateExchange(replyJson, out replyState), "Parse StateExchange reply");
+                    AssertEqual(false, replyState.RejectedNightLockActive, "Not rejected");
+                    AssertEqual(0, replyState.NightSchedule.StartHour, "Reply carries merged StartHour 0");
+                    AssertEqual(45, replyState.NightSchedule.StartMinute, "Reply carries merged StartMinute 45");
                     AssertTrue(settingsAppliedEv.WaitOne(2000), "RemoteSettingsApplied fired");
 
                     // Send ActivityReset twice with same eventId -> deduped to 1 callback!
@@ -893,19 +901,22 @@ namespace SleepEnforcer.Tests
                     stream.Write(frame, 0, frame.Length);
                     stream.Flush();
 
-                    SyncMsgType t1, t2;
-                    string j1, j2;
-                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out t1, out j1), "Read SyncAck");
-                    AssertEqual(SyncMsgType.SyncAck, t1, "First reply SyncAck");
-                    SyncAckPayload ack;
-                    AssertTrue(SyncProtocol.TryDeserializeSyncAck(j1, out ack), "Parse ack");
-                    AssertEqual(true, ack.RejectedNightLockActive, "Downgrade rejected");
+                    SyncMsgType t1;
+                    string j1;
+                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out t1, out j1), "Read single StateExchange reply");
+                    AssertEqual(SyncMsgType.StateExchange, t1, "Single reply must be StateExchange (no leading SyncAck)");
+                    StateExchangePayload reply;
+                    AssertTrue(SyncProtocol.TryDeserializeStateExchange(j1, out reply), "Parse StateExchange reply");
+                    AssertEqual(true, reply.RejectedNightLockActive, "Downgrade rejected flagged in StateExchange");
+                    AssertEqual(lockEndMs, reply.ActiveScheduledLockEndMs, "StateExchange carries host lockEndMs");
+                    AssertEqual(true, reply.NightSchedule.ScheduleEnabled, "Host schedule stays enabled");
+                    AssertEqual(1, reply.NightSchedule.StartHour, "Host StartHour stays 1");
 
-                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out t2, out j2), "Read LockAlign");
-                    AssertEqual(SyncMsgType.LockAlign, t2, "Second reply LockAlign");
-                    LockAlignPayload align;
-                    AssertTrue(SyncProtocol.TryDeserializeLockAlign(j2, out align), "Parse LockAlign");
-                    AssertEqual(lockEndMs, align.ActiveScheduledLockEndMs, "LockAlign end matches host");
+                    // Ensure NO trailing extra SyncAck or LockAlign frame was sent.
+                    stream.ReadTimeout = 150;
+                    SyncMsgType extraType;
+                    string extraJson;
+                    AssertEqual(false, ReadNextSes1(stream, encKey, macKey, nowMs, out extraType, out extraJson), "No extra frame after single StateExchange");
                 }
             }
         }
@@ -944,7 +955,7 @@ namespace SleepEnforcer.Tests
                 AssertEqual(true, coord.GetStatusSnapshot().IsTimeSkewError, "Time skew flagged");
                 AssertEqual(SyncConstants.TimeSkewErrorMessage, coord.GetStatusSnapshot().LastErrorMessage, "Time skew localized msg");
 
-                // Reconnect with StateExchange -> receives SyncAck + StateExchange (no echo loop)
+                // Reconnect with StateExchange -> receives SINGLE StateExchange reply (no leading SyncAck, no echo loop)
                 using (TcpClient client = new TcpClient("127.0.0.1", coord.TcpListenPort))
                 using (NetworkStream stream = client.GetStream())
                 {
@@ -954,12 +965,15 @@ namespace SleepEnforcer.Tests
                     stream.Write(stFrame, 0, stFrame.Length);
                     stream.Flush();
 
-                    SyncMsgType t1, t2;
-                    string j1, j2;
-                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out t1, out j1), "Read SyncAck");
-                    AssertEqual(SyncMsgType.SyncAck, t1, "Reply 1 SyncAck");
-                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out t2, out j2), "Read host StateExchange");
-                    AssertEqual(SyncMsgType.StateExchange, t2, "Reply 2 StateExchange");
+                    SyncMsgType t1;
+                    string j1;
+                    AssertTrue(ReadNextSes1(stream, encKey, macKey, nowMs, out t1, out j1), "Read single host StateExchange");
+                    AssertEqual(SyncMsgType.StateExchange, t1, "Single reply must be StateExchange");
+                    stream.ReadTimeout = 150;
+                    SyncMsgType extraType;
+                    string extraJson;
+                    AssertEqual(false, ReadNextSes1(stream, encKey, macKey, nowMs, out extraType, out extraJson), "No extra frame after single StateExchange");
+                    stream.ReadTimeout = 3000;
 
                     // Send Unpair
                     byte[] unpFrame = SyncCrypto.BuildSes1Packet(SyncMsgType.Unpair, nowMs, SyncCrypto.GenerateRandomBytes(16), SyncCrypto.GenerateRandomBytes(16), encKey, macKey, SyncProtocol.SerializeUnpair(new UnpairPayload { DeviceId = "9f8e7d6c5b4a3210", Reason = "user_unpair" }));
@@ -1080,6 +1094,359 @@ namespace SleepEnforcer.Tests
                 AssertEqual(expectedPx, bmp.Height, "Bitmap height includes 4-module quiet zone");
                 AssertEqual(Color.FromArgb(255, 255, 255), bmp.GetPixel(0, 0), "Top-left quiet zone white");
                 AssertEqual(Color.FromArgb(0, 0, 0), bmp.GetPixel(4 * 4, 4 * 4), "Top-left finder corner black");
+            }
+        }
+
+        private static void TestProtocolRejectedFlagAndLegacyWorkGuardCompat()
+        {
+            // 1. rejectedNightLockActive omitted when false, emitted when true
+            StateExchangePayload normal = new StateExchangePayload
+            {
+                DeviceId = "abcd0123",
+                DeviceName = "PC",
+                SentAtMs = 1766323200000L,
+                Flags = new SyncCategoryFlags(true, true, true, true),
+                ActiveScheduledLockEndMs = 0L,
+                RejectedNightLockActive = false,
+                WorkGuard = new WorkGuardSyncData
+                {
+                    UpdatedAtMs = 100L,
+                    SourceDeviceId = "abcd0123",
+                    Enabled = true,
+                    WorkStartHour = 11,
+                    WorkStartMinute = 45,
+                    WorkEndHour = 22,
+                    WorkEndMinute = 15,
+                    WorkDaysMask = 127,
+                    EyeIntervalMinutes = 30,
+                    EyeDurationSeconds = 50,
+                    SedentaryMultiplier = 3,
+                    SedentaryBreakMinutes = 8
+                }
+            };
+            string normalJson = SyncProtocol.SerializeStateExchange(normal);
+            AssertEqual(false, normalJson.Contains("rejectedNightLockActive"), "rejectedNightLockActive omitted when false");
+            AssertTrue(normalJson.Contains("\"workStartHour\":9"), "Legacy default workStartHour=9 emitted");
+            AssertTrue(normalJson.Contains("\"workStartMinute\":0"), "Legacy default workStartMinute=0 emitted");
+            AssertTrue(normalJson.Contains("\"workEndHour\":18"), "Legacy default workEndHour=18 emitted");
+            AssertTrue(normalJson.Contains("\"workEndMinute\":0"), "Legacy default workEndMinute=0 emitted");
+            AssertTrue(normalJson.Contains("\"workDaysMask\":62"), "Legacy default workDaysMask=62 emitted");
+
+            normal.RejectedNightLockActive = true;
+            string rejectedJson = SyncProtocol.SerializeStateExchange(normal);
+            AssertTrue(rejectedJson.Contains("\"rejectedNightLockActive\":true"), "rejectedNightLockActive emitted when true");
+
+            StateExchangePayload parsedRejected;
+            AssertTrue(SyncProtocol.TryDeserializeStateExchange(rejectedJson, out parsedRejected), "Parse rejectedNightLockActive=true");
+            AssertEqual(true, parsedRejected.RejectedNightLockActive, "rejectedNightLockActive decoded true");
+            AssertEqual(30, parsedRejected.WorkGuard.EyeIntervalMinutes, "Real WorkGuard interval preserved");
+            AssertEqual(62, parsedRejected.WorkGuard.WorkDaysMask, "Legacy mask normalized to default");
+
+            // 2. Non-bool rejectedNightLockActive rejected
+            string badRejectedJson = rejectedJson.Replace("\"rejectedNightLockActive\":true", "\"rejectedNightLockActive\":\"yes\"");
+            StateExchangePayload badOut;
+            AssertEqual(false, SyncProtocol.TryDeserializeStateExchange(badRejectedJson, out badOut), "Non-bool rejectedNightLockActive rejected");
+
+            // 3. Decoding workGuard WITHOUT the 5 legacy keys succeeds cleanly
+            string slimJson =
+                "{\"deviceId\":\"abcd0123\",\"deviceName\":\"Phone\",\"sentAtMs\":1766323200000," +
+                "\"flags\":{\"night\":true,\"audio\":true,\"work\":true,\"activity\":true}," +
+                "\"activeScheduledLockEndMs\":0," +
+                "\"workGuard\":{\"updatedAtMs\":500,\"sourceDeviceId\":\"abcd0123\",\"enabled\":true," +
+                "\"eyeIntervalMinutes\":20,\"eyeDurationSeconds\":35,\"sedentaryMultiplier\":2,\"sedentaryBreakMinutes\":6}}";
+            StateExchangePayload slimOut;
+            AssertTrue(SyncProtocol.TryDeserializeStateExchange(slimJson, out slimOut), "Missing legacy 5 workGuard keys accepted");
+            AssertEqual(false, slimOut.RejectedNightLockActive, "Missing rejectedNightLockActive defaults false");
+            AssertEqual(true, slimOut.WorkGuard.Enabled, "Slim workGuard enabled preserved");
+            AssertEqual(20, slimOut.WorkGuard.EyeIntervalMinutes, "Slim workGuard eyeInterval preserved");
+            AssertEqual(9, slimOut.WorkGuard.WorkStartHour, "Missing legacy hour defaulted to 9");
+            AssertEqual(62, slimOut.WorkGuard.WorkDaysMask, "Missing legacy mask defaulted to 62");
+
+            // 4. Out-of-range legacy ints safely ignored
+            string wildLegacyJson =
+                "{\"deviceId\":\"abcd0123\",\"deviceName\":\"Old\",\"sentAtMs\":1766323200000," +
+                "\"flags\":{\"night\":true,\"audio\":true,\"work\":true,\"activity\":true}," +
+                "\"activeScheduledLockEndMs\":0," +
+                "\"workGuard\":{\"updatedAtMs\":500,\"sourceDeviceId\":\"abcd0123\",\"enabled\":false," +
+                "\"workStartHour\":99,\"workStartMinute\":-5,\"workEndHour\":200,\"workEndMinute\":99,\"workDaysMask\":999," +
+                "\"eyeIntervalMinutes\":25,\"eyeDurationSeconds\":40,\"sedentaryMultiplier\":2,\"sedentaryBreakMinutes\":5}}";
+            StateExchangePayload wildOut;
+            AssertTrue(SyncProtocol.TryDeserializeStateExchange(wildLegacyJson, out wildOut), "Out-of-range legacy fields safely ignored");
+            AssertEqual(9, wildOut.WorkGuard.WorkStartHour, "Ignored legacy start hour defaults 9");
+            AssertEqual(62, wildOut.WorkGuard.WorkDaysMask, "Ignored legacy mask defaults 62");
+        }
+
+        private static void TestZeroVsZeroInitialConvergenceAndLastSyncEvent()
+        {
+            // Verify ApplyRemoteState does NOT overwrite local deprecated work-window fields
+            AppSettings localWork = new AppSettings();
+            localWork.SyncPaired = true;
+            localWork.WorkStartHour = 10;
+            localWork.WorkEndHour = 19;
+            localWork.WorkEnabledDays = new bool[] { true, false, true, false, true, false, true };
+            localWork.MarkWorkGuardModified(100L);
+            StateExchangePayload remoteWork = new StateExchangePayload
+            {
+                DeviceId = "peer",
+                SentAtMs = 5000L,
+                Flags = new SyncCategoryFlags(false, false, true, false),
+                WorkGuard = new WorkGuardSyncData
+                {
+                    UpdatedAtMs = 5000L,
+                    SourceDeviceId = "peer",
+                    Enabled = true,
+                    WorkStartHour = 8,
+                    WorkEndHour = 17,
+                    WorkDaysMask = 62,
+                    EyeIntervalMinutes = 30,
+                    EyeDurationSeconds = 45,
+                    SedentaryMultiplier = 3,
+                    SedentaryBreakMinutes = 7
+                }
+            };
+            SyncConflictResolver.ApplyRemoteState(localWork, remoteWork, 5000L, 0L, true, TimeZoneInfo.Utc);
+            AssertEqual(true, localWork.SedentaryGuardEnabled, "Active work field applied");
+            AssertEqual(30, localWork.EyeCareIntervalMinutes, "Active interval applied");
+            AssertEqual(10, localWork.WorkStartHour, "Legacy WorkStartHour untouched");
+            AssertEqual(19, localWork.WorkEndHour, "Legacy WorkEndHour untouched");
+            AssertEqual(true, localWork.WorkEnabledDays[0], "Legacy WorkEnabledDays untouched");
+
+            // End-to-end 0 vs 0 initial convergence over loopback
+            DateTime fixedNow = new DateTime(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc);
+            long nowMs = SyncPlatformHelper.ToEpochMs(fixedNow);
+            AppSettings hostSettings = new AppSettings();
+            hostSettings.DeviceId = "aaaa1111bbbb2222";
+            hostSettings.StartHour = 2;
+            hostSettings.StartMinute = 0;
+            hostSettings.MusicVolumePercent = 75;
+            hostSettings.EyeCareIntervalMinutes = 30;
+            // All three category timestamps intentionally left empty (0)!
+
+            ManualResetEvent settingsChangedEv = new ManualResetEvent(false);
+            ManualResetEvent lastSyncUpdatedEv = new ManualResetEvent(false);
+            string persistedLastSync = "";
+            string persistedPeerIp = "";
+
+            using (SyncCoordinator coord = new SyncCoordinator(
+                hostSettings, new FakeKeyProtector(), delegate { return fixedNow; }, delegate { return 0L; },
+                TimeZoneInfo.Utc, 0, 0, false, true, true))
+            {
+                coord.RemoteSettingsApplied += delegate(AppSettings updated, SyncMergeResult merge)
+                {
+                    if (!string.IsNullOrEmpty(updated.NightScheduleUpdatedAtUtc)
+                        && !string.IsNullOrEmpty(updated.AudioPrefsUpdatedAtUtc)
+                        && !string.IsNullOrEmpty(updated.WorkGuardUpdatedAtUtc))
+                    {
+                        settingsChangedEv.Set();
+                    }
+                };
+                coord.LastSyncUtcUpdated += delegate(string iso, string ip)
+                {
+                    persistedLastSync = iso;
+                    persistedPeerIp = ip;
+                    lastSyncUpdatedEv.Set();
+                };
+                coord.Start();
+
+                PairingSessionInfo session = coord.StartPairingSession();
+                SyncPairingClientResult pairRes = SyncCoordinator.RunPairingClient(
+                    "127.0.0.1", coord.TcpListenPort, "pin", "", Encoding.UTF8.GetBytes(session.Pin6),
+                    "9f8e7d6c5b4a3210", "Phone", "android", new SyncCategoryFlags(), nowMs, true);
+                AssertTrue(pairRes.Success, "Paired");
+
+                byte[] encKey = SyncCrypto.DeriveEncKey(pairRes.MasterKey);
+                byte[] macKey = SyncCrypto.DeriveMacKey(pairRes.MasterKey);
+
+                // Round 1: Android sends ts=0 with 01:30 -> Windows wins 0 vs 0 AND stamps nowMs!
+                using (TcpClient c1 = new TcpClient("127.0.0.1", coord.TcpListenPort))
+                using (NetworkStream s1 = c1.GetStream())
+                {
+                    s1.ReadTimeout = 3000;
+                    StateExchangePayload androidZero = new StateExchangePayload
+                    {
+                        DeviceId = "9f8e7d6c5b4a3210",
+                        DeviceName = "Phone",
+                        SentAtMs = nowMs,
+                        Flags = new SyncCategoryFlags(true, true, true, true),
+                        NightSchedule = new NightScheduleSyncData { UpdatedAtMs = 0L, SourceDeviceId = "", ScheduleEnabled = true, StartHour = 1, StartMinute = 30, DurationMinutes = 60, EnabledDaysMask = 127, PreWarningMinutes = 5, ReminderMessage = "phone" },
+                        AudioPrefs = new AudioPrefsSyncData { UpdatedAtMs = 0L, SourceDeviceId = "", ReminderMode = "AudioOnly", MusicVolumePercent = 40, AutoMuteOnLock = true },
+                        WorkGuard = new WorkGuardSyncData { UpdatedAtMs = 0L, SourceDeviceId = "", Enabled = false, EyeIntervalMinutes = 20, EyeDurationSeconds = 30, SedentaryMultiplier = 2, SedentaryBreakMinutes = 5 }
+                    };
+                    byte[] f1 = SyncCrypto.BuildSes1Packet(SyncMsgType.StateExchange, nowMs, SyncCrypto.GenerateRandomBytes(16), SyncCrypto.GenerateRandomBytes(16), encKey, macKey, SyncProtocol.SerializeStateExchange(androidZero));
+                    s1.Write(f1, 0, f1.Length);
+                    s1.Flush();
+
+                    SyncMsgType t1;
+                    string j1;
+                    AssertTrue(ReadNextSes1(s1, encKey, macKey, nowMs, out t1, out j1), "Read round 1 reply");
+                    AssertEqual(SyncMsgType.StateExchange, t1, "Single StateExchange reply");
+                    StateExchangePayload reply1;
+                    AssertTrue(SyncProtocol.TryDeserializeStateExchange(j1, out reply1), "Deserialize round 1 reply");
+                    AssertEqual(2, reply1.NightSchedule.StartHour, "Windows 02:00 wins 0 vs 0");
+                    AssertEqual(nowMs, reply1.NightSchedule.UpdatedAtMs, "Night stamped with nowMs");
+                    AssertEqual("aaaa1111bbbb2222", reply1.NightSchedule.SourceDeviceId, "Night stamped with host DeviceId");
+                    AssertEqual(75, reply1.AudioPrefs.MusicVolumePercent, "Windows audio wins 0 vs 0");
+                    AssertEqual(nowMs, reply1.AudioPrefs.UpdatedAtMs, "Audio stamped with nowMs");
+                    AssertEqual(30, reply1.WorkGuard.EyeIntervalMinutes, "Windows work wins 0 vs 0");
+                    AssertEqual(nowMs, reply1.WorkGuard.UpdatedAtMs, "Work stamped with nowMs");
+                    AssertTrue(settingsChangedEv.WaitOne(2000), "RemoteSettingsApplied fired to persist 0 vs 0 stamps");
+                }
+
+                // Round 2: Android sends older/same timestamp (merge.SettingsChanged == false) -> LastSyncUtcUpdated MUST fire!
+                using (TcpClient c2 = new TcpClient("127.0.0.1", coord.TcpListenPort))
+                using (NetworkStream s2 = c2.GetStream())
+                {
+                    s2.ReadTimeout = 3000;
+                    StateExchangePayload androidOlder = new StateExchangePayload
+                    {
+                        DeviceId = "9f8e7d6c5b4a3210",
+                        DeviceName = "Phone",
+                        SentAtMs = nowMs,
+                        Flags = new SyncCategoryFlags(true, true, true, true),
+                        NightSchedule = new NightScheduleSyncData { UpdatedAtMs = nowMs - 1000L, SourceDeviceId = "9f8e7d6c5b4a3210", ScheduleEnabled = true, StartHour = 1, StartMinute = 0, DurationMinutes = 60, EnabledDaysMask = 127, PreWarningMinutes = 5, ReminderMessage = "old" }
+                    };
+                    byte[] f2 = SyncCrypto.BuildSes1Packet(SyncMsgType.StateExchange, nowMs, SyncCrypto.GenerateRandomBytes(16), SyncCrypto.GenerateRandomBytes(16), encKey, macKey, SyncProtocol.SerializeStateExchange(androidOlder));
+                    s2.Write(f2, 0, f2.Length);
+                    s2.Flush();
+
+                    SyncMsgType t2;
+                    string j2;
+                    AssertTrue(ReadNextSes1(s2, encKey, macKey, nowMs, out t2, out j2), "Read round 2 reply");
+                    AssertTrue(lastSyncUpdatedEv.WaitOne(2000), "LastSyncUtcUpdated fired even when SettingsChanged == false");
+                    AssertTrue(!string.IsNullOrEmpty(persistedLastSync), "LastSyncUtc ISO populated");
+                    AssertEqual("127.0.0.1", persistedPeerIp, "Peer IP populated");
+                }
+            }
+        }
+
+        private static void TestLiveness45sWindowEofNonOfflineAndPendingPush()
+        {
+            DateTime virtualNow = new DateTime(2026, 12, 24, 15, 0, 0, DateTimeKind.Utc);
+            object clockLock = new object();
+            Func<DateTime> clock = delegate { lock (clockLock) { return virtualNow; } };
+            Action<int> advanceSec = delegate(int sec) { lock (clockLock) { virtualNow = virtualNow.AddSeconds(sec); } };
+
+            AppSettings hostSettings = new AppSettings();
+            hostSettings.DeviceId = "1234567890abcdef";
+            List<SyncConnectionState> statesAfterPair = new List<SyncConnectionState>();
+            bool tracking = false;
+            object historyLock = new object();
+
+            using (SyncCoordinator coord = new SyncCoordinator(
+                hostSettings, new FakeKeyProtector(), clock, delegate { return 0L; },
+                TimeZoneInfo.Utc, 0, 0, false, true, true))
+            {
+                coord.StatusChanged += delegate(SyncStatusSnapshot snap)
+                {
+                    lock (historyLock)
+                    {
+                        if (tracking)
+                        {
+                            statesAfterPair.Add(snap.State);
+                        }
+                    }
+                };
+                coord.Start();
+
+                PairingSessionInfo session = coord.StartPairingSession();
+                long pairMs = SyncPlatformHelper.ToEpochMs(clock());
+                SyncPairingClientResult pairRes = SyncCoordinator.RunPairingClient(
+                    "127.0.0.1", coord.TcpListenPort, "pin", "", Encoding.UTF8.GetBytes(session.Pin6),
+                    "9f8e7d6c5b4a3210", "Phone", "android", new SyncCategoryFlags(), pairMs, true);
+                AssertTrue(pairRes.Success, "Paired");
+
+                lock (historyLock) { tracking = true; }
+                // Wait briefly for server EOF handler after RunPairingClient closed its socket.
+                Thread.Sleep(250);
+                AssertEqual(SyncConnectionState.Connected, coord.GetStatusSnapshot().State, "Remains Connected after pairing socket EOF");
+
+                byte[] encKey = SyncCrypto.DeriveEncKey(pairRes.MasterKey);
+                byte[] macKey = SyncCrypto.DeriveMacKey(pairRes.MasterKey);
+
+                // Perform 3 short-lived exchanges at +10s, +20s, +30s
+                for (int round = 0; round < 3; round++)
+                {
+                    advanceSec(10);
+                    long nowMs = SyncPlatformHelper.ToEpochMs(clock());
+                    using (TcpClient c = new TcpClient("127.0.0.1", coord.TcpListenPort))
+                    using (NetworkStream s = c.GetStream())
+                    {
+                        s.ReadTimeout = 3000;
+                        StateExchangePayload st = SyncConflictResolver.BuildStateExchangePayload(new AppSettings { DeviceId = "9f8e7d6c5b4a3210" }, nowMs, 0L);
+                        byte[] frame = SyncCrypto.BuildSes1Packet(SyncMsgType.StateExchange, nowMs, SyncCrypto.GenerateRandomBytes(16), SyncCrypto.GenerateRandomBytes(16), encKey, macKey, SyncProtocol.SerializeStateExchange(st));
+                        s.Write(frame, 0, frame.Length);
+                        s.Flush();
+                        SyncMsgType rt;
+                        string rj;
+                        AssertTrue(ReadNextSes1(s, encKey, macKey, nowMs, out rt, out rj), "Read round " + round);
+                    }
+                    Thread.Sleep(100);
+                    AssertEqual(SyncConnectionState.Connected, coord.GetStatusSnapshot().State, "Still Connected after short-lived EOF round " + round);
+                }
+
+                lock (historyLock)
+                {
+                    for (int i = 0; i < statesAfterPair.Count; i++)
+                    {
+                        AssertTrue(statesAfterPair[i] != SyncConnectionState.Offline, "Must have ZERO Offline flashes during short-lived exchanges");
+                    }
+                }
+
+                // Pending local push flag set when no active socket, cleared after StateExchange reply
+                AppSettings modified = hostSettings.Clone();
+                modified.SyncPaired = true;
+                modified.SyncPairedKeyProtected = new FakeKeyProtector().Protect(pairRes.MasterKey);
+                modified.SyncPeerDeviceId = "9f8e7d6c5b4a3210";
+                modified.StartHour = 3;
+                modified.MarkNightScheduleModified(SyncPlatformHelper.ToEpochMs(clock()));
+                AssertEqual(false, coord.NotifyLocalSettingsChanged(modified), "No active socket push returns false");
+                AssertEqual(true, coord.HasPendingLocalPush, "HasPendingLocalPush set true");
+
+                long pushNowMs = SyncPlatformHelper.ToEpochMs(clock());
+                using (TcpClient c = new TcpClient("127.0.0.1", coord.TcpListenPort))
+                using (NetworkStream s = c.GetStream())
+                {
+                    s.ReadTimeout = 3000;
+                    StateExchangePayload st = SyncConflictResolver.BuildStateExchangePayload(new AppSettings { DeviceId = "9f8e7d6c5b4a3210" }, pushNowMs, 0L);
+                    byte[] frame = SyncCrypto.BuildSes1Packet(SyncMsgType.StateExchange, pushNowMs, SyncCrypto.GenerateRandomBytes(16), SyncCrypto.GenerateRandomBytes(16), encKey, macKey, SyncProtocol.SerializeStateExchange(st));
+                    s.Write(frame, 0, frame.Length);
+                    s.Flush();
+                    SyncMsgType rt;
+                    string rj;
+                    AssertTrue(ReadNextSes1(s, encKey, macKey, pushNowMs, out rt, out rj), "Read reply after pending push");
+                    StateExchangePayload replyPayload;
+                    AssertTrue(SyncProtocol.TryDeserializeStateExchange(rj, out replyPayload), "Parse reply after pending push");
+                    AssertEqual(3, replyPayload.NightSchedule.StartHour, "Pending local change delivered in next StateExchange reply");
+                }
+                Thread.Sleep(100);
+                AssertEqual(false, coord.HasPendingLocalPush, "HasPendingLocalPush cleared after reply write");
+
+                // Liveness boundary: +44s STILL Connected; +46s transitions to Offline!
+                advanceSec(44);
+                coord.EvaluateLiveness();
+                AssertEqual(SyncConnectionState.Connected, coord.GetStatusSnapshot().State, "At +44s still Connected");
+
+                advanceSec(2);
+                coord.EvaluateLiveness();
+                SyncStatusSnapshot offlineSnap = coord.GetStatusSnapshot();
+                AssertEqual(SyncConnectionState.Offline, offlineSnap.State, "At +46s transitions to Offline");
+                AssertEqual(true, offlineSnap.IsFirewallHintVisible, "Firewall hint shown after >45s timeout");
+
+                // Next contact recovers smoothly to Connected
+                long recoverMs = SyncPlatformHelper.ToEpochMs(clock());
+                using (TcpClient c = new TcpClient("127.0.0.1", coord.TcpListenPort))
+                using (NetworkStream s = c.GetStream())
+                {
+                    s.ReadTimeout = 3000;
+                    StateExchangePayload st = SyncConflictResolver.BuildStateExchangePayload(new AppSettings { DeviceId = "9f8e7d6c5b4a3210" }, recoverMs, 0L);
+                    byte[] frame = SyncCrypto.BuildSes1Packet(SyncMsgType.StateExchange, recoverMs, SyncCrypto.GenerateRandomBytes(16), SyncCrypto.GenerateRandomBytes(16), encKey, macKey, SyncProtocol.SerializeStateExchange(st));
+                    s.Write(frame, 0, frame.Length);
+                    s.Flush();
+                    SyncMsgType rt;
+                    string rj;
+                    AssertTrue(ReadNextSes1(s, encKey, macKey, recoverMs, out rt, out rj), "Read recover reply");
+                }
+                AssertEqual(SyncConnectionState.Connected, coord.GetStatusSnapshot().State, "Recovered to Connected");
             }
         }
 
