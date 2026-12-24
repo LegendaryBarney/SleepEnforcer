@@ -54,13 +54,18 @@ class WorkGuardStateMachineTest {
         assertFalse(snap.shouldEmitEyeCareStartEvent)
         assertEquals(Duration.ofSeconds(30), snap.phaseRemaining)
 
-        // Banner ends -> back to Working, completedEyeCycles = 1
+        // Banner ends -> back to Working, completedEyeCycles = 1, single-edge EyeCareCompleted
         val afterBanner = baseInstant.plusSeconds(25 * 60 + 40)
         val afterBannerLocal = baseLocal.plusMinutes(25).plusSeconds(40)
         snap = sm.tick(afterBannerLocal, afterBanner, true, false, false)
         assertEquals(WorkGuardState.Working, snap.state)
         assertEquals(1, snap.completedEyeCycles)
         assertTrue(snap.isNextCycleSedentaryBreak)
+        assertEquals(HealthRewardEvent.EyeCareCompleted, snap.healthRewardEvent)
+
+        // Next tick does NOT re-emit EyeCareCompleted
+        snap = sm.tick(afterBannerLocal.plusSeconds(1), afterBanner.plusSeconds(1), true, false, false)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
 
         // 24m30s later -> PreBreakWarning (30s left before big break)
         snap = sm.tick(
@@ -72,9 +77,11 @@ class WorkGuardStateMachineTest {
         assertTrue(snap.shouldEmitPreBreakWarningEvent)
         assertTrue(snap.shouldShowBanner)
         assertEquals(Duration.ofSeconds(30), snap.phaseRemaining)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
 
-        // Dismissing 30s warning hides banner but NEVER skips the big break
-        sm.dismissCurrentBanner(afterBanner.plusSeconds(24 * 60 + 35))
+        // Dismissing 30s warning hides banner, emits ZERO HP penalty, and NEVER skips the big break
+        val preBreakDismissEvent = sm.dismissCurrentBanner(afterBanner.plusSeconds(24 * 60 + 35))
+        assertEquals(HealthRewardEvent.None, preBreakDismissEvent)
         snap = sm.tick(
             afterBannerLocal.plusSeconds(24 * 60 + 40),
             afterBanner.plusSeconds(24 * 60 + 40),
@@ -83,6 +90,7 @@ class WorkGuardStateMachineTest {
         assertEquals(WorkGuardState.PreBreakWarning, snap.state)
         assertFalse(snap.shouldShowBanner)
         assertFalse(snap.shouldEmitPreBreakWarningEvent)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
 
         // 20s later -> SedentaryBreakLock (5m)
         val lockStart = afterBanner.plusSeconds(25 * 60)
@@ -90,11 +98,17 @@ class WorkGuardStateMachineTest {
         assertEquals(WorkGuardState.SedentaryBreakLock, snap.state)
         assertTrue(snap.shouldShowOverlay)
         assertEquals(Duration.ofMinutes(5), snap.phaseRemaining)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
 
-        // Screen off during SedentaryBreakLock does NOT freeze wall-clock break
+        // Screen off during SedentaryBreakLock does NOT freeze wall-clock break; emits SedentaryCompleted
         snap = sm.tick(afterBannerLocal.plusMinutes(30), lockStart.plusSeconds(5 * 60), false, true, false)
         assertEquals(WorkGuardState.Working, snap.state)
         assertEquals(0, snap.completedEyeCycles)
+        assertEquals(HealthRewardEvent.SedentaryCompleted, snap.healthRewardEvent)
+
+        // Following tick emits None (single-edge)
+        snap = sm.tick(afterBannerLocal.plusMinutes(30).plusSeconds(1), lockStart.plusSeconds(5 * 60 + 1), true, false, false)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
     }
 
     @Test
@@ -143,36 +157,99 @@ class WorkGuardStateMachineTest {
     }
 
     @Test
-    fun allDayEyeCareRunsOutsideWorkHoursWithoutSedentaryBreakLock() {
-        val sundayLocal = LocalDateTime.of(2026, 12, 20, 14, 0, 0) // Sunday
-        val settings = enabledWorkSettings(allDayEyeCare = true, multiplier = 1)
-        val sm = WorkGuardStateMachine(settings, sundayLocal, baseInstant)
+    fun autoDetectRunsFullGuard24x7IncludingWeekendsAndLateNights() {
+        val sundayMidnight = LocalDateTime.of(2026, 12, 20, 23, 30, 0) // Sunday outside old 09:00-18:00
+        val settings = enabledWorkSettings(allDayEyeCare = false, multiplier = 1)
+        val sm = WorkGuardStateMachine(settings, sundayMidnight, baseInstant)
 
-        var snap = sm.tick(sundayLocal, baseInstant, true, false, false)
+        var snap = sm.tick(sundayMidnight, baseInstant, true, false, false)
         assertEquals(WorkGuardState.Working, snap.state)
-        assertTrue(snap.isAllDayEyeCareOnlyMode)
-        assertFalse(snap.isNextCycleSedentaryBreak)
+        assertFalse(snap.isAllDayEyeCareOnlyMode)
+        assertTrue(snap.isNextCycleSedentaryBreak)
 
-        // Even with multiplier = 1, outside work hours only triggers EyeCareBanner, never SedentaryBreakLock!
-        snap = sm.tick(sundayLocal.plusMinutes(25), baseInstant.plusSeconds(25 * 60), true, false, false)
-        assertEquals(WorkGuardState.EyeCareBanner, snap.state)
-        assertFalse(snap.shouldShowOverlay)
-        assertTrue(snap.isAllDayEyeCareOnlyMode)
-
-        snap = sm.tick(sundayLocal.plusMinutes(25).plusSeconds(40), baseInstant.plusSeconds(25 * 60 + 40), true, false, false)
-        assertEquals(WorkGuardState.Working, snap.state)
-        assertEquals(0, snap.completedEyeCycles)
+        // Triggers full SedentaryBreakLock even on Sunday night without work window
+        snap = sm.tick(sundayMidnight.plusMinutes(25), baseInstant.plusSeconds(25 * 60), true, false, false)
+        assertEquals(WorkGuardState.SedentaryBreakLock, snap.state)
+        assertTrue(snap.shouldShowOverlay)
     }
 
     @Test
-    fun allDayEyeCareStillWorksWhenWorkScheduleToggleDisabled() {
+    fun masterToggleDisabledOverridesLegacyAllDayEyeCareFlag() {
         val settings = WorkGuardSettings(enabled = false, allDayEyeCare = true)
         val sm = WorkGuardStateMachine(settings, baseLocal, baseInstant)
-        assertEquals(WorkGuardState.Working, sm.state)
+        assertEquals(WorkGuardState.Disabled, sm.state)
 
         val snap = sm.tick(baseLocal.plusMinutes(25), baseInstant.plusSeconds(25 * 60), true, false, false)
+        assertEquals(WorkGuardState.Disabled, snap.state)
+        assertFalse(snap.shouldShowBanner)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
+    }
+
+    @Test
+    fun screenOffDuringEyeCareBannerResetsGentlyWithZeroHpPenaltyAndPreservesCycles() {
+        val sm = WorkGuardStateMachine(enabledWorkSettings(multiplier = 3), baseLocal, baseInstant)
+        // Complete cycle 1 naturally -> completedEyeCycles = 1
+        sm.tick(baseLocal.plusMinutes(25), baseInstant.plusSeconds(25 * 60), true, false, false)
+        val c1Done = sm.tick(baseLocal.plusMinutes(25).plusSeconds(40), baseInstant.plusSeconds(25 * 60 + 40), true, false, false)
+        assertEquals(1, c1Done.completedEyeCycles)
+        assertEquals(HealthRewardEvent.EyeCareCompleted, c1Done.healthRewardEvent)
+
+        // Cycle 2 reaches EyeCareBanner
+        val c2Start = baseInstant.plusSeconds(25 * 60 + 40)
+        val c2StartLocal = baseLocal.plusMinutes(25).plusSeconds(40)
+        var snap = sm.tick(c2StartLocal.plusMinutes(25), c2Start.plusSeconds(25 * 60), true, false, false)
         assertEquals(WorkGuardState.EyeCareBanner, snap.state)
-        assertTrue(snap.isAllDayEyeCareOnlyMode)
+
+        // User turns screen off for 40s during banner -> gentle return to Working, ZERO HP event, keeps cycle 1
+        val offAt = c2Start.plusSeconds(25 * 60)
+        sm.tick(c2StartLocal.plusMinutes(25), offAt, false, false, false)
+        snap = sm.tick(c2StartLocal.plusMinutes(25).plusSeconds(40), offAt.plusSeconds(40), true, false, false)
+        assertEquals(WorkGuardState.Working, snap.state)
+        assertEquals(1, snap.completedEyeCycles)
+        assertEquals(Duration.ofMinutes(25), snap.timeUntilNextCycle)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
+    }
+
+    @Test
+    fun dismissAndEmergencyUnlockEmitSkipEventsOnlyForRealSessions() {
+        val sm = WorkGuardStateMachine(enabledWorkSettings(multiplier = 2), baseLocal, baseInstant)
+
+        // PreviewEyeCare dismiss -> None
+        assertTrue(sm.startEyeCarePreview(baseInstant, 10))
+        assertEquals(HealthRewardEvent.None, sm.dismissCurrentBanner(baseInstant.plusSeconds(2)))
+        assertEquals(WorkGuardState.Working, sm.state)
+
+        // TestSedentaryBreak emergency unlock -> None
+        assertTrue(sm.startSedentaryBreakTest(baseInstant.plusSeconds(5), 15))
+        assertEquals(HealthRewardEvent.None, sm.completeEmergencyUnlock(baseInstant.plusSeconds(7)))
+        assertEquals(WorkGuardState.Working, sm.state)
+
+        // Real EyeCareBanner dismiss -> EyeCareSkipped
+        val t1 = baseInstant.plusSeconds(7)
+        sm.tick(baseLocal.plusMinutes(25), t1.plusSeconds(25 * 60), true, false, false)
+        assertEquals(WorkGuardState.EyeCareBanner, sm.state)
+        assertEquals(HealthRewardEvent.EyeCareSkipped, sm.dismissCurrentBanner(t1.plusSeconds(25 * 60 + 3)))
+        assertEquals(WorkGuardState.Working, sm.state)
+        // Double-dismiss in Working -> None
+        assertEquals(HealthRewardEvent.None, sm.dismissCurrentBanner(t1.plusSeconds(25 * 60 + 4)))
+
+        // Real SedentaryBreakLock emergency unlock -> SedentarySkipped
+        val t2 = t1.plusSeconds(25 * 60 + 3)
+        sm.tick(baseLocal.plusMinutes(50), t2.plusSeconds(25 * 60), true, false, false)
+        assertEquals(WorkGuardState.SedentaryBreakLock, sm.state)
+        assertEquals(HealthRewardEvent.SedentarySkipped, sm.completeEmergencyUnlock(t2.plusSeconds(25 * 60 + 5)))
+        assertEquals(WorkGuardState.Working, sm.state)
+        assertEquals(0, sm.tick(baseLocal.plusMinutes(51), t2.plusSeconds(25 * 60 + 6), true, false, false).completedEyeCycles)
+    }
+
+    @Test
+    fun previewAndTestNaturalTimeoutEmitNoHealthRewardEvent() {
+        val sm = WorkGuardStateMachine(WorkGuardSettings(enabled = false), baseLocal, baseInstant)
+        assertTrue(sm.startEyeCarePreview(baseInstant, 10))
+        assertEquals(HealthRewardEvent.None, sm.tick(baseLocal.plusSeconds(10), baseInstant.plusSeconds(10), true, false, false).healthRewardEvent)
+
+        assertTrue(sm.startSedentaryBreakTest(baseInstant.plusSeconds(12), 15))
+        assertEquals(HealthRewardEvent.None, sm.tick(baseLocal.plusSeconds(27), baseInstant.plusSeconds(27), true, false, false).healthRewardEvent)
     }
 
     @Test
@@ -182,9 +259,10 @@ class WorkGuardStateMachineTest {
         sm.tick(baseLocal.plusMinutes(25), baseInstant.plusSeconds(25 * 60), true, false, false)
         assertEquals(WorkGuardState.SedentaryBreakLock, sm.state)
 
-        // Night lock engages -> immediately yields
+        // Night lock engages -> immediately yields with ZERO HP penalty
         var snap = sm.tick(baseLocal.plusMinutes(26), baseInstant.plusSeconds(26 * 60), true, false, true)
         assertEquals(WorkGuardState.YieldedToNightLock, snap.state)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
         assertFalse(snap.shouldShowBanner)
         assertFalse(snap.shouldShowOverlay)
         assertFalse(sm.startEyeCarePreview(baseInstant.plusSeconds(26 * 60)))
@@ -194,7 +272,16 @@ class WorkGuardStateMachineTest {
         // Night lock ends -> resets cleanly to Working from full interval
         snap = sm.tick(baseLocal.plusMinutes(86), baseInstant.plusSeconds(86 * 60), true, false, false)
         assertEquals(WorkGuardState.Working, snap.state)
+        assertEquals(HealthRewardEvent.None, snap.healthRewardEvent)
         assertEquals(Duration.ofMinutes(25), snap.timeUntilNextCycle)
+
+        // Night lock interrupting EyeCareBanner also yields with ZERO HP penalty
+        val eyeSm = WorkGuardStateMachine(enabledWorkSettings(multiplier = 2), baseLocal, baseInstant)
+        eyeSm.tick(baseLocal.plusMinutes(25), baseInstant.plusSeconds(25 * 60), true, false, false)
+        assertEquals(WorkGuardState.EyeCareBanner, eyeSm.state)
+        val interrupted = eyeSm.tick(baseLocal.plusMinutes(25).plusSeconds(10), baseInstant.plusSeconds(25 * 60 + 10), true, false, true)
+        assertEquals(WorkGuardState.YieldedToNightLock, interrupted.state)
+        assertEquals(HealthRewardEvent.None, interrupted.healthRewardEvent)
     }
 
     @Test
@@ -229,8 +316,8 @@ class WorkGuardStateMachineTest {
         assertFalse(sm.applyLocalActivityReset(baseInstant.plusSeconds(25 * 60 + 5)))
         assertEquals(WorkGuardState.SedentaryBreakLock, sm.state)
 
-        // Emergency unlock releases break
-        sm.completeEmergencyUnlock(baseInstant.plusSeconds(25 * 60 + 10))
+        // Emergency unlock releases break and emits SedentarySkipped
+        assertEquals(HealthRewardEvent.SedentarySkipped, sm.completeEmergencyUnlock(baseInstant.plusSeconds(25 * 60 + 10)))
         assertEquals(WorkGuardState.Working, sm.state)
     }
 

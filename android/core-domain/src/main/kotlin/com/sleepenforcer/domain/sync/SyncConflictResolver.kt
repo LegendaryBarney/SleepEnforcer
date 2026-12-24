@@ -152,6 +152,10 @@ object SyncConflictResolver {
                 effectiveLockEnd = remote.activeScheduledLockEndMs
             }
         }
+        // 透傳單幀 StateExchange 回應所帶的遠端防反悔拒絕旗標（不回播 LockAlign）
+        if (nightIntersection && remote.rejectedNightLockActive) {
+            rejectedNightLock = true
+        }
 
         // 1. 類別①：夜間睡眠排程與防反悔對齊
         val incomingNight = remote.nightSchedule?.sanitized()
@@ -193,6 +197,14 @@ object SyncConflictResolver {
                     )
                     accepted.add(CATEGORY_NIGHT)
                 }
+            } else if (localIsWindowsHost && !remoteIsWindowsHost &&
+                localSync.nightUpdatedAtMs == 0L && incomingNight.updatedAtMs == 0L && nowMs > 0L
+            ) {
+                // 0 vs 0 初次配對：Windows 主機勝出並蓋上非零基準時間戳供對端 1 RTT 收斂
+                nextSync = nextSync.copy(
+                    nightUpdatedAtMs = nowMs,
+                    nightSourceDeviceId = localSync.deviceId
+                )
             }
         }
 
@@ -214,10 +226,17 @@ object SyncConflictResolver {
                     audioSourceDeviceId = incomingAudio.sourceDeviceId
                 )
                 accepted.add(CATEGORY_AUDIO)
+            } else if (localIsWindowsHost && !remoteIsWindowsHost &&
+                localSync.audioUpdatedAtMs == 0L && incomingAudio.updatedAtMs == 0L && nowMs > 0L
+            ) {
+                nextSync = nextSync.copy(
+                    audioUpdatedAtMs = nowMs,
+                    audioSourceDeviceId = localSync.deviceId
+                )
             }
         }
 
-        // 3. 類別③：工作時段與久坐／護眼參數（完整保留本機感測器開關與全天護眼模式）
+        // 3. 類別③：久坐與護眼參數（忽略舊工作時段欄位，完整保留本機感測器開關）
         val incomingWork = remote.workGuard?.sanitized()
         if (workIntersection && incomingWork != null) {
             val remoteWins = shouldRemoteWin(
@@ -235,6 +254,13 @@ object SyncConflictResolver {
                     workSourceDeviceId = incomingWork.sourceDeviceId
                 )
                 accepted.add(CATEGORY_WORK)
+            } else if (localIsWindowsHost && !remoteIsWindowsHost &&
+                localSync.workUpdatedAtMs == 0L && incomingWork.updatedAtMs == 0L && nowMs > 0L
+            ) {
+                nextSync = nextSync.copy(
+                    workUpdatedAtMs = nowMs,
+                    workSourceDeviceId = localSync.deviceId
+                )
             }
         }
 
@@ -247,6 +273,9 @@ object SyncConflictResolver {
             nextWork != localWork ||
             nextSync.alignedLockEndEpochMs != localSync.alignedLockEndEpochMs ||
             nextSync.deferredNightSchedule != localSync.deferredNightSchedule ||
+            nextSync.nightUpdatedAtMs != localSync.nightUpdatedAtMs ||
+            nextSync.audioUpdatedAtMs != localSync.audioUpdatedAtMs ||
+            nextSync.workUpdatedAtMs != localSync.workUpdatedAtMs ||
             accepted.isNotEmpty()
 
         val ack = SyncAckPayload(

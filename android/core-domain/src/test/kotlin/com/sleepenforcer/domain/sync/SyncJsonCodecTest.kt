@@ -79,13 +79,98 @@ class SyncJsonCodecTest {
             )
         )
         val json = SyncJsonCodec.encodeState(state)
+        // rejectedNightLockActive = false must be omitted for v2.4.0 compat
+        assertTrue(!json.contains("rejectedNightLockActive"))
         val decoded = SyncJsonCodec.decodeState(json) as SyncJsonResult.Success
         assertEquals(state, decoded.value)
+        assertTrue(!decoded.value.rejectedNightLockActive)
 
         // Extra unknown nested field should be gracefully skipped
         val withUnknown = json.dropLast(1) + ",\"futureField\":{\"a\":[1,2.5,null,true,false]}}"
         val decodedUnknown = SyncJsonCodec.decodeState(withUnknown) as SyncJsonResult.Success
         assertEquals(state, decodedUnknown.value)
+    }
+
+    @Test
+    fun statePayloadEmitsAndDecodesOptionalRejectedNightLockActive() {
+        val rejectedState = StatePayload(
+            deviceId = "win-01",
+            deviceName = "BARNEY-PC",
+            sentAtMs = 1766548000000L,
+            flags = SyncFlags(),
+            activeScheduledLockEndMs = 1766551600000L,
+            rejectedNightLockActive = true
+        )
+        val encoded = SyncJsonCodec.encodeState(rejectedState)
+        assertTrue(encoded.contains("\"rejectedNightLockActive\":true"))
+        val decoded = SyncJsonCodec.decodeState(encoded) as SyncJsonResult.Success
+        assertEquals(rejectedState, decoded.value)
+        assertTrue(decoded.value.rejectedNightLockActive)
+
+        val explicitFalse = encoded.replace("\"rejectedNightLockActive\":true", "\"rejectedNightLockActive\":false")
+        val decodedFalse = SyncJsonCodec.decodeState(explicitFalse) as SyncJsonResult.Success
+        assertTrue(!decodedFalse.value.rejectedNightLockActive)
+
+        val omitted = encoded.replace(",\"rejectedNightLockActive\":true", "")
+        val decodedOmitted = SyncJsonCodec.decodeState(omitted) as SyncJsonResult.Success
+        assertTrue(!decodedOmitted.value.rejectedNightLockActive)
+    }
+
+    @Test
+    fun workGuardEncodesLegacyDefaultsAndIgnoresMissingOrStaleLegacyFieldsOnDecode() {
+        val payloadWithCustomLegacy = WorkGuardPayload(
+            updatedAtMs = 1766548000000L,
+            sourceDeviceId = "win-01",
+            enabled = true,
+            workStartHour = 13,
+            workStartMinute = 45,
+            workEndHour = 22,
+            workEndMinute = 15,
+            workDaysMask = 1,
+            eyeIntervalMinutes = 30,
+            eyeDurationSeconds = 45,
+            sedentaryMultiplier = 3,
+            sedentaryBreakMinutes = 10
+        )
+        val state = StatePayload(
+            deviceId = "win-01",
+            deviceName = "BARNEY-PC",
+            sentAtMs = 1766548000000L,
+            flags = SyncFlags(),
+            workGuard = payloadWithCustomLegacy
+        )
+        val encoded = SyncJsonCodec.encodeState(state)
+        // Always emits fixed harmless defaults (9, 0, 18, 0, 62) for v2.4.0 compatibility
+        assertTrue(encoded.contains("\"workStartHour\":9"))
+        assertTrue(encoded.contains("\"workStartMinute\":0"))
+        assertTrue(encoded.contains("\"workEndHour\":18"))
+        assertTrue(encoded.contains("\"workEndMinute\":0"))
+        assertTrue(encoded.contains("\"workDaysMask\":62"))
+
+        // Decode with ALL 5 legacy fields completely omitted
+        val minimalJson = """
+            {"deviceId":"win-01","deviceName":"PC","sentAtMs":1766548000000,"flags":{"night":true,"audio":true,"work":true,"activity":true},"workGuard":{"updatedAtMs":1766548000000,"sourceDeviceId":"win-01","enabled":true,"eyeIntervalMinutes":30,"eyeDurationSeconds":45,"sedentaryMultiplier":3,"sedentaryBreakMinutes":10}}
+        """.trimIndent()
+        val decodedMinimal = (SyncJsonCodec.decodeState(minimalJson) as SyncJsonResult.Success).value.workGuard!!
+        assertEquals(9, decodedMinimal.workStartHour)
+        assertEquals(0, decodedMinimal.workStartMinute)
+        assertEquals(18, decodedMinimal.workEndHour)
+        assertEquals(0, decodedMinimal.workEndMinute)
+        assertEquals(62, decodedMinimal.workDaysMask)
+        assertEquals(30, decodedMinimal.eyeIntervalMinutes)
+        assertEquals(45, decodedMinimal.eyeDurationSeconds)
+        assertEquals(3, decodedMinimal.sedentaryMultiplier)
+        assertEquals(10, decodedMinimal.sedentaryBreakMinutes)
+
+        // Decode with stale / null legacy values -> safely ignored
+        val staleJson = """
+            {"deviceId":"win-01","deviceName":"PC","sentAtMs":1766548000000,"flags":{"night":true,"audio":true,"work":true,"activity":true},"workGuard":{"updatedAtMs":1766548000000,"sourceDeviceId":"win-01","enabled":true,"workStartHour":null,"workStartMinute":99,"workEndHour":"old","workEndMinute":59,"workDaysMask":0,"eyeIntervalMinutes":30,"eyeDurationSeconds":45,"sedentaryMultiplier":3,"sedentaryBreakMinutes":10}}
+        """.trimIndent()
+        val decodedStale = (SyncJsonCodec.decodeState(staleJson) as SyncJsonResult.Success).value.workGuard!!
+        assertEquals(decodedMinimal, decodedStale)
+        assertEquals(payloadWithCustomLegacy, decodedMinimal)
+        assertEquals(payloadWithCustomLegacy.hashCode(), decodedMinimal.hashCode())
+        assertTrue(payloadWithCustomLegacy.hasSameSyncSettings(decodedMinimal))
     }
 
     @Test

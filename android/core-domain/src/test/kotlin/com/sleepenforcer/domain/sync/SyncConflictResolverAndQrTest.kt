@@ -86,10 +86,14 @@ class SyncConflictResolverAndQrTest {
     }
 
     @Test
-    fun workGuardMergePreservesLocalSensorAndAllDayEyeCareSettings() {
+    fun workGuardMergePreservesLocalSensorSettingsAndIgnoresLegacyWorkWindowFields() {
         val localWork = WorkGuardSettings(
             enabled = false,
             allDayEyeCare = true,
+            workStartHour = 9,
+            workStartMinute = 0,
+            workEndHour = 18,
+            workEndMinute = 0,
             stepDetectionEnabled = false,
             stepThreshold = 55,
             locationMoveEnabled = true
@@ -99,7 +103,7 @@ class SyncConflictResolverAndQrTest {
             deviceName = "BARNEY-PC",
             sentAtMs = 5000L,
             flags = SyncFlags(),
-            workGuard = WorkGuardPayload(3000L, "win-01", true, 10, 0, 19, 0, 62, 20, 45, 3, 10)
+            workGuard = WorkGuardPayload(3000L, "win-01", true, 10, 30, 19, 45, 1, 20, 45, 3, 10)
         )
         val result = SyncConflictResolver.mergeState(
             nowMs = 5000L,
@@ -112,13 +116,147 @@ class SyncConflictResolverAndQrTest {
         )
         assertEquals(listOf("work"), result.acceptedCategories)
         assertTrue(result.updatedWork.enabled)
-        assertEquals(10, result.updatedWork.workStartHour)
         assertEquals(20, result.updatedWork.eyeIntervalMinutes)
+        assertEquals(45, result.updatedWork.eyeDurationSeconds)
+        assertEquals(3, result.updatedWork.sedentaryMultiplier)
+        assertEquals(10, result.updatedWork.sedentaryBreakMinutes)
+        // Deprecated work-window fields are ignored from remote payload
+        assertEquals(9, result.updatedWork.workStartHour)
+        assertEquals(0, result.updatedWork.workStartMinute)
+        assertEquals(18, result.updatedWork.workEndHour)
+        assertEquals(0, result.updatedWork.workEndMinute)
         // Local-only settings preserved
         assertTrue(result.updatedWork.allDayEyeCare)
         assertFalse(result.updatedWork.stepDetectionEnabled)
         assertEquals(55, result.updatedWork.stepThreshold)
         assertTrue(result.updatedWork.locationMoveEnabled)
+    }
+
+    @Test
+    fun zeroVsZeroInitialPairingStampsHostAndConvergesAndroidInOneRtt() {
+        val nowMs = 1_766_548_000_000L
+        val winSync = SyncLocalSettings(
+            deviceId = "win-01",
+            deviceName = "BARNEY-PC",
+            paired = true,
+            peerDeviceId = "android-01",
+            peerDeviceName = "Galaxy S24",
+            flags = SyncFlags()
+        )
+        val winSleep = SleepSettings(startHour = 2, startMinute = 0, durationMinutes = 60, musicVolumePercent = 70)
+        val winWork = WorkGuardSettings(enabled = true, eyeIntervalMinutes = 25, eyeDurationSeconds = 40, sedentaryMultiplier = 2, sedentaryBreakMinutes = 5)
+
+        val androidSync = baseSync()
+        val androidSleep = SleepSettings(startHour = 1, startMinute = 30, durationMinutes = 90, musicVolumePercent = 30)
+        val androidWork = WorkGuardSettings(enabled = false, eyeIntervalMinutes = 30)
+
+        val androidReq = StatePayload(
+            deviceId = androidSync.deviceId,
+            deviceName = androidSync.deviceName,
+            sentAtMs = nowMs,
+            flags = SyncFlags(),
+            nightSchedule = NightSchedulePayload.fromSleepSettings(androidSleep, 0L, androidSync.deviceId),
+            audioPrefs = AudioPrefsPayload.fromSleepSettings(androidSleep, 0L, androidSync.deviceId),
+            workGuard = WorkGuardPayload.fromWorkGuardSettings(androidWork, 0L, androidSync.deviceId)
+        )
+
+        // Windows host wins 0 vs 0 and stamps non-zero nowMs + win-01
+        val hostMerge = SyncConflictResolver.mergeState(
+            nowMs = nowMs,
+            localSync = winSync,
+            localSleep = winSleep,
+            localWork = winWork,
+            localActiveScheduledLockEndMs = 0L,
+            remote = androidReq,
+            remoteIsWindowsHost = false,
+            localIsWindowsHost = true,
+            zoneId = zone
+        )
+        assertTrue(hostMerge.didChangeAnyLocalState)
+        assertEquals(2, hostMerge.updatedSleep.startHour)
+        assertEquals(nowMs, hostMerge.updatedSync.nightUpdatedAtMs)
+        assertEquals("win-01", hostMerge.updatedSync.nightSourceDeviceId)
+        assertEquals(nowMs, hostMerge.updatedSync.audioUpdatedAtMs)
+        assertEquals(nowMs, hostMerge.updatedSync.workUpdatedAtMs)
+
+        // Android receives Windows single-frame reply and converges in 1 RTT
+        val winReply = StatePayload(
+            deviceId = winSync.deviceId,
+            deviceName = winSync.deviceName,
+            sentAtMs = nowMs,
+            flags = SyncFlags(),
+            nightSchedule = NightSchedulePayload.fromSleepSettings(hostMerge.updatedSleep, hostMerge.updatedSync.nightUpdatedAtMs, hostMerge.updatedSync.nightSourceDeviceId),
+            audioPrefs = AudioPrefsPayload.fromSleepSettings(hostMerge.updatedSleep, hostMerge.updatedSync.audioUpdatedAtMs, hostMerge.updatedSync.audioSourceDeviceId),
+            workGuard = WorkGuardPayload.fromWorkGuardSettings(hostMerge.updatedWork, hostMerge.updatedSync.workUpdatedAtMs, hostMerge.updatedSync.workSourceDeviceId)
+        )
+        val androidMerge = SyncConflictResolver.mergeState(
+            nowMs = nowMs + 50L,
+            localSync = androidSync,
+            localSleep = androidSleep,
+            localWork = androidWork,
+            localActiveScheduledLockEndMs = 0L,
+            remote = winReply,
+            remoteIsWindowsHost = true,
+            localIsWindowsHost = false,
+            zoneId = zone
+        )
+        assertEquals(listOf("night", "audio", "work"), androidMerge.acceptedCategories)
+        assertEquals(2, androidMerge.updatedSleep.startHour)
+        assertEquals(0, androidMerge.updatedSleep.startMinute)
+        assertEquals(60, androidMerge.updatedSleep.durationMinutes)
+        assertEquals(70, androidMerge.updatedSleep.musicVolumePercent)
+        assertTrue(androidMerge.updatedWork.enabled)
+        assertEquals(25, androidMerge.updatedWork.eyeIntervalMinutes)
+        assertEquals(nowMs, androidMerge.updatedSync.nightUpdatedAtMs)
+        assertEquals("win-01", androidMerge.updatedSync.nightSourceDeviceId)
+        assertEquals(nowMs, androidMerge.updatedSync.audioUpdatedAtMs)
+        assertEquals(nowMs, androidMerge.updatedSync.workUpdatedAtMs)
+    }
+
+    @Test
+    fun mergeStateSurfacesRemoteRejectedNightLockActiveAndLockEndWithoutEcho() {
+        val nowMs = 1_766_548_000_000L
+        val lockEndMs = nowMs + 3_600_000L
+        val remoteRejected = StatePayload(
+            deviceId = "win-01",
+            deviceName = "BARNEY-PC",
+            sentAtMs = nowMs,
+            flags = SyncFlags(),
+            activeScheduledLockEndMs = lockEndMs,
+            rejectedNightLockActive = true,
+            nightSchedule = NightSchedulePayload(nowMs - 10_000L, "win-01", true, 1, 0, 120, 127, 5, "睡覺")
+        )
+        val merge = SyncConflictResolver.mergeState(
+            nowMs = nowMs,
+            localSync = baseSync().copy(nightUpdatedAtMs = nowMs - 1_000L, nightSourceDeviceId = "android-01"),
+            localSleep = SleepSettings(scheduleEnabled = false, startHour = 4, startMinute = 0),
+            localWork = WorkGuardSettings(),
+            localActiveScheduledLockEndMs = 0L,
+            remote = remoteRejected,
+            remoteIsWindowsHost = true,
+            zoneId = zone
+        )
+        assertTrue(merge.rejectedNightLockActive)
+        assertTrue(merge.syncAck.rejectedNightLockActive)
+        assertEquals(lockEndMs, merge.effectiveAlignedLockEndMs)
+        assertEquals(lockEndMs, merge.syncAck.activeScheduledLockEndMs)
+        assertEquals(0L, merge.shouldPushLockAlignEndMs)
+        assertTrue(merge.didChangeAnyLocalState)
+        assertEquals(lockEndMs, merge.updatedSync.alignedLockEndEpochMs)
+
+        // When night flag is unchecked locally, remote rejection flag does not leak
+        val mergeOptedOut = SyncConflictResolver.mergeState(
+            nowMs = nowMs,
+            localSync = baseSync(SyncFlags(night = false)),
+            localSleep = SleepSettings(),
+            localWork = WorkGuardSettings(),
+            localActiveScheduledLockEndMs = 0L,
+            remote = remoteRejected,
+            remoteIsWindowsHost = true,
+            zoneId = zone
+        )
+        assertFalse(mergeOptedOut.rejectedNightLockActive)
+        assertEquals(0L, mergeOptedOut.effectiveAlignedLockEndMs)
     }
 
     @Test

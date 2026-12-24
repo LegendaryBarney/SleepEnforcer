@@ -9,6 +9,7 @@ import java.time.LocalDateTime
  */
 enum class WorkGuardState {
     Disabled,
+    @Deprecated("Auto-detect mode no longer uses work-hour windows; retained for backward compatibility.")
     OutsideWorkHours,
     Working,
     EyeCareBanner,
@@ -47,7 +48,8 @@ data class WorkGuardSnapshot(
     val isRecentlyResetByRemote: Boolean,
     val remoteResetStatusText: String?,
     val shouldEmitEyeCareStartEvent: Boolean,
-    val shouldEmitPreBreakWarningEvent: Boolean
+    val shouldEmitPreBreakWarningEvent: Boolean,
+    val healthRewardEvent: HealthRewardEvent = HealthRewardEvent.None
 ) {
     val shouldShowBanner: Boolean
         get() = state == WorkGuardState.EyeCareBanner ||
@@ -64,14 +66,16 @@ data class WorkGuardSnapshot(
 }
 
 /**
- * 純 Kotlin 亮屏護眼與工作久坐狀態機（零 Android 依賴）。
+ * 純 Kotlin 亮屏護眼與久坐守護狀態機（零 Android 依賴）。
  *
- * 核心規則：
- * 1. 夜間睡眠鎖優先權永遠最高（isNightLockActive == true → 立即 YieldedToNightLock）。
- * 2. 僅在螢幕點亮且未鎖定（isInteractive && !isKeyguardLocked）時累積亮屏時間。
- * 3. 工作時段內執行護眼＋久坐整數倍大休息；開啟 allDayEyeCare 時，非工作時段仍監測亮屏護眼但不霸屏久坐。
- * 4. 關屏連續時間 >= eyeCareDurationSeconds 重置護眼計時；>= sedentaryBreakMinutes 一併重置久坐週期。
- * 5. 支援遠端活動重置（取消 30 秒預告、60 秒內顯示「已由電腦活動重置」）、預覽/測試與緊急解鎖。
+ * 核心規則（design.md §5.2 & §6.2）：
+ * 1. 夜間睡眠鎖優先權永遠最高（isNightLockActive == true → 立即 YieldedToNightLock，零扣血）。
+ * 2. 移除工作時段限制：只要 `settings.enabled == true && !isNightLockActive`，
+ *    螢幕點亮且未鎖定（isInteractive && !isKeyguardLocked）即 24/7 全自動累積亮屏時間（含週末）。
+ * 3. 關屏連續時間 >= eyeDurationSeconds 重置 `workElapsed`（保留 `completedEyeCycles`，零扣血）；
+ *    >= sedentaryBreakMinutes 或步數／定位移動重置，一併歸零 `workElapsed` 與 `completedEyeCycles`。
+ * 4. 單邊緣獎勵事件：僅真實 `EyeCareBanner` / `SedentaryBreakLock` 自然完成於 `tick()` 發出；
+ *    `EyeCareSkipped` / `SedentarySkipped` 僅分別於 `dismissCurrentBanner()` / `completeEmergencyUnlock()` 回傳。
  */
 class WorkGuardStateMachine(
     initialSettings: WorkGuardSettings,
@@ -93,7 +97,6 @@ class WorkGuardStateMachine(
     private var eyeCareResetForCurrentOff: Boolean = false
     private var sedentaryResetForCurrentOff: Boolean = false
     private var preBreakBannerDismissed: Boolean = false
-    private var isAllDayEyeCareOnlyMode: Boolean = false
 
     private var lastRemoteResetInstant: Instant? = null
     private var preBreakWarningEmittedForCycle: Boolean = false
@@ -110,8 +113,7 @@ class WorkGuardStateMachine(
         get() = workPolicy
 
     init {
-        _state = determineBaseState(localNow)
-        isAllDayEyeCareOnlyMode = isAllDayEyeCareOnly(localNow)
+        _state = determineBaseState()
     }
 
     fun updateSettings(newSettings: WorkGuardSettings, localNow: LocalDateTime, nowInstant: Instant) {
@@ -128,47 +130,31 @@ class WorkGuardStateMachine(
         lastTickInstant = nowInstant
 
         if (_state == WorkGuardState.YieldedToNightLock) {
-            isAllDayEyeCareOnlyMode = isAllDayEyeCareOnly(localNow)
             return
         }
-
-        val inWorkWindow = isInWorkWindow(localNow)
-        val eyeCareOnly = isAllDayEyeCareOnly(localNow)
 
         if (_state == WorkGuardState.PreviewEyeCare || _state == WorkGuardState.TestSedentaryBreak) {
-            if (keyParamsChanged || (!inWorkWindow && !eyeCareOnly)) {
+            if (keyParamsChanged) {
                 resetWorkCycleState()
             }
-            isAllDayEyeCareOnlyMode = eyeCareOnly
             return
         }
 
-        val nextBase = determineBaseState(localNow)
-        if (nextBase == WorkGuardState.Disabled || nextBase == WorkGuardState.OutsideWorkHours) {
+        val nextBase = determineBaseState()
+        if (nextBase == WorkGuardState.Disabled) {
             resetWorkCycleState()
-            _state = nextBase
-            isAllDayEyeCareOnlyMode = false
+            clearScreenOffTracking()
+            _state = WorkGuardState.Disabled
             return
         }
 
-        // 由全天護眼切回工作時段，或由工作時段切至全天護眼，或核心參數變更時重新整理週期
-        val modeChanged = eyeCareOnly != isAllDayEyeCareOnlyMode
-        isAllDayEyeCareOnlyMode = eyeCareOnly
         if (_state == WorkGuardState.Disabled ||
-            _state == WorkGuardState.OutsideWorkHours ||
+            @Suppress("DEPRECATION") (_state == WorkGuardState.OutsideWorkHours) ||
             keyParamsChanged
         ) {
             resetWorkCycleState()
+            clearScreenOffTracking()
             _state = WorkGuardState.Working
-        } else if (modeChanged && eyeCareOnly) {
-            // 離開工作時段但維持全天護眼：取消久坐霸屏與預告，歸零久坐累計次數
-            completedEyeCycles = 0
-            preBreakBannerDismissed = false
-            preBreakWarningEmittedForCycle = false
-            if (_state == WorkGuardState.PreBreakWarning || _state == WorkGuardState.SedentaryBreakLock) {
-                workElapsed = Duration.ZERO
-                _state = WorkGuardState.Working
-            }
         }
     }
 
@@ -206,49 +192,52 @@ class WorkGuardStateMachine(
         return true
     }
 
-    fun dismissCurrentBanner(nowInstant: Instant = lastTickInstant) {
-        when (_state) {
+    fun dismissCurrentBanner(nowInstant: Instant = lastTickInstant): HealthRewardEvent {
+        return when (_state) {
             WorkGuardState.EyeCareBanner -> {
-                if (!isAllDayEyeCareOnlyMode) {
-                    completedEyeCycles++
-                }
+                completedEyeCycles++
                 workElapsed = Duration.ZERO
                 preBreakBannerDismissed = false
                 eyeCareStartEmittedForCycle = false
                 preBreakWarningEmittedForCycle = false
                 _state = WorkGuardState.Working
                 lastTickInstant = nowInstant
+                HealthRewardEvent.EyeCareSkipped
             }
 
             WorkGuardState.PreviewEyeCare -> {
-                _state = determineBaseState(lastLocalNow)
+                _state = determineBaseState()
                 lastTickInstant = nowInstant
+                HealthRewardEvent.None
             }
 
             WorkGuardState.PreBreakWarning -> {
-                // 收起 30 秒預告提示絕不跳過接下來的久坐大休息
+                // 收起 30 秒預告提示絕不跳過接下來的久坐大休息，亦不扣血
                 preBreakBannerDismissed = true
+                HealthRewardEvent.None
             }
 
-            else -> Unit
+            else -> HealthRewardEvent.None
         }
     }
 
-    fun completeEmergencyUnlock(nowInstant: Instant) {
-        when (_state) {
+    fun completeEmergencyUnlock(nowInstant: Instant): HealthRewardEvent {
+        return when (_state) {
             WorkGuardState.SedentaryBreakLock -> {
                 resetWorkCycleState()
-                _state = determineBaseState(lastLocalNow)
+                _state = determineBaseState()
                 lastTickInstant = nowInstant
+                HealthRewardEvent.SedentarySkipped
             }
 
             WorkGuardState.TestSedentaryBreak -> {
                 _lastCompletedTestOutcome = WorkTestOutcome.EmergencyUnlocked
-                _state = determineBaseState(lastLocalNow)
+                _state = determineBaseState()
                 lastTickInstant = nowInstant
+                HealthRewardEvent.None
             }
 
-            else -> Unit
+            else -> HealthRewardEvent.None
         }
     }
 
@@ -306,81 +295,65 @@ class WorkGuardStateMachine(
 
         var emittedEyeCareStart = false
         var emittedPreBreakWarning = false
+        var rewardEvent = HealthRewardEvent.None
 
-        // 優先權 1：夜間睡眠鎖永遠高於白天護眼與久坐
+        // 優先權 1：夜間睡眠鎖永遠高於護眼與久坐（零扣血、不計次）
         if (isNightLockActive) {
             resetWorkCycleState()
             clearScreenOffTracking()
             _state = WorkGuardState.YieldedToNightLock
-            isAllDayEyeCareOnlyMode = false
-            return buildSnapshot(previousState, nowInstant, false, false)
+            return buildSnapshot(previousState, nowInstant, false, false, HealthRewardEvent.None)
         }
 
         // 離開夜間睡眠鎖：從零乾淨重算
         if (_state == WorkGuardState.YieldedToNightLock) {
             resetWorkCycleState()
             clearScreenOffTracking()
-            isAllDayEyeCareOnlyMode = isAllDayEyeCareOnly(localNow)
-            _state = determineBaseState(localNow)
-            return buildSnapshot(previousState, nowInstant, false, false)
+            _state = determineBaseState()
+            return buildSnapshot(previousState, nowInstant, false, false, HealthRewardEvent.None)
         }
 
-        // 預覽／測試模式獨立於開關與工作時段運作（仍受夜間鎖優先壓制）
+        // 預覽／測試模式獨立於總開關運作（仍受夜間鎖優先壓制，且絕不加減血）
         if (_state == WorkGuardState.PreviewEyeCare) {
             if (!nowInstant.isBefore(phaseEndInstant)) {
-                isAllDayEyeCareOnlyMode = isAllDayEyeCareOnly(localNow)
-                _state = determineBaseState(localNow)
+                _state = determineBaseState()
                 if (_state != WorkGuardState.Working) {
                     resetWorkCycleState()
                 }
             }
-            return buildSnapshot(previousState, nowInstant, false, false)
+            return buildSnapshot(previousState, nowInstant, false, false, HealthRewardEvent.None)
         }
 
         if (_state == WorkGuardState.TestSedentaryBreak) {
             if (!nowInstant.isBefore(phaseEndInstant)) {
                 _lastCompletedTestOutcome = WorkTestOutcome.NaturalTimeout
-                isAllDayEyeCareOnlyMode = isAllDayEyeCareOnly(localNow)
-                _state = determineBaseState(localNow)
+                _state = determineBaseState()
                 if (_state != WorkGuardState.Working) {
                     resetWorkCycleState()
                 }
             }
-            return buildSnapshot(previousState, nowInstant, false, false)
+            return buildSnapshot(previousState, nowInstant, false, false, HealthRewardEvent.None)
         }
 
-        val nextBase = determineBaseState(localNow)
-        val eyeCareOnlyNow = isAllDayEyeCareOnly(localNow)
+        val nextBase = determineBaseState()
 
-        // 非運作狀態（關閉或非工作時段且未開全天護眼）
-        if (nextBase == WorkGuardState.Disabled || nextBase == WorkGuardState.OutsideWorkHours) {
+        // 總開關關閉
+        if (nextBase == WorkGuardState.Disabled) {
             resetWorkCycleState()
             clearScreenOffTracking()
-            _state = nextBase
-            isAllDayEyeCareOnlyMode = false
-            return buildSnapshot(previousState, nowInstant, false, false)
+            _state = WorkGuardState.Disabled
+            return buildSnapshot(previousState, nowInstant, false, false, HealthRewardEvent.None)
         }
 
-        // 由 Disabled / OutsideWorkHours 進入有效狀態
-        if (_state == WorkGuardState.Disabled || _state == WorkGuardState.OutsideWorkHours) {
+        // 由 Disabled（或舊列舉）進入全自動偵測狀態
+        if (_state == WorkGuardState.Disabled ||
+            @Suppress("DEPRECATION") (_state == WorkGuardState.OutsideWorkHours)
+        ) {
             resetWorkCycleState()
             clearScreenOffTracking()
             _state = WorkGuardState.Working
-            isAllDayEyeCareOnlyMode = eyeCareOnlyNow
-            return buildSnapshot(previousState, nowInstant, false, false)
+            return buildSnapshot(previousState, nowInstant, false, false, HealthRewardEvent.None)
         }
-
-        // 若剛從工作時段進入全天護眼模式，安全降級解除久坐霸屏與預告
-        if (eyeCareOnlyNow && !isAllDayEyeCareOnlyMode) {
-            completedEyeCycles = 0
-            preBreakBannerDismissed = false
-            preBreakWarningEmittedForCycle = false
-            if (_state == WorkGuardState.PreBreakWarning || _state == WorkGuardState.SedentaryBreakLock) {
-                workElapsed = Duration.ZERO
-                _state = WorkGuardState.Working
-            }
-        }
-        isAllDayEyeCareOnlyMode = eyeCareOnlyNow
 
         // 久坐大休息嚴格依真實 wall-clock 到期（關屏不凍結計時，防止繞過休息）
         if (_state == WorkGuardState.SedentaryBreakLock) {
@@ -388,8 +361,9 @@ class WorkGuardStateMachine(
                 resetWorkCycleState()
                 clearScreenOffTracking()
                 _state = WorkGuardState.Working
+                rewardEvent = HealthRewardEvent.SedentaryCompleted
             }
-            return buildSnapshot(previousState, nowInstant, false, false)
+            return buildSnapshot(previousState, nowInstant, false, false, rewardEvent)
         }
 
         // 處理關屏／鎖定期間的連續休息時間
@@ -406,12 +380,8 @@ class WorkGuardStateMachine(
                 preBreakBannerDismissed = false
                 eyeCareStartEmittedForCycle = false
                 preBreakWarningEmittedForCycle = false
-                if (_state == WorkGuardState.EyeCareBanner) {
-                    if (!isAllDayEyeCareOnlyMode) {
-                        completedEyeCycles++
-                    }
-                    _state = WorkGuardState.Working
-                } else if (_state == WorkGuardState.PreBreakWarning) {
+                // 自然看離螢幕達護眼時長：平滑退回 Working、保留 completedEyeCycles、零扣血不計分
+                if (_state == WorkGuardState.EyeCareBanner || _state == WorkGuardState.PreBreakWarning) {
                     _state = WorkGuardState.Working
                 }
             }
@@ -430,26 +400,25 @@ class WorkGuardStateMachine(
                 // 剛從關屏回到亮屏解鎖狀態：清除關屏追蹤，本拍不額外累加亮屏時間
                 clearScreenOffTracking()
             }
-            return buildSnapshot(previousState, nowInstant, false, false)
+            return buildSnapshot(previousState, nowInstant, false, false, HealthRewardEvent.None)
         }
 
         // 螢幕持續點亮且已解鎖
         if (_state == WorkGuardState.EyeCareBanner) {
             if (!nowInstant.isBefore(phaseEndInstant)) {
-                if (!isAllDayEyeCareOnlyMode) {
-                    completedEyeCycles++
-                }
+                completedEyeCycles++
                 workElapsed = Duration.ZERO
                 preBreakBannerDismissed = false
                 eyeCareStartEmittedForCycle = false
                 preBreakWarningEmittedForCycle = false
                 _state = WorkGuardState.Working
+                rewardEvent = HealthRewardEvent.EyeCareCompleted
             }
-            return buildSnapshot(previousState, nowInstant, false, false)
+            return buildSnapshot(previousState, nowInstant, false, false, rewardEvent)
         }
 
         val cycleDuration = Duration.ofMinutes(settings.eyeIntervalMinutes.toLong())
-        val isNextBigBreak = !isAllDayEyeCareOnlyMode && (completedEyeCycles + 1 >= settings.sedentaryMultiplier)
+        val isNextBigBreak = completedEyeCycles + 1 >= settings.sedentaryMultiplier
 
         if (_state == WorkGuardState.Working) {
             workElapsed = workElapsed.plus(delta)
@@ -480,7 +449,7 @@ class WorkGuardStateMachine(
                 }
             }
 
-            return buildSnapshot(previousState, nowInstant, emittedEyeCareStart, emittedPreBreakWarning)
+            return buildSnapshot(previousState, nowInstant, emittedEyeCareStart, emittedPreBreakWarning, HealthRewardEvent.None)
         }
 
         if (_state == WorkGuardState.PreBreakWarning) {
@@ -491,10 +460,10 @@ class WorkGuardStateMachine(
                 preBreakBannerDismissed = false
                 preBreakWarningEmittedForCycle = false
             }
-            return buildSnapshot(previousState, nowInstant, emittedEyeCareStart, emittedPreBreakWarning)
+            return buildSnapshot(previousState, nowInstant, emittedEyeCareStart, emittedPreBreakWarning, HealthRewardEvent.None)
         }
 
-        return buildSnapshot(previousState, nowInstant, emittedEyeCareStart, emittedPreBreakWarning)
+        return buildSnapshot(previousState, nowInstant, emittedEyeCareStart, emittedPreBreakWarning, HealthRewardEvent.None)
     }
 
     private fun canAcceptActivityReset(): Boolean {
@@ -503,22 +472,11 @@ class WorkGuardStateMachine(
             _state == WorkGuardState.PreBreakWarning
     }
 
-    private fun isInWorkWindow(localNow: LocalDateTime): Boolean {
-        return settings.enabled && workPolicy.isWithinWorkWindow(localNow)
-    }
-
-    private fun isAllDayEyeCareOnly(localNow: LocalDateTime): Boolean {
-        return settings.allDayEyeCare && !isInWorkWindow(localNow)
-    }
-
-    private fun determineBaseState(localNow: LocalDateTime): WorkGuardState {
-        if (isInWorkWindow(localNow) || settings.allDayEyeCare) {
-            return WorkGuardState.Working
-        }
-        return if (!settings.enabled) {
-            WorkGuardState.Disabled
+    private fun determineBaseState(): WorkGuardState {
+        return if (settings.enabled) {
+            WorkGuardState.Working
         } else {
-            WorkGuardState.OutsideWorkHours
+            WorkGuardState.Disabled
         }
     }
 
@@ -556,10 +514,11 @@ class WorkGuardStateMachine(
         previousState: WorkGuardState,
         nowInstant: Instant,
         emittedEyeCareStart: Boolean,
-        emittedPreBreakWarning: Boolean
+        emittedPreBreakWarning: Boolean,
+        healthRewardEvent: HealthRewardEvent
     ): WorkGuardSnapshot {
         val cycleDuration = Duration.ofMinutes(settings.eyeIntervalMinutes.toLong())
-        val isNextBigBreak = !isAllDayEyeCareOnlyMode && (completedEyeCycles + 1 >= settings.sedentaryMultiplier)
+        val isNextBigBreak = completedEyeCycles + 1 >= settings.sedentaryMultiplier
 
         var phaseRemaining = Duration.ZERO
         var timeUntilNextCycle = Duration.ZERO
@@ -586,10 +545,8 @@ class WorkGuardStateMachine(
                 val raw = cycleDuration.minus(workElapsed)
                 val rem = if (raw.isNegative) Duration.ZERO else raw
                 timeUntilNextCycle = rem
-                if (!isAllDayEyeCareOnlyMode) {
-                    val remainingFullCycles = (settings.sedentaryMultiplier - 1 - completedEyeCycles).coerceAtLeast(0)
-                    timeUntilNextSedentary = rem.plus(cycleDuration.multipliedBy(remainingFullCycles.toLong()))
-                }
+                val remainingFullCycles = (settings.sedentaryMultiplier - 1 - completedEyeCycles).coerceAtLeast(0)
+                timeUntilNextSedentary = rem.plus(cycleDuration.multipliedBy(remainingFullCycles.toLong()))
             }
 
             else -> Unit
@@ -611,11 +568,12 @@ class WorkGuardStateMachine(
             sedentaryBreakMinutes = settings.sedentaryBreakMinutes,
             isScreenOffResting = screenOffResting,
             isPreBreakBannerDismissed = preBreakBannerDismissed,
-            isAllDayEyeCareOnlyMode = isAllDayEyeCareOnlyMode,
+            isAllDayEyeCareOnlyMode = false,
             isRecentlyResetByRemote = remoteResetRecent,
             remoteResetStatusText = if (remoteResetRecent) "已由電腦活動重置" else null,
             shouldEmitEyeCareStartEvent = emittedEyeCareStart,
-            shouldEmitPreBreakWarningEvent = emittedPreBreakWarning
+            shouldEmitPreBreakWarningEvent = emittedPreBreakWarning,
+            healthRewardEvent = healthRewardEvent
         )
     }
 }

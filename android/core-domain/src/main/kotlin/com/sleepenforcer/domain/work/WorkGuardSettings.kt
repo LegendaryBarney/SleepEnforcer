@@ -40,16 +40,23 @@ enum class SedentaryPreset(
 }
 
 /**
- * Android 亮屏護眼、工作久坐與低耗電移動偵測設定值模型（純領域層，零 Android 依賴）。
- * 欄位邊界與預設值嚴格對齊 design.md §4.2 A 與 Windows AppSettings.cs。
+ * Android 亮屏護眼、久坐守護與低耗電移動偵測設定值模型（純領域層，零 Android 依賴）。
+ * 自 v1.4.0 起移除工作時間區間限制，改由 [enabled] 作為唯一總開關並於亮屏解鎖期間全自動偵測；
+ * 舊版工作時段欄位與 `allDayEyeCare` 僅保留無害預設值供向下相容。
  */
 data class WorkGuardSettings(
     val enabled: Boolean = false,
+    /** @deprecated 自動偵測模式不再區分全天護眼與工作時段；保留供舊版 DataStore 相容。 */
     val allDayEyeCare: Boolean = false,
+    /** @deprecated 自動偵測模式不再使用工作時段；保留供舊版 DataStore 相容。 */
     val workStartHour: Int = DEFAULT_WORK_START_HOUR,
+    /** @deprecated 自動偵測模式不再使用工作時段；保留供舊版 DataStore 相容。 */
     val workStartMinute: Int = DEFAULT_WORK_START_MINUTE,
+    /** @deprecated 自動偵測模式不再使用工作時段；保留供舊版 DataStore 相容。 */
     val workEndHour: Int = DEFAULT_WORK_END_HOUR,
+    /** @deprecated 自動偵測模式不再使用工作時段；保留供舊版 DataStore 相容。 */
     val workEndMinute: Int = DEFAULT_WORK_END_MINUTE,
+    /** @deprecated 自動偵測模式不再使用工作時段；保留供舊版 DataStore 相容。 */
     val workDays: Set<DayOfWeek> = SleepSettings.WEEKDAYS,
     val eyeIntervalMinutes: Int = DEFAULT_EYE_INTERVAL_MINUTES,
     val eyeDurationSeconds: Int = DEFAULT_EYE_DURATION_SECONDS,

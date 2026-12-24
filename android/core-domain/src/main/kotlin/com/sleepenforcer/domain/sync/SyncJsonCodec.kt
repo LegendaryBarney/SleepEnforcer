@@ -1,5 +1,7 @@
 package com.sleepenforcer.domain.sync
 
+import com.sleepenforcer.domain.work.WorkGuardSettings
+
 /**
  * [SyncJsonCodec] 解碼結果（絕不向呼叫端洩漏未捕捉例外）。
  */
@@ -71,6 +73,9 @@ object SyncJsonCodec {
         append(",\"sentAtMs\":").append(payload.sentAtMs)
         append(",\"flags\":"); appendFlags(this, payload.flags)
         append(",\"activeScheduledLockEndMs\":").append(payload.activeScheduledLockEndMs)
+        if (payload.rejectedNightLockActive) {
+            append(",\"rejectedNightLockActive\":true")
+        }
         if (payload.nightSchedule != null) {
             append(",\"nightSchedule\":"); appendNightSchedule(this, payload.nightSchedule)
         }
@@ -169,11 +174,12 @@ object SyncJsonCodec {
         sb.append("{\"updatedAtMs\":").append(p.updatedAtMs)
         sb.append(",\"sourceDeviceId\":"); appendJsonString(sb, p.sourceDeviceId)
         sb.append(",\"enabled\":").append(p.enabled)
-        sb.append(",\"workStartHour\":").append(p.workStartHour)
-        sb.append(",\"workStartMinute\":").append(p.workStartMinute)
-        sb.append(",\"workEndHour\":").append(p.workEndHour)
-        sb.append(",\"workEndMinute\":").append(p.workEndMinute)
-        sb.append(",\"workDaysMask\":").append(p.workDaysMask)
+        // 保留固定無害預設值以向下相容 v2.4.0 解碼器（design.md §3.1）
+        sb.append(",\"workStartHour\":").append(WorkGuardSettings.DEFAULT_WORK_START_HOUR)
+        sb.append(",\"workStartMinute\":").append(WorkGuardSettings.DEFAULT_WORK_START_MINUTE)
+        sb.append(",\"workEndHour\":").append(WorkGuardSettings.DEFAULT_WORK_END_HOUR)
+        sb.append(",\"workEndMinute\":").append(WorkGuardSettings.DEFAULT_WORK_END_MINUTE)
+        sb.append(",\"workDaysMask\":").append(DayOfWeekMask.WEEKDAYS)
         sb.append(",\"eyeIntervalMinutes\":").append(p.eyeIntervalMinutes)
         sb.append(",\"eyeDurationSeconds\":").append(p.eyeDurationSeconds)
         sb.append(",\"sedentaryMultiplier\":").append(p.sedentaryMultiplier)
@@ -317,6 +323,7 @@ object SyncJsonCodec {
         var sentAtMs: Long? = null
         var flags: SyncFlags? = null
         var activeScheduledLockEndMs = 0L
+        var rejectedNightLockActive = false
         var nightSchedule: NightSchedulePayload? = null
         var audioPrefs: AudioPrefsPayload? = null
         var workGuard: WorkGuardPayload? = null
@@ -328,6 +335,7 @@ object SyncJsonCodec {
                 "sentAtMs" -> sentAtMs = r.parseLong("sentAtMs")
                 "flags" -> flags = r.parseFlags()
                 "activeScheduledLockEndMs" -> activeScheduledLockEndMs = r.parseLong("activeScheduledLockEndMs")
+                "rejectedNightLockActive" -> rejectedNightLockActive = r.parseBoolean("rejectedNightLockActive")
                 "nightSchedule" -> nightSchedule = r.parseNullable { r.parseNightSchedule() }
                 "audioPrefs" -> audioPrefs = r.parseNullable { r.parseAudioPrefs() }
                 "workGuard" -> workGuard = r.parseNullable { r.parseWorkGuard() }
@@ -342,7 +350,8 @@ object SyncJsonCodec {
             activeScheduledLockEndMs = activeScheduledLockEndMs,
             nightSchedule = nightSchedule,
             audioPrefs = audioPrefs,
-            workGuard = workGuard
+            workGuard = workGuard,
+            rejectedNightLockActive = rejectedNightLockActive
         )
     }
 
@@ -650,11 +659,6 @@ object SyncJsonCodec {
             var updatedAtMs: Long? = null
             var sourceDeviceId: String? = null
             var enabled: Boolean? = null
-            var workStartHour: Int? = null
-            var workStartMinute: Int? = null
-            var workEndHour: Int? = null
-            var workEndMinute: Int? = null
-            var workDaysMask: Int? = null
             var eyeIntervalMinutes: Int? = null
             var eyeDurationSeconds: Int? = null
             var sedentaryMultiplier: Int? = null
@@ -665,11 +669,12 @@ object SyncJsonCodec {
                     "updatedAtMs" -> updatedAtMs = parseLong("workGuard.updatedAtMs")
                     "sourceDeviceId" -> sourceDeviceId = parseNullableString("workGuard.sourceDeviceId") ?: ""
                     "enabled" -> enabled = parseBoolean("workGuard.enabled")
-                    "workStartHour" -> workStartHour = parseInt("workGuard.workStartHour")
-                    "workStartMinute" -> workStartMinute = parseInt("workGuard.workStartMinute")
-                    "workEndHour" -> workEndHour = parseInt("workGuard.workEndHour")
-                    "workEndMinute" -> workEndMinute = parseInt("workGuard.workEndMinute")
-                    "workDaysMask" -> workDaysMask = parseInt("workGuard.workDaysMask")
+                    // 5 個舊工作時段欄位改為選填並安全忽略（design.md §3.1）
+                    "workStartHour",
+                    "workStartMinute",
+                    "workEndHour",
+                    "workEndMinute",
+                    "workDaysMask" -> skipValue()
                     "eyeIntervalMinutes" -> eyeIntervalMinutes = parseInt("workGuard.eyeIntervalMinutes")
                     "eyeDurationSeconds" -> eyeDurationSeconds = parseInt("workGuard.eyeDurationSeconds")
                     "sedentaryMultiplier" -> sedentaryMultiplier = parseInt("workGuard.sedentaryMultiplier")
@@ -681,11 +686,11 @@ object SyncJsonCodec {
                 updatedAtMs = updatedAtMs ?: throw JsonSyntaxException("Missing 'workGuard.updatedAtMs'"),
                 sourceDeviceId = sourceDeviceId ?: "",
                 enabled = enabled ?: throw JsonSyntaxException("Missing 'workGuard.enabled'"),
-                workStartHour = workStartHour ?: throw JsonSyntaxException("Missing 'workGuard.workStartHour'"),
-                workStartMinute = workStartMinute ?: throw JsonSyntaxException("Missing 'workGuard.workStartMinute'"),
-                workEndHour = workEndHour ?: throw JsonSyntaxException("Missing 'workGuard.workEndHour'"),
-                workEndMinute = workEndMinute ?: throw JsonSyntaxException("Missing 'workGuard.workEndMinute'"),
-                workDaysMask = workDaysMask ?: throw JsonSyntaxException("Missing 'workGuard.workDaysMask'"),
+                workStartHour = WorkGuardSettings.DEFAULT_WORK_START_HOUR,
+                workStartMinute = WorkGuardSettings.DEFAULT_WORK_START_MINUTE,
+                workEndHour = WorkGuardSettings.DEFAULT_WORK_END_HOUR,
+                workEndMinute = WorkGuardSettings.DEFAULT_WORK_END_MINUTE,
+                workDaysMask = DayOfWeekMask.WEEKDAYS,
                 eyeIntervalMinutes = eyeIntervalMinutes ?: throw JsonSyntaxException("Missing 'workGuard.eyeIntervalMinutes'"),
                 eyeDurationSeconds = eyeDurationSeconds ?: throw JsonSyntaxException("Missing 'workGuard.eyeDurationSeconds'"),
                 sedentaryMultiplier = sedentaryMultiplier ?: throw JsonSyntaxException("Missing 'workGuard.sedentaryMultiplier'"),

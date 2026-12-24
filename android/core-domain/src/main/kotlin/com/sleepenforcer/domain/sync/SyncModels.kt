@@ -263,28 +263,24 @@ data class WorkGuardPayload(
     val updatedAtMs: Long,
     val sourceDeviceId: String,
     val enabled: Boolean,
-    val workStartHour: Int,
-    val workStartMinute: Int,
-    val workEndHour: Int,
-    val workEndMinute: Int,
-    val workDaysMask: Int,
+    val workStartHour: Int = WorkGuardSettings.DEFAULT_WORK_START_HOUR,
+    val workStartMinute: Int = WorkGuardSettings.DEFAULT_WORK_START_MINUTE,
+    val workEndHour: Int = WorkGuardSettings.DEFAULT_WORK_END_HOUR,
+    val workEndMinute: Int = WorkGuardSettings.DEFAULT_WORK_END_MINUTE,
+    val workDaysMask: Int = DayOfWeekMask.WEEKDAYS,
     val eyeIntervalMinutes: Int,
     val eyeDurationSeconds: Int,
     val sedentaryMultiplier: Int,
     val sedentaryBreakMinutes: Int
 ) {
     fun sanitized(): WorkGuardPayload {
-        val cleanStartHour = if (workStartHour in 0..23) workStartHour else WorkGuardSettings.DEFAULT_WORK_START_HOUR
-        val cleanStartMinute = if (workStartMinute in 0..59) workStartMinute else WorkGuardSettings.DEFAULT_WORK_START_MINUTE
-        val cleanEndHour = if (workEndHour in 0..23) workEndHour else WorkGuardSettings.DEFAULT_WORK_END_HOUR
-        val cleanEndMinute = if (workEndMinute in 0..59) workEndMinute else WorkGuardSettings.DEFAULT_WORK_END_MINUTE
         return copy(
             updatedAtMs = updatedAtMs.coerceAtLeast(0L),
-            workStartHour = cleanStartHour,
-            workStartMinute = cleanStartMinute,
-            workEndHour = cleanEndHour,
-            workEndMinute = cleanEndMinute,
-            workDaysMask = workDaysMask and DayOfWeekMask.EVERY_DAY,
+            workStartHour = WorkGuardSettings.DEFAULT_WORK_START_HOUR,
+            workStartMinute = WorkGuardSettings.DEFAULT_WORK_START_MINUTE,
+            workEndHour = WorkGuardSettings.DEFAULT_WORK_END_HOUR,
+            workEndMinute = WorkGuardSettings.DEFAULT_WORK_END_MINUTE,
+            workDaysMask = DayOfWeekMask.WEEKDAYS,
             eyeIntervalMinutes = eyeIntervalMinutes.coerceIn(
                 WorkGuardSettings.MIN_EYE_INTERVAL_MINUTES,
                 WorkGuardSettings.MAX_EYE_INTERVAL_MINUTES
@@ -305,17 +301,48 @@ data class WorkGuardPayload(
     }
 
     /**
-     * 套用可跨機同步的工作時段與久坐／護眼參數，完整保留本機專屬感測器與全天護眼設定。
+     * 比較可跨裝置同步的有效久坐／護眼欄位是否一致（忽略 5 個已棄用的工作時段欄位）。
+     */
+    fun hasSameSyncSettings(other: WorkGuardPayload): Boolean {
+        val a = sanitized()
+        val b = other.sanitized()
+        return a.enabled == b.enabled &&
+            a.eyeIntervalMinutes == b.eyeIntervalMinutes &&
+            a.eyeDurationSeconds == b.eyeDurationSeconds &&
+            a.sedentaryMultiplier == b.sedentaryMultiplier &&
+            a.sedentaryBreakMinutes == b.sedentaryBreakMinutes
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is WorkGuardPayload) return false
+        return updatedAtMs == other.updatedAtMs &&
+            sourceDeviceId == other.sourceDeviceId &&
+            enabled == other.enabled &&
+            eyeIntervalMinutes == other.eyeIntervalMinutes &&
+            eyeDurationSeconds == other.eyeDurationSeconds &&
+            sedentaryMultiplier == other.sedentaryMultiplier &&
+            sedentaryBreakMinutes == other.sedentaryBreakMinutes
+    }
+
+    override fun hashCode(): Int {
+        var result = updatedAtMs.hashCode()
+        result = 31 * result + sourceDeviceId.hashCode()
+        result = 31 * result + enabled.hashCode()
+        result = 31 * result + eyeIntervalMinutes
+        result = 31 * result + eyeDurationSeconds
+        result = 31 * result + sedentaryMultiplier
+        result = 31 * result + sedentaryBreakMinutes
+        return result
+    }
+
+    /**
+     * 套用可跨機同步的自動偵測總開關與久坐／護眼參數，忽略 5 個舊工作時段欄位並保留本機感測器設定。
      */
     fun applyTo(existing: WorkGuardSettings): WorkGuardSettings {
         val clean = sanitized()
         return existing.copy(
             enabled = clean.enabled,
-            workStartHour = clean.workStartHour,
-            workStartMinute = clean.workStartMinute,
-            workEndHour = clean.workEndHour,
-            workEndMinute = clean.workEndMinute,
-            workDays = DayOfWeekMask.fromMask(clean.workDaysMask),
             eyeIntervalMinutes = clean.eyeIntervalMinutes,
             eyeDurationSeconds = clean.eyeDurationSeconds,
             sedentaryMultiplier = clean.sedentaryMultiplier,
@@ -334,11 +361,11 @@ data class WorkGuardPayload(
                 updatedAtMs = updatedAtMs.coerceAtLeast(0L),
                 sourceDeviceId = sourceDeviceId,
                 enabled = clean.enabled,
-                workStartHour = clean.workStartHour,
-                workStartMinute = clean.workStartMinute,
-                workEndHour = clean.workEndHour,
-                workEndMinute = clean.workEndMinute,
-                workDaysMask = DayOfWeekMask.toMask(clean.workDays),
+                workStartHour = WorkGuardSettings.DEFAULT_WORK_START_HOUR,
+                workStartMinute = WorkGuardSettings.DEFAULT_WORK_START_MINUTE,
+                workEndHour = WorkGuardSettings.DEFAULT_WORK_END_HOUR,
+                workEndMinute = WorkGuardSettings.DEFAULT_WORK_END_MINUTE,
+                workDaysMask = DayOfWeekMask.WEEKDAYS,
                 eyeIntervalMinutes = clean.eyeIntervalMinutes,
                 eyeDurationSeconds = clean.eyeDurationSeconds,
                 sedentaryMultiplier = clean.sedentaryMultiplier,
@@ -356,7 +383,8 @@ data class StatePayload(
     val activeScheduledLockEndMs: Long = 0L,
     val nightSchedule: NightSchedulePayload? = null,
     val audioPrefs: AudioPrefsPayload? = null,
-    val workGuard: WorkGuardPayload? = null
+    val workGuard: WorkGuardPayload? = null,
+    val rejectedNightLockActive: Boolean = false
 )
 
 data class SyncAckPayload(
